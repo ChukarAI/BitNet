@@ -5,22 +5,34 @@ CXX ?= g++
 CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra
 
 BUILD := build
-SRCS := sdt_kernel.cpp sdt_gguf.cpp
+SRCS := sdt_kernel.cpp sdt_gguf.cpp sdt_kernel_simd.cpp sdt_kernel_neon.cpp
+# The AVX2 file is compiled separately with -mavx2 -mfma; the scalar
+# files are compiled WITHOUT it, so the scalar baseline in the
+# benchmark is a true scalar baseline, not auto-vectorized code.
+AVX2_SRC := sdt_kernel_avx2.cpp
+OBJS := $(addprefix $(BUILD)/,$(SRCS:.cpp=.o)) $(BUILD)/sdt_kernel_avx2.o
 
 all: $(BUILD)/test_sdt $(BUILD)/sdt_check $(BUILD)/bench_sdt
 
-$(BUILD)/test_sdt: test_sdt.cpp $(SRCS) sdt_kernel.h sdt_gguf.h
+$(BUILD)/%.o: %.cpp sdt_kernel.h sdt_gguf.h sdt_kernel_simd.h q4k_baseline.h
 	@mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) test_sdt.cpp $(SRCS) -o $@
+	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD)/sdt_check: sdt_check.cpp $(SRCS) sdt_kernel.h sdt_gguf.h
+$(BUILD)/sdt_kernel_avx2.o: sdt_kernel_avx2.cpp sdt_kernel.h sdt_kernel_simd.h
 	@mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) sdt_check.cpp $(SRCS) -o $@
+	$(CXX) $(CXXFLAGS) -mavx2 -mfma -c $< -o $@
 
-$(BUILD)/bench_sdt: bench_sdt.cpp q4k_baseline.cpp $(SRCS) sdt_kernel.h \
-		sdt_gguf.h q4k_baseline.h
+$(BUILD)/test_sdt: test_sdt.cpp $(OBJS)
 	@mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) bench_sdt.cpp q4k_baseline.cpp $(SRCS) -o $@
+	$(CXX) $(CXXFLAGS) test_sdt.cpp $(OBJS) -o $@
+
+$(BUILD)/sdt_check: sdt_check.cpp $(OBJS)
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) sdt_check.cpp $(OBJS) -o $@
+
+$(BUILD)/bench_sdt: bench_sdt.cpp q4k_baseline.cpp $(OBJS)
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) bench_sdt.cpp q4k_baseline.cpp $(OBJS) -o $@
 
 # Stage-3: llama.cpp smoke test. Needs the llama.cpp build (see
 # src/sdt/llama-patch/README.md); the Python driver
@@ -30,11 +42,11 @@ LLAMA_BUILD ?= $(LLAMA_DIR)/build
 LLAMA_LIBS := $(LLAMA_BUILD)/bin/libllama.so $(LLAMA_BUILD)/bin/libggml.so \
 	$(LLAMA_BUILD)/bin/libggml-cpu.so $(LLAMA_BUILD)/bin/libggml-base.so
 
-$(BUILD)/test_llama_load: test_llama_load.cpp $(SRCS) sdt_kernel.h sdt_gguf.h $(LLAMA_LIBS)
+$(BUILD)/test_llama_load: test_llama_load.cpp $(OBJS) $(LLAMA_LIBS)
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -I$(LLAMA_DIR)/src -I$(LLAMA_DIR)/include \
 		-I$(LLAMA_DIR)/ggml/include -I$(LLAMA_DIR)/ggml/src \
-		-I$(LLAMA_DIR)/common test_llama_load.cpp $(SRCS) $(LLAMA_LIBS) \
+		-I$(LLAMA_DIR)/common test_llama_load.cpp $(OBJS) $(LLAMA_LIBS) \
 		-Wl,-rpath,$(abspath $(LLAMA_BUILD)/bin) -o $@ -lpthread -ldl
 
 test: all

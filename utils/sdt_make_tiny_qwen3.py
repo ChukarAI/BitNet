@@ -121,7 +121,58 @@ def stored_bank(bank):
     return out
 
 
-def build(seed=1234):
+def _gpt2_byte_tokens():
+    """GPT-2 bytes_to_unicode mapping: token text for each byte 0-255.
+
+    Printable bytes map to themselves; the other 68 bytes map to
+    codepoints 256..323. llama.cpp's BPE tokenizer looks a raw byte
+    up through exactly this mapping (unicode_byte_to_utf8), so these
+    256 tokens make any ASCII text tokenizable byte by byte.
+    """
+    bs = (list(range(ord("!"), ord("~") + 1)) +
+          list(range(ord("¡"), ord("¬") + 1)) +
+          list(range(ord("®"), ord("ÿ") + 1)))
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return [chr(c) for c in cs]
+
+
+def _arr_str(values):
+    out = struct.pack("<IQ", MT_STRING, len(values))
+    for v in values:
+        out += _gguf_string(v)
+    return out
+
+
+def _arr_f32(values):
+    return struct.pack("<IQ", MT_FLOAT32, len(values)) + b"".join(
+        struct.pack("<f", v) for v in values)
+
+
+def _arr_i32(values):
+    return struct.pack("<IQ", 5, len(values)) + b"".join(
+        struct.pack("<i", v) for v in values)
+
+
+def _bool(v):
+    return struct.pack("<B", 1 if v else 0)
+
+
+# LLAMA_TOKEN_TYPE (include/llama.h): BYTE = 6, CONTROL = 3.
+VOCAB_EOS_ID = 256  # "<|endoftext|>"
+
+
+def build(seed=1234, vocab=False):
+    # With --vocab the model gets a minimal real BPE vocab (GPT-2 byte
+    # tokens + one <|endoftext|>) so the server can tokenize text
+    # prompts; without it the model keeps tokenizer "no_vocab" (the
+    # Stage-4 e2e fixture). n_vocab grows by one in the vocab case.
+    n_vocab = N_VOCAB + 1 if vocab else N_VOCAB
     rng = np.random.default_rng(seed)
     banks = {}   # name -> stored bank (for the reference)
     f32t = {}    # name -> float32 array (for the reference + file)
@@ -144,11 +195,11 @@ def build(seed=1234):
 
     # Embeddings + output (F32 embd, SDT lm_head).
     add_f32("token_embd.weight",
-            rng.normal(0, 0.05, size=(N_VOCAB, N_EMBD)).astype(np.float32))
+            rng.normal(0, 0.05, size=(n_vocab, N_EMBD)).astype(np.float32))
     add_f32("output_norm.weight",
             (1.0 + rng.normal(0, 0.02, size=N_EMBD)).astype(np.float32))
     add_sdt("output.weight",
-            rng.normal(0, 0.05, size=(N_VOCAB, N_EMBD)).astype(np.float32),
+            rng.normal(0, 0.05, size=(n_vocab, N_EMBD)).astype(np.float32),
             t2=True, ratio=1.0 / 3.0)
 
     for il in range(N_LAYER):
@@ -200,13 +251,36 @@ def build(seed=1234):
         ("qwen3.attention.layer_norm_rms_epsilon", MT_FLOAT32, _f32(EPS)),
         ("qwen3.rope.freq_base", MT_FLOAT32, _f32(ROPE_THETA)),
         ("qwen3.rope.dimension_count", MT_UINT32, _u32(HEAD_DIM)),
-        ("qwen3.vocab_size", MT_UINT32, _u32(N_VOCAB)),
-        ("tokenizer.ggml.model", MT_STRING, _s("no_vocab")),
+        ("qwen3.vocab_size", MT_UINT32, _u32(n_vocab)),
+        ("tokenizer.ggml.model", MT_STRING,
+         _s("gpt2" if vocab else "no_vocab")),
         ("sdt.format_version", MT_UINT32, _u32(2)),
         ("sdt.group_size", MT_UINT32, _u32(GROUP_SIZE)),
         ("sdt.packing", MT_STRING, _s("trit")),
         ("sdt.cols", MT_ARRAY, _arr_u64(cols_list)),
     ]
+    if vocab:
+        # Minimal real BPE vocab: 256 GPT-2 byte tokens + <|endoftext|>,
+        # no merges (BPE with zero merges tokenizes byte by byte).
+        # bos/eos are the endoftext token; no BOS/EOS is auto-added.
+        tokens = _gpt2_byte_tokens() + ["<|endoftext|>"]
+        metadata += [
+            ("tokenizer.ggml.tokens", MT_ARRAY, _arr_str(tokens)),
+            ("tokenizer.ggml.scores", MT_ARRAY, _arr_f32([0.0] * n_vocab)),
+            # Byte tokens are NORMAL (1), not BYTE (6): this llama.cpp
+            # token_to_byte() expects SPM-style "<0xXX>" text for BYTE
+            # tokens and substr-crashes on GPT-2-style 1-char tokens,
+            # while byte_to_token()/llama_decode_text() handle the
+            # GPT-2 mapping through NORMAL tokens. CONTROL (3) for
+            # <|endoftext|>.
+            ("tokenizer.ggml.token_type", MT_ARRAY,
+             _arr_i32([1] * N_VOCAB + [3])),
+            ("tokenizer.ggml.merges", MT_ARRAY, _arr_str([])),
+            ("tokenizer.ggml.bos_token_id", MT_UINT32, _u32(VOCAB_EOS_ID)),
+            ("tokenizer.ggml.eos_token_id", MT_UINT32, _u32(VOCAB_EOS_ID)),
+            ("tokenizer.ggml.add_bos_token", 7, _bool(False)),
+            ("tokenizer.ggml.add_eos_token", 7, _bool(False)),
+        ]
     return tensors, metadata, banks, f32t
 
 
@@ -248,8 +322,11 @@ def main(argv=None):
     ap.add_argument("--output", required=True, help="output .gguf file")
     ap.add_argument("--npz", required=True, help="output .npz with banks")
     ap.add_argument("--seed", type=int, default=1234)
+    ap.add_argument("--vocab", action="store_true",
+                    help="minimal real BPE vocab (GPT-2 byte tokens) "
+                    "instead of no_vocab, for the server test")
     args = ap.parse_args(argv)
-    tensors, metadata, banks, f32t = build(seed=args.seed)
+    tensors, metadata, banks, f32t = build(seed=args.seed, vocab=args.vocab)
     n_bytes = write_gguf(tensors, metadata, args.output)
     save = {}
     for name, bank in banks.items():
@@ -257,8 +334,9 @@ def main(argv=None):
             save[f"{name}.{k}"] = v
     for name, arr in f32t.items():
         save[f"F32:{name}"] = arr
+    n_vocab = N_VOCAB + 1 if args.vocab else N_VOCAB
     save["__config__"] = np.array([N_EMBD, N_LAYER, N_HEAD, N_HEAD_KV,
-                                   N_FF, N_VOCAB, HEAD_DIM], dtype=np.int64)
+                                   N_FF, n_vocab, HEAD_DIM], dtype=np.int64)
     np.savez(args.npz, **save)
     n_sdt = sum(1 for t in tensors if t[1] in (SDT_T1, SDT_T2))
     print(json.dumps({"tensors": len(tensors), "sdt_tensors": n_sdt,

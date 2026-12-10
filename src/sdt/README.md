@@ -1,4 +1,4 @@
-# SDT engine — Stage 4 (full-model Qwen3 wiring + in-memory conversion + e2e)
+# SDT engine — Stage 5 (SIMD kernel + real-vocab server test)
 
 Self-contained SDT support inside the BitNet fork, plus a patch for the
 vendored `llama.cpp` submodule (`src/sdt/llama-patch/`) that registers
@@ -13,9 +13,12 @@ branch `sdt/stage-2`, commit `0ab2978`) fused the kernel, added the
 9-level path, shipped trit packing, and measured the kernel against a
 scalar Q4_K_M baseline. Stage 3 (2026-12-10, branch `sdt/stage-3`,
 commit `4326f1d`) wires SDT into ggml/llama.cpp and runs the float-acc
-prefill experiment. Stage 4 (2026-12-10, branch `sdt/stage-4`) wires
-a full Qwen3 model end to end, converts in memory, and re-measures
-the Stage-3 float-acc anomaly with interleaved runs.
+prefill experiment. Stage 4 (2026-12-10, branch `sdt/stage-4`,
+commit `3da61f9`) wires a full Qwen3 model end to end, converts in
+memory, and re-measures the Stage-3 float-acc anomaly with
+interleaved runs. Stage 5 (2026-12-10, branch `sdt/stage-5`) vectorizes
+the kernel (AVX2 on x86_64, NEON on ARM64) and proves the server
+`/completion` path with a minimal real vocab.
 
 ## What Stage 2 is
 
@@ -133,7 +136,78 @@ Full design in `llama-patch/README.md`. Short version:
   fixture limitation, not an SDT failure — generation through the
   server path is unproven until the fixture has a minimal real
   vocab; generation itself is proven by the C-API e2e test above.
+  **Stage 5 resolves this**: with the `--vocab` fixture,
+  `/completion` returns 200 with content (see Stage 5).
 - **Float-acc anomaly: resolved as an artifact** — see below.
+
+## Stage 5: SIMD kernel (AVX2 + NEON) + real-vocab server test
+
+- **Vector kernel** — `sdt_kernel_simd.h` + `sdt_kernel_avx2.cpp`
+  (compiled with `-mavx2 -mfma`) + `sdt_kernel_neon.cpp` (ARM64) +
+  `sdt_kernel_simd.cpp` (dispatch). Same math as the scalar fused
+  kernel: double group sums, same per-group tie dispatch, beta term
+  from a per-group `sum(x)` precomputed once. The scalar kernel is
+  unchanged and is the fallback when the CPU has no AVX2/NEON.
+  `matvec_fp32_simd` (decode), `matmat_fp32_rows_simd` (prefill,
+  rows-outer over a transposed-x scratch), `matmat_fp32_simd`
+  (prefill, token-outer). The scalar files are compiled WITHOUT
+  `-mavx2`, so the scalar baseline in the benchmark is a true scalar
+  baseline, not auto-vectorized code.
+- **Tests** — `test_sdt.cpp` gained a SIMD suite (57 checks, total
+  now **456 checks, 0 failures**): SIMD matvec vs scalar (1e-6) and
+  vs the FP32 dequantized reference, SIMD rows/token-outer vs scalar
+  rows/token-outer (1e-6), shapes include partial groups (cols 100,
+  127, 200) and token counts 1/3/4/8.
+- **NEON status** — the NEON file compiles cleanly under the NDK
+  aarch64 clang (and its FMLA instructions are present in the
+  object). It has NOT been executed on ARM hardware; run the SIMD
+  tests on a real ARM64 device before trusting it in a release
+  build. (Two real bugs were caught by the NDK compile check:
+  `__ARM_NEON__` is not the predefined macro — it is `__ARM_NEON` —
+  and NEON has no direct int32→float64 intrinsic, so codes widen
+  through int64 first.)
+- **Benchmark** — `bench_results_stage5.json`, same machine/method
+  as Stages 2–3 (AMD EPYC 9D25, GCC 13.3.0, -O2, 1 thread, Qwen3-1.7B
+  shapes ×28 layers, prefill 8 tokens; two runs, numbers stable
+  except sdt-50%-simd decode, which swung 1.62–1.90 tok/s between
+  runs — shared-VM noise, reported as a range):
+
+  | Config | Decode tok/s | Prefill tok/s |
+  |---|---:|---:|
+  | SDT-75% scalar fused | 0.43 | 0.36 |
+  | SDT-75% tied scalar | 0.48 | 0.48 |
+  | SDT-75% SIMD | 1.66 | 2.63 |
+  | SDT-75% tied SIMD | 2.35 | 2.63 |
+  | SDT-0% SIMD | 2.79 | 2.85 |
+  | SDT-75% SIMD token-outer prefill | 1.66 | 1.67 |
+  | scalar Q4_K | 0.36 | 0.60 |
+
+  SIMD decode is **3.9×** the scalar fused kernel at 75% free
+  (1.66 vs 0.43) and **4.6×** scalar Q4_K (1.66 vs 0.36); tied
+  decode is **4.9×** scalar tied and **6.5×** Q4_K. SIMD prefill
+  (rows-outer) is **7.3×** scalar fused (2.63 vs 0.36) and **4.4×**
+  Q4_K (2.63 vs 0.60). Rows-outer prefill beats token-outer
+  prefill 1.57× (2.63 vs 1.67) — weights read once per row wins.
+  Absolute tok/s is still scalar-kernel-only scale (single thread,
+  no attention/norms/sampling) and not production-meaningful; the
+  Q4_K baseline is still the scalar one, NOT llama.cpp's SIMD
+  Q4_K_M. No production speed claim.
+- **Real-vocab server test** — `utils/sdt_make_tiny_qwen3.py
+  --vocab` builds the same tiny model with a minimal real BPE vocab
+  (256 GPT-2 byte tokens + `<|endoftext|>`, zero merges, bos=eos=256,
+  no auto BOS/EOS). `utils/test_server_vocab.py` starts
+  `llama-server`, checks `/health`, then POSTs `/completion` with
+  prompt `"hello"`: **200, content `'sss'`, tokens_predicted=3**,
+  server alive after. **ALL SERVER-VOCAB TESTS PASS.** Two things
+  found on the way: (1) this llama.cpp's `token_to_byte()` expects
+  SPM-style `<0xXX>` text for BYTE tokens and substr-crashes on
+  GPT-2-style 1-char tokens, so the byte tokens are marked NORMAL
+  (1) — `byte_to_token()`/`llama_decode_text()` handle the GPT-2
+  mapping through NORMAL tokens; (2) the untrained model emits
+  random non-UTF8 bytes, which the server's chat-content parser
+  rejects with 500, so the test constrains generation with a
+  `[a-z]+` GBNF grammar — a property of the random fixture output,
+  not of SDT.
 
 ## Build & test
 
@@ -142,6 +216,7 @@ make -C src/sdt test        # C++ unit tests
 python3 utils/test_sdt_export.py   # full pipeline incl. GGUF round-trip
 python3 utils/test_llama_load.py   # llama.cpp load + forward (needs the llama.cpp build, see llama-patch/README.md)
 python3 utils/test_e2e.py          # full-model Qwen3 forward + greedy generation vs float64 reference
+python3 utils/test_server_vocab.py # llama-server /health + /completion on the vocab model
 make -C src/sdt bench       # benchmark (takes ~2 min, single thread)
 ```
 
@@ -241,13 +316,17 @@ bottleneck conclusion stands: float accumulation buys ~4.5% (free) /
 
 ## What is next
 
-1. SIMD kernel work — the actual speed stage — measured against
-   llama.cpp's SIMD Q4_K_M on the same machine.
-2. Elastic runtime switch (light/heavy from one file).
-3. Real-model export + 8 generation probes once SDT+ lands.
-4. Minimal-vocab fixture so the server `/completion` smoke test can
-   run end to end (the `no_vocab` fixture crashes the server on any
-   completion — see Stage 4 above).
-5. Wiring SDT row-bias into architectures other than Qwen3, if a
-   real model needs it (fused QKV and BitNet-norm combinations
-   included).
+1. SIMD in the ggml `vec_dot` (the llama.cpp decode path still uses
+   the scalar vec_dot; the Stage-5 SIMD kernel is the standalone
+   one). Needs its own trit-unpack vectorization on canonical
+   blocks, a different data layout from the int8 code arrays here.
+2. Run the SIMD tests on real ARM64 hardware (phone) before trusting
+   the NEON path in a release build; measure NEON tok/s there.
+3. Elastic runtime switch (light/heavy from one file).
+4. Real-model export + 8 generation probes once SDT+ lands.
+5. INT8-activation SIMD (int8×int8 dot products are exact in int32
+   and map well to AVX2/NEON integer ops); the INT8 configs are
+   still scalar.
+6. Multithreading (the bench is single-threaded; a real engine
+   needs thread-parallel rows) — measured against llama.cpp's SIMD
+   Q4_K_M on the same machine before any production speed claim.

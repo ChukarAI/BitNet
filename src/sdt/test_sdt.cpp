@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "sdt_kernel.h"
+#include "sdt_kernel_simd.h"
 
 using namespace sdt;
 
@@ -559,6 +560,72 @@ static void test_rows_matmat() {
           "int8 two-pass rows vs token-outer err %.3g", max_abs_err(yr, yt));
 }
 
+static void test_simd() {
+    // Stage 5: the SIMD kernel must agree with the scalar kernel to
+    // 1e-6 (same math, different summation order) and with the FP32
+    // dequantized reference. Shapes include non-multiples of 128
+    // (partial last group) and tiny shapes (scalar tail only).
+    std::printf("  simd_available: %d\n", (int)simd_available());
+#if defined(__x86_64__)
+    // The dev/bench machine has AVX2; the vector path must actually
+    // be the one under test here, not the scalar fallback.
+    CHECK(detail::avx2_available(),
+          "AVX2 expected on this x86_64 machine but not detected");
+#endif
+    const std::vector<std::pair<int64_t, int64_t>> shapes = {
+        {1, 1}, {2, 127}, {37, 100}, {64, 128}, {128, 384}, {16, 256},
+    };
+    const std::vector<float> ratios = {0.25f, 1.0f / 3.0f, 0.44f};
+    for (const auto& [rows, cols] : shapes) {
+        for (bool is_t2 : {false, true}) {
+            for (float ratio : ratios) {
+                if (!is_t2 && ratio != ratios[0]) continue;
+                Tensor t = make_tensor(rows, cols, is_t2, ratio);
+                const std::vector<float> x = rand_x(cols);
+                std::vector<float> y(static_cast<size_t>(rows), 0.0f);
+                std::vector<float> ys(static_cast<size_t>(rows), 0.0f);
+                std::vector<float> ref(static_cast<size_t>(rows), 0.0f);
+                matvec_fp32_simd(t, x.data(), y.data());
+                matvec_fp32(t, x.data(), ys.data());
+                ref_matvec(t, x.data(), ref.data());
+                CHECK(max_abs_err(y, ys) < 1e-6,
+                      "simd matvec vs scalar O=%lld I=%lld t2=%d "
+                      "ratio=%.3f err=%.3g",
+                      (long long)rows, (long long)cols, (int)is_t2, ratio,
+                      max_abs_err(y, ys));
+                double scale = 0.0;
+                for (float v : ref)
+                    scale = std::fmax(scale, std::fabs((double)v));
+                CHECK(max_abs_err(y, ref) < 1e-4 * (1.0 + scale),
+                      "simd matvec vs fp32 O=%lld I=%lld t2=%d ratio=%.3f "
+                      "err=%.3g",
+                      (long long)rows, (long long)cols, (int)is_t2, ratio,
+                      max_abs_err(y, ref));
+            }
+        }
+    }
+    // Rows-outer SIMD (prefill) vs scalar rows-outer, and token-outer
+    // SIMD vs scalar token-outer. Token counts include 3 (not a
+    // multiple of the 8-token SIMD block) and 8.
+    for (int64_t ntok : {1, 3, 4, 8}) {
+        Tensor t = make_tensor(48, 300, true, 0.40f);
+        std::vector<float> x(static_cast<size_t>(ntok * 300));
+        for (auto& v : x) v = urand(-2.0f, 2.0f);
+        std::vector<float> yr(static_cast<size_t>(ntok * 48), 0.0f);
+        std::vector<float> ys(static_cast<size_t>(ntok * 48), 0.0f);
+        matmat_fp32_rows_simd(t, x.data(), ntok, yr.data());
+        matmat_fp32_rows(t, x.data(), ntok, ys.data());
+        CHECK(max_abs_err(yr, ys) < 1e-6,
+              "simd rows vs scalar rows ntok=%lld err=%.3g",
+              (long long)ntok, max_abs_err(yr, ys));
+        matmat_fp32_simd(t, x.data(), ntok, yr.data());
+        matmat_fp32(t, x.data(), ntok, ys.data());
+        CHECK(max_abs_err(yr, ys) < 1e-6,
+              "simd token-outer vs scalar ntok=%lld err=%.3g",
+              (long long)ntok, max_abs_err(yr, ys));
+    }
+}
+
 int main() {
     test_pack_unpack();
     std::printf("  pack/unpack ok\n");
@@ -586,6 +653,8 @@ int main() {
     std::printf("  ratio-sweep ok\n");
     test_matmat_and_int8();
     std::printf("  matmat+int8 ok\n");
+    test_simd();
+    std::printf("  simd ok\n");
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

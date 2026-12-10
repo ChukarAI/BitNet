@@ -218,11 +218,12 @@ def main():
     if r.returncode != 0:
         return 1
     got = json.load(open(out_json))
-    check(got["vocab"] == 256, f"vocab is 256 (got {got['vocab']})")
+    ref = TinyRef(npz_path)
+    check(got["vocab"] == ref.n_vocab,
+          f"vocab is {ref.n_vocab} (got {got['vocab']})")
     check(len(got["steps"]) == STEPS + 1,
           f"{STEPS + 1} logit steps returned")
 
-    ref = TinyRef(npz_path)
     for i, step in enumerate(got["steps"]):
         tokens = step["tokens"]
         ref_logits = ref.logits(tokens)[-1]

@@ -1,7 +1,8 @@
 // Stage-2 benchmark, extended in Stage 3 with the float-acc prefill
-// experiment: SDT kernel vs scalar Q4_K_M on Qwen3-1.7B shapes.
+// experiment and in Stage 5 with SIMD configs: SDT kernel vs scalar
+// Q4_K_M on Qwen3-1.7B shapes.
 //
-// What it measures (single thread, scalar, no SIMD, same machine):
+// What it measures (single thread, same machine):
 //   * decode: one full-model forward, 1 token (all 196 linears)
 //   * prefill: one full-model forward, 8 tokens (rows-outer kernels)
 //   * per-layer times are measured, then summed x28 layers: layers run
@@ -9,6 +10,11 @@
 //   * tok/s = 1 / decode_seconds, and 8 / prefill_seconds.
 //   * the INT8 configs include activation quantization time (quantize
 //     runs inside the timed loop, into pre-allocated scratch).
+//   * simd configs use the Stage-5 AVX2/NEON kernel (matvec for
+//     decode, rows-outer for prefill, plus a token-outer prefill
+//     variant); scalar configs use the scalar kernel compiled
+//     WITHOUT -mavx2, so the scalar baseline is a true scalar
+//     baseline, not auto-vectorized code.
 //
 // What it does NOT claim:
 //   * the Q4_K baseline is a plain scalar matmul over ggml's real Q4_K
@@ -38,6 +44,7 @@
 
 #include "q4k_baseline.h"
 #include "sdt_kernel.h"
+#include "sdt_kernel_simd.h"
 
 using namespace sdt;
 
@@ -315,6 +322,47 @@ int main(int argc, char** argv) {
                          max_abs_err(yr, ref));
             return 1;
         }
+        // Stage-5 SIMD pre-checks: SIMD matvec vs the FP32 reference
+        // and vs the scalar kernel; SIMD rows vs scalar rows.
+        {
+            std::vector<float> ys(static_cast<size_t>(t.rows), 0.0f);
+            matvec_fp32_simd(t, x.data(), ys.data());
+            if (max_abs_err(ys, ref) > 1e-4) {
+                std::fprintf(stderr, "SIMD pre-check FAILED (err %.3g)\n",
+                             max_abs_err(ys, ref));
+                return 1;
+            }
+            std::vector<float> yd(static_cast<size_t>(t.rows), 0.0f);
+            matvec_fp32(t, x.data(), yd.data());
+            if (max_abs_err(ys, yd) > 1e-6) {
+                std::fprintf(stderr,
+                             "SIMD vs scalar pre-check FAILED (err %.3g)\n",
+                             max_abs_err(ys, yd));
+                return 1;
+            }
+            std::vector<float> xp2(static_cast<size_t>(4 * t.cols));
+            for (auto& v : xp2) v = urand(-2.0f, 2.0f);
+            std::vector<float> ysr(static_cast<size_t>(4 * t.rows), 0.0f);
+            std::vector<float> ydr(static_cast<size_t>(4 * t.rows), 0.0f);
+            matmat_fp32_rows_simd(t, xp2.data(), 4, ysr.data());
+            matmat_fp32_rows(t, xp2.data(), 4, ydr.data());
+            if (max_abs_err(ysr, ydr) > 1e-6) {
+                std::fprintf(stderr,
+                             "SIMD rows pre-check FAILED (err %.3g)\n",
+                             max_abs_err(ysr, ydr));
+                return 1;
+            }
+            std::vector<float> yst(static_cast<size_t>(4 * t.rows), 0.0f);
+            std::vector<float> ydt(static_cast<size_t>(4 * t.rows), 0.0f);
+            matmat_fp32_simd(t, xp2.data(), 4, yst.data());
+            matmat_fp32(t, xp2.data(), 4, ydt.data());
+            if (max_abs_err(yst, ydt) > 1e-6) {
+                std::fprintf(stderr,
+                             "SIMD token-outer pre-check FAILED (err %.3g)\n",
+                             max_abs_err(yst, ydt));
+                return 1;
+            }
+        }
         // float-acc rows (prefill) vs the shipped double rows kernel
         {
             std::vector<float> xp2(static_cast<size_t>(4 * t.cols));
@@ -352,7 +400,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (!json_only) {
-            std::printf("pre-checks: SDT ok, float-acc ok, Q4_K ok\n");
+            std::printf("pre-checks: SDT ok, float-acc ok, SIMD ok, Q4_K ok\n");
             std::fflush(stdout);
         }
     }
@@ -367,19 +415,27 @@ int main(int argc, char** argv) {
         bool twopass;  // two-pass kernel instead of fused
         bool int8;     // INT8 activations
         bool floatacc; // bench-only float accumulation experiment
+        bool simd;     // Stage-5 SIMD kernel (AVX2/NEON, scalar fallback)
+        bool simd_tokenout;  // SIMD prefill via token-outer matvec
+                             // (instead of rows-outer); decode unaffected
     };
     const Config kConfigs[] = {
-        {"sdt-75%-twopass-fp32", 1, false, true, false, false},
-        {"sdt-75%-fused-fp32", 1, false, false, false, false},
-        {"sdt-75%-tied-fp32", 1, true, false, false, false},
-        {"sdt-50%-fused-fp32", 2, false, false, false, false},
-        {"sdt-0%-fused-fp32", 0, false, false, false, false},
-        {"sdt-75%-twopass-int8", 1, false, true, true, false},
-        {"sdt-75%-fused-int8", 1, false, false, true, false},
-        {"sdt-75%-tied-int8", 1, true, false, true, false},
-        {"sdt-75%-fused-fp32-floatacc", 1, false, false, false, true},
-        {"sdt-75%-tied-fp32-floatacc", 1, true, false, false, true},
-        {"q4k-fp32", -1, false, false, false, false},
+        {"sdt-75%-twopass-fp32", 1, false, true, false, false, false, false},
+        {"sdt-75%-fused-fp32", 1, false, false, false, false, false, false},
+        {"sdt-75%-tied-fp32", 1, true, false, false, false, false, false},
+        {"sdt-50%-fused-fp32", 2, false, false, false, false, false, false},
+        {"sdt-0%-fused-fp32", 0, false, false, false, false, false, false},
+        {"sdt-75%-twopass-int8", 1, false, true, true, false, false, false},
+        {"sdt-75%-fused-int8", 1, false, false, true, false, false, false},
+        {"sdt-75%-tied-int8", 1, true, false, true, false, false, false},
+        {"sdt-75%-fused-fp32-floatacc", 1, false, false, false, true, false, false},
+        {"sdt-75%-tied-fp32-floatacc", 1, true, false, false, true, false, false},
+        {"sdt-75%-simd-fp32", 1, false, false, false, false, true, false},
+        {"sdt-75%-tied-simd-fp32", 1, true, false, false, false, true, false},
+        {"sdt-50%-simd-fp32", 2, false, false, false, false, true, false},
+        {"sdt-0%-simd-fp32", 0, false, false, false, false, true, false},
+        {"sdt-75%-simd-tokenout-fp32", 1, false, false, false, false, true, true},
+        {"q4k-fp32", -1, false, false, false, false, false, false},
     };
 
     // Tensor sets are shared across configs with the same
@@ -447,6 +503,8 @@ int main(int argc, char** argv) {
                     const Tensor& t = (*sdt_layers)[li];
                     if (cfg.floatacc) {
                         matvec_fp32_floatacc(t, xs_dec[li].data(), y.data());
+                    } else if (cfg.simd) {
+                        matvec_fp32_simd(t, xs_dec[li].data(), y.data());
                     } else if (cfg.int8) {
                         sc_dec[li][0] = quant_act_int8_per_token(
                             xs_dec[li].data(), s.cols, qs_dec[li].data());
@@ -475,6 +533,14 @@ int main(int argc, char** argv) {
                     if (cfg.floatacc) {
                         matmat_fp32_rows_floatacc(t, xs_pre[li].data(),
                                                   kPrefillTokens, y.data());
+                    } else if (cfg.simd) {
+                        if (cfg.simd_tokenout) {
+                            matmat_fp32_simd(t, xs_pre[li].data(),
+                                             kPrefillTokens, y.data());
+                        } else {
+                            matmat_fp32_rows_simd(t, xs_pre[li].data(),
+                                                 kPrefillTokens, y.data());
+                        }
                     } else if (cfg.int8) {
                         for (int tok = 0; tok < kPrefillTokens; ++tok) {
                             sc_pre[li][tok] = quant_act_int8_per_token(
@@ -533,13 +599,16 @@ int main(int argc, char** argv) {
         std::printf("\nmachine: %s\nthreads: %d (benchmark uses 1)\n",
                     cpu_model().c_str(),
                     (int)std::thread::hardware_concurrency());
-        std::printf("build: %s, -O2, single-threaded, scalar (no SIMD)\n",
+        std::printf("simd_available: %d\n", (int)simd_available());
+        std::printf("build: %s, -O2, single-threaded; scalar configs are "
+                    "scalar (no SIMD), simd configs use AVX2/NEON\n",
                     __VERSION__);
         std::printf("model: Qwen3-1.7B shapes, 28 layers x 7 linears, "
                     "prefill 8 tokens (summed per-layer times)\n");
     }
     std::printf("{\n  \"machine\": \"%s\",\n  \"threads\": 1,\n",
                 cpu_model().c_str());
+    std::printf("  \"simd_available\": %d,\n", (int)simd_available());
     std::printf("  \"compiler\": \"%s\",\n  \"model\": \"Qwen3-1.7B shapes, "
                "28 layers, prefill 8 tokens\",\n  \"results\": [\n",
                __VERSION__);

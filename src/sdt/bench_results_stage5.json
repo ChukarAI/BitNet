@@ -1,0 +1,25 @@
+{
+  "machine": "AMD EPYC 9D25 126-Core Processor",
+  "threads": 1,
+  "simd_available": 1,
+  "compiler": "13.3.0",
+  "model": "Qwen3-1.7B shapes, 28 layers, prefill 8 tokens",
+  "results": [
+    {"name": "sdt-75%-twopass-fp32", "decode_ms": 3367.3, "decode_tok_s": 0.30, "prefill_ms": 26551.6, "prefill_tok_s": 0.30},
+    {"name": "sdt-75%-fused-fp32", "decode_ms": 2347.6, "decode_tok_s": 0.43, "prefill_ms": 22476.5, "prefill_tok_s": 0.36},
+    {"name": "sdt-75%-tied-fp32", "decode_ms": 2100.5, "decode_tok_s": 0.48, "prefill_ms": 16728.1, "prefill_tok_s": 0.48},
+    {"name": "sdt-50%-fused-fp32", "decode_ms": 2738.0, "decode_tok_s": 0.37, "prefill_ms": 20333.2, "prefill_tok_s": 0.39},
+    {"name": "sdt-0%-fused-fp32", "decode_ms": 1977.9, "decode_tok_s": 0.51, "prefill_ms": 16012.1, "prefill_tok_s": 0.50},
+    {"name": "sdt-75%-twopass-int8", "decode_ms": 2493.7, "decode_tok_s": 0.40, "prefill_ms": 29655.9, "prefill_tok_s": 0.27},
+    {"name": "sdt-75%-fused-int8", "decode_ms": 2409.4, "decode_tok_s": 0.42, "prefill_ms": 19256.2, "prefill_tok_s": 0.42},
+    {"name": "sdt-75%-tied-int8", "decode_ms": 2262.0, "decode_tok_s": 0.44, "prefill_ms": 18187.8, "prefill_tok_s": 0.44},
+    {"name": "sdt-75%-fused-fp32-floatacc", "decode_ms": 2229.2, "decode_tok_s": 0.45, "prefill_ms": 17997.0, "prefill_tok_s": 0.44},
+    {"name": "sdt-75%-tied-fp32-floatacc", "decode_ms": 1876.4, "decode_tok_s": 0.53, "prefill_ms": 15331.0, "prefill_tok_s": 0.52},
+    {"name": "sdt-75%-simd-fp32", "decode_ms": 603.9, "decode_tok_s": 1.66, "prefill_ms": 3038.6, "prefill_tok_s": 2.63},
+    {"name": "sdt-75%-tied-simd-fp32", "decode_ms": 425.9, "decode_tok_s": 2.35, "prefill_ms": 3042.2, "prefill_tok_s": 2.63},
+    {"name": "sdt-50%-simd-fp32", "decode_ms": 616.9, "decode_tok_s": 1.62, "prefill_ms": 3032.3, "prefill_tok_s": 2.64},
+    {"name": "sdt-0%-simd-fp32", "decode_ms": 358.3, "decode_tok_s": 2.79, "prefill_ms": 2802.8, "prefill_tok_s": 2.85},
+    {"name": "sdt-75%-simd-tokenout-fp32", "decode_ms": 599.7, "decode_tok_s": 1.67, "prefill_ms": 4794.3, "prefill_tok_s": 1.67},
+    {"name": "q4k-fp32", "decode_ms": 2803.6, "decode_tok_s": 0.36, "prefill_ms": 13263.8, "prefill_tok_s": 0.60}
+  ]
+}
