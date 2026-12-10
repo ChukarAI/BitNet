@@ -1,4 +1,4 @@
-# llama.cpp patch for SDT (Stage 3)
+# llama.cpp patch for SDT (Stages 3–4)
 
 This directory holds the patch that wires SDT into the vendored
 `llama.cpp` fork (`3rdparty/llama.cpp`, pinned at
@@ -6,6 +6,12 @@ This directory holds the patch that wires SDT into the vendored
 copy change in the submodule**, not a commit there: the submodule
 belongs to another fork and cannot be pushed from here. The patch file
 is the committable artifact; apply it to reproduce the build.
+
+Stage 3 registered the ggml types and the loader. Stage 4 adds
+in-memory conversion (no cache file), passthrough for non-SDT
+tensors, and full-model Qwen3 wiring (row-bias in the graph). The
+patch file is cumulative: one file, `0001-...patch`, covers Stages
+3–4.
 
 ## Apply
 
@@ -23,10 +29,11 @@ cmake -B build -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
     -DLLAMA_BUILD_TOOLS=OFF -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j4 --target llama
 
-# Stage 1+2 tests (must stay green) + Stage-3 loader tests
+# Stage 1+2 tests (must stay green) + Stage-3/4 loader and e2e tests
 make -C src/sdt test
 python3 utils/test_sdt_export.py
 python3 utils/test_llama_load.py
+python3 utils/test_e2e.py
 ```
 
 ## Design (why it looks this way)
@@ -41,11 +48,15 @@ ids, never the file ids. Only 1000/1001 ever go in a file.
 **The file layout is not the ggml layout.** An SDT file stores one
 blob per tensor (all code1, then code2, scales, bias). ggml expects
 per-block data (128 weights per block). The loader converts: it
-detects SDT files by the `sdt.format_version` metadata key, repacks
-blobs into canonical blocks, and writes a converted GGUF next to the
-source (`<file>.sdt-converted.gguf`, a cache) which the stock loader
-then reads. v1 (2-bit) files convert losslessly to the same canonical
-blocks as v2 (trit).
+detects SDT files by the `sdt.format_version` metadata key and
+repacks blobs into canonical blocks. **Stage 4: the conversion is in
+memory** — `sdt_gguf_convert_to_buffer` returns GGUF bytes, the
+loader owns them, and a memory-backed `llama_file` (mmap disabled
+for it) feeds `gguf_init_from_buffer`. No `<file>.sdt-converted.gguf`
+cache is written, so read-only directories work. v1 (2-bit) files
+convert losslessly to the same canonical blocks as v2 (trit).
+Non-SDT tensors pass through unchanged (plain scalar types only),
+so F32 embeddings/norms can live in the same file as SDT linears.
 
 **Canonical block (in memory only):** 128 weights, trit-packed codes
 (26 bytes) + fp16 scales: T1 = 28 bytes, T2 = 56 bytes.
@@ -77,12 +88,32 @@ accepts the SDT types (checks fp16 scales + trit bytes), so
   `llama_model_loader`; `ggml_mul_mat` + `beta * sum(x)` matches the
   Stage-2 kernel on all 5 tensors, max err **1.19e-07** (tolerance
   1e-6).
-- Converted-file structure verified: 2× tensors, types 43/44, F32
-  `.row_bias` `[O]`.
+- No converted cache file is written (Stage 4); a file in a
+  read-only directory loads fine.
 - Invalid trit byte `0xFF`, truncated file, and unknown tensor type
-  999 are all rejected by the loader.
+  999 are all rejected by the loader — and, via the new
+  `--loader-only` mode (which constructs only the llama.cpp loader,
+  no Stage-2 reference load first), proven to be rejected by the
+  llama.cpp loader itself. A good file is accepted by
+  `--loader-only` as a control.
 - Stage 1+2 tests stay green: `test_sdt.cpp` 399 checks, 0 failures;
   `utils/test_sdt_export.py` ALL PASS.
+
+`python3 utils/test_e2e.py` — **ALL E2E TESTS PASS**: a tiny
+synthetic Qwen3 SDT model (2 layers, mixed tied/free/T1 linears)
+runs a full forward + 3 greedy generation steps through the public
+llama.cpp API; every step's logits match an independent float64
+numpy reference within **3.6e-07** (tolerance 1e-6), greedy tokens
+match the reference argmax at every step. The driver uses F32 KV
+cache and disabled flash attention so the comparison measures SDT
+math (default F16 KV moves the logits ~5e-4, flash attention
+~1.2e-3 — both measured, both llama.cpp runtime properties).
+
+Server smoke test: `llama-server` loads the tiny SDT model,
+`/health` returns ok. `/completion` crashes the server process
+because the fixture has `tokenizer.ggml.model=no_vocab` (vocab type
+NONE) — a fixture limitation, not an SDT failure; generation is
+proven by the C-API e2e test above.
 
 Bug found and fixed while testing (worth knowing if you touch this
 code): the converter's `unpack_trit` computed the group size from the
@@ -101,22 +132,36 @@ codes left in the *current 128-code block*. Same fix applied to
 - `ggml/src/ggml.c`: base traits (block size, type size, dequantize).
 - `ggml/src/ggml-cpu/quants.{h,c}`: scalar `vec_dot` (double accumulation).
 - `ggml/src/ggml-cpu/ggml-cpu.c`: CPU traits (`vec_dot`, `vec_dot_type=F32`).
-- `include/llama.h`, `src/llama-model-loader.cpp`: `LLAMA_FTYPE` 44/45,
-  name mapping, loader hook (detect + convert).
+- `include/llama.h`, `src/llama-model-loader.{cpp,h}`: `LLAMA_FTYPE`
+  44/45, name mapping, loader hook (detect + convert in memory),
+  `sdt_converted_buf` owned by the loader.
+- `src/llama-mmap.{h,cpp}`: memory-backed `llama_file` (caller-owned
+  buffer, mmap disabled for it).
+- `src/llama-model.h`, `src/llama-graph.{h,cpp}`,
+  `src/models/qwen3.cpp` (Stage 4): per-layer SDT row-bias fields,
+  `build_sdt_mm` (linear + `beta * sum(x)` outer product), Qwen3
+  q/k/v/o + FFN + lm_head wiring.
 - `src/sdt-convert.{h,cpp}` (new): detection + conversion + GGUF writer.
 - `src/CMakeLists.txt`: adds `sdt-convert.cpp`.
 
-It does NOT touch model architecture code, the sampler, the server,
-or any existing quantizer. No upstream PR is intended for this patch:
-the type ids are a local experimental allocation, and the file format
-is ChukarAI's own. If upstream allocation is ever granted, only the
+It does NOT touch the sampler, the server, or any existing
+quantizer. No upstream PR is intended for this patch: the type ids
+are a local experimental allocation, and the file format is
+ChukarAI's own. If upstream allocation is ever granted, only the
 local ids (43/44) change.
 
 ## Known limits
 
 - Scalar `vec_dot` only, single-threaded in the test; no SIMD yet.
-- The converted file is a cache next to the source; the loader does
-  not delete it. A later stage can move conversion in-memory.
-- `llama.cpp` still cannot run a full SDT *model* end to end: that
-  needs architecture wiring (a model whose layers are SDT tensors),
-  which is Stage 4, not this patch.
+- SDT loading disables mmap and copies from the converted in-memory
+  buffer; not zero-copy.
+- Detection scans only the first 1 MiB of metadata; `FILE*`/split
+  loading paths are not converted.
+- Passthrough is limited to plain scalar tensor types and 1-D/2-D
+  tensors.
+- Only Qwen3 is wired for full-model SDT; other architectures do
+  not load/use `.row_bias`. Fused-QKV and BitNet-per-projection-norm
+  combinations are not wired.
+- The server `/completion` path needs a real vocab; the tiny test
+  model has `no_vocab` and the server aborts on any completion
+  (fixture limitation, see test results).

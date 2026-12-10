@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""Build a tiny synthetic Qwen3 model with SDT-quantized linears.
+
+Writes a mixed GGUF v3 file: SDT tensors (types 1000/1001) for every
+linear (q/k/v/o, gate/up/down, lm_head) and F32 tensors for the token
+embedding and all norms. Also writes an .npz with the exact stored
+banks (fp16-cast scales, as in the file) plus the F32 tensors, so the
+Python reference forward (utils/test_e2e.py) can reproduce the model
+bit-for-bit from the same numbers llama.cpp reads.
+
+Tiny config (all linear input dims are multiples of 128, so no column
+padding is needed; the model path requires exact shape matches):
+  n_embd=128, n_layer=2, n_head=4, n_head_kv=2, n_ff=256,
+  n_vocab=256, head_dim=32, rope_theta=10000, eps=1e-6.
+
+Layer mix (exercises every SDT path):
+  layer 0: all linears T2 tied (ratio 1/3 -> 9-level path)
+  layer 1: all linears T2 free (ratio 0.38), except attn_v which is T1
+  lm_head: T2 tied
+
+Usage:
+    python3 utils/sdt_make_tiny_qwen3.py --output model.gguf --npz model.npz
+"""
+import argparse
+import json
+import struct
+import sys
+
+import numpy as np
+
+sys.path.insert(0, __file__.rsplit("/", 1)[0])
+from sdt_export import (
+    ALIGNMENT, GROUP_SIZE, SDT_T1, SDT_T2, _arr_u64, _f32, _gguf_metadata,
+    _gguf_string, _pack_codes_trit, _pad_columns, _s, _u32,
+    MT_ARRAY, MT_FLOAT32, MT_STRING, MT_UINT32,
+)
+
+N_EMBD = 128
+N_LAYER = 2
+N_HEAD = 4
+N_HEAD_KV = 2
+N_FF = 256
+N_VOCAB = 256
+HEAD_DIM = 32
+ROPE_THETA = 10000.0
+EPS = 1e-6
+CTX = 512
+
+GGML_F32 = 0
+
+
+def quantize_sdt(W, t2=True, ratio=1.0 / 3.0, beta_scale=0.005, rng=None):
+    """W: float32 [O, I] (I multiple of 128) -> SDT bank dict.
+
+    alpha1 = per-(row, group) max|W|; code1 = clip(round(W/alpha1)).
+    T2: alpha2 = ratio * alpha1; code2 = clip(round(residual/alpha2)).
+    row_bias ~ N(0, beta_scale). The bank is what the file stores
+    (after the fp16 cast in the writer); the reference dequantizes
+    from the stored values.
+    """
+    W = W.astype(np.float32)
+    O, I = W.shape
+    assert I % GROUP_SIZE == 0
+    G = I // GROUP_SIZE
+    code1 = np.zeros_like(W, dtype=np.int8)
+    alpha1 = np.zeros((O, G), dtype=np.float32)
+    for g in range(G):
+        blk = W[:, g * GROUP_SIZE:(g + 1) * GROUP_SIZE]
+        a1 = np.abs(blk).max(axis=1).astype(np.float32)
+        a1 = np.where(a1 == 0, np.float32(1.0), a1)
+        alpha1[:, g] = a1
+        code1[:, g * GROUP_SIZE:(g + 1) * GROUP_SIZE] = np.clip(
+            np.round(blk / a1[:, None]), -1, 1).astype(np.int8)
+    bank = {"code1": code1, "alpha1": alpha1}
+    if t2:
+        a1e = np.repeat(alpha1, GROUP_SIZE, axis=1)
+        resid = W - code1.astype(np.float32) * a1e
+        alpha2 = (alpha1 * np.float32(ratio)).astype(np.float32)
+        a2e = np.repeat(alpha2, GROUP_SIZE, axis=1)
+        code2 = np.clip(np.round(resid / a2e), -1, 1).astype(np.int8)
+        bank["code2"] = code2
+        bank["alpha2"] = alpha2
+    bank["row_bias"] = rng.normal(0.0, beta_scale, size=O).astype(np.float32)
+    return bank
+
+
+def sdt_blob(bank):
+    """Pack one bank to a file blob (trit, fp16 scales)."""
+    kind_t2 = "code2" in bank
+    code1 = _pad_columns(bank["code1"], bank["alpha1"].shape[1])
+    blob = _pack_codes_trit(code1)
+    if kind_t2:
+        code2 = _pad_columns(bank["code2"], bank["alpha1"].shape[1])
+        blob += _pack_codes_trit(code2)
+    a1h = bank["alpha1"].astype(np.float16)
+    blob += a1h.astype("<f2").tobytes(order="C")
+    if kind_t2:
+        if abs(float(bank["alpha2"][0, 0] / bank["alpha1"][0, 0]) - 1.0 / 3.0) < 1e-6:
+            # Tied: closest fp16 to a 1/3 ratio against stored alpha1.
+            a2h = (a1h.astype(np.float32) / 3.0).astype(np.float16)
+        else:
+            a2h = bank["alpha2"].astype(np.float16)
+        blob += a2h.astype("<f2").tobytes(order="C")
+    bh = bank["row_bias"].astype(np.float16)
+    blob += bh.astype("<f2").tobytes(order="C")
+    return blob, SDT_T2 if kind_t2 else SDT_T1
+
+
+def stored_bank(bank):
+    """The exact values the file stores (fp16-cast scales)."""
+    out = {"code1": bank["code1"]}
+    a1h = bank["alpha1"].astype(np.float16).astype(np.float32)
+    out["alpha1"] = a1h
+    if "code2" in bank:
+        out["code2"] = bank["code2"]
+        if abs(float(bank["alpha2"][0, 0] / bank["alpha1"][0, 0]) - 1.0 / 3.0) < 1e-6:
+            out["alpha2"] = (a1h / 3.0).astype(np.float16).astype(np.float32)
+        else:
+            out["alpha2"] = bank["alpha2"].astype(np.float16).astype(np.float32)
+    out["row_bias"] = bank["row_bias"].astype(np.float16).astype(np.float32)
+    return out
+
+
+def build(seed=1234):
+    rng = np.random.default_rng(seed)
+    banks = {}   # name -> stored bank (for the reference)
+    f32t = {}    # name -> float32 array (for the reference + file)
+    tensors = []  # (name, type_id, dims [ne0, ne1...], blob bytes)
+
+    def add_sdt(name, W, t2=True, ratio=1.0 / 3.0):
+        bank = quantize_sdt(W, t2=t2, ratio=ratio, rng=rng)
+        blob, tid = sdt_blob(bank)
+        O, I = W.shape
+        tensors.append((name, tid, [I, O], blob))
+        banks[name] = stored_bank(bank)
+
+    def add_f32(name, arr):
+        arr = np.ascontiguousarray(arr, dtype=np.float32)
+        # GGUF dims are [ne0, ne1, ...] (ne0 fastest); a numpy (R, C)
+        # array stores C-contiguous rows, i.e. ne0=C, ne1=R.
+        tensors.append((name, GGML_F32, list(reversed(arr.shape)),
+                        arr.tobytes(order="C")))
+        f32t[name] = arr
+
+    # Embeddings + output (F32 embd, SDT lm_head).
+    add_f32("token_embd.weight",
+            rng.normal(0, 0.05, size=(N_VOCAB, N_EMBD)).astype(np.float32))
+    add_f32("output_norm.weight",
+            (1.0 + rng.normal(0, 0.02, size=N_EMBD)).astype(np.float32))
+    add_sdt("output.weight",
+            rng.normal(0, 0.05, size=(N_VOCAB, N_EMBD)).astype(np.float32),
+            t2=True, ratio=1.0 / 3.0)
+
+    for il in range(N_LAYER):
+        p = f"blk.{il}."
+        add_f32(p + "attn_norm.weight",
+                (1.0 + rng.normal(0, 0.02, size=N_EMBD)).astype(np.float32))
+        add_f32(p + "attn_q_norm.weight",
+                (1.0 + rng.normal(0, 0.02, size=HEAD_DIM)).astype(np.float32))
+        add_f32(p + "attn_k_norm.weight",
+                (1.0 + rng.normal(0, 0.02, size=HEAD_DIM)).astype(np.float32))
+        add_f32(p + "ffn_norm.weight",
+                (1.0 + rng.normal(0, 0.02, size=N_EMBD)).astype(np.float32))
+        tied = il == 0
+        ratio = 1.0 / 3.0 if tied else 0.38
+        add_sdt(p + "attn_q.weight",
+                rng.normal(0, 0.05, size=(N_EMBD, N_EMBD)).astype(np.float32),
+                t2=True, ratio=ratio)
+        add_sdt(p + "attn_k.weight",
+                rng.normal(0, 0.05, size=(N_HEAD_KV * HEAD_DIM, N_EMBD)).astype(np.float32),
+                t2=True, ratio=ratio)
+        add_sdt(p + "attn_v.weight",
+                rng.normal(0, 0.05, size=(N_HEAD_KV * HEAD_DIM, N_EMBD)).astype(np.float32),
+                t2=tied, ratio=ratio)  # layer 0: T2 tied; layer 1: T1-only
+        add_sdt(p + "attn_output.weight",
+                rng.normal(0, 0.05, size=(N_EMBD, N_HEAD * HEAD_DIM)).astype(np.float32),
+                t2=True, ratio=ratio)
+        add_sdt(p + "ffn_gate.weight",
+                rng.normal(0, 0.05, size=(N_FF, N_EMBD)).astype(np.float32),
+                t2=True, ratio=ratio)
+        add_sdt(p + "ffn_up.weight",
+                rng.normal(0, 0.05, size=(N_FF, N_EMBD)).astype(np.float32),
+                t2=True, ratio=ratio)
+        add_sdt(p + "ffn_down.weight",
+                rng.normal(0, 0.05, size=(N_EMBD, N_FF)).astype(np.float32),
+                t2=True, ratio=ratio)
+
+    cols_list = [t[2][0] for t in tensors]  # unpadded ne0 per tensor
+    metadata = [
+        ("general.architecture", MT_STRING, _s("qwen3")),
+        ("general.name", MT_STRING, _s("tiny-qwen3-sdt")),
+        ("general.alignment", MT_UINT32, _u32(ALIGNMENT)),
+        ("general.file_type", MT_UINT32, _u32(44)),
+        ("qwen3.context_length", MT_UINT32, _u32(CTX)),
+        ("qwen3.embedding_length", MT_UINT32, _u32(N_EMBD)),
+        ("qwen3.block_count", MT_UINT32, _u32(N_LAYER)),
+        ("qwen3.feed_forward_length", MT_UINT32, _u32(N_FF)),
+        ("qwen3.attention.head_count", MT_UINT32, _u32(N_HEAD)),
+        ("qwen3.attention.head_count_kv", MT_UINT32, _u32(N_HEAD_KV)),
+        ("qwen3.attention.layer_norm_rms_epsilon", MT_FLOAT32, _f32(EPS)),
+        ("qwen3.rope.freq_base", MT_FLOAT32, _f32(ROPE_THETA)),
+        ("qwen3.rope.dimension_count", MT_UINT32, _u32(HEAD_DIM)),
+        ("qwen3.vocab_size", MT_UINT32, _u32(N_VOCAB)),
+        ("tokenizer.ggml.model", MT_STRING, _s("no_vocab")),
+        ("sdt.format_version", MT_UINT32, _u32(2)),
+        ("sdt.group_size", MT_UINT32, _u32(GROUP_SIZE)),
+        ("sdt.packing", MT_STRING, _s("trit")),
+        ("sdt.cols", MT_ARRAY, _arr_u64(cols_list)),
+    ]
+    return tensors, metadata, banks, f32t
+
+
+def write_gguf(tensors, metadata, output_path):
+    header = struct.pack("<IIQQ", 0x46554747, 3, len(tensors), len(metadata))
+    meta_bytes = _gguf_metadata(metadata)
+    info_blobs = []
+    for name, type_id, dims, blob in tensors:
+        info = _gguf_string(name)
+        info += struct.pack("<I", len(dims))
+        for d in dims:
+            info += struct.pack("<Q", d)
+        info += struct.pack("<I", type_id)
+        info += struct.pack("<Q", 0)
+        info_blobs.append(info)
+    infos_len = sum(len(b) for b in info_blobs)
+    data_start = len(header) + len(meta_bytes) + infos_len
+    data_start = (data_start + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
+    offset = 0
+    infos = b""
+    data = b""
+    for (_, _, _, blob), info in zip(tensors, info_blobs):
+        offset = (offset + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
+        infos += info[:-8] + struct.pack("<Q", offset)
+        data += b"\x00" * (offset - len(data))
+        data += blob
+        offset += len(blob)
+    with open(output_path, "wb") as f:
+        f.write(header)
+        f.write(meta_bytes)
+        f.write(infos)
+        f.write(b"\x00" * (data_start - f.tell()))
+        f.write(data)
+    return data_start + len(data)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--output", required=True, help="output .gguf file")
+    ap.add_argument("--npz", required=True, help="output .npz with banks")
+    ap.add_argument("--seed", type=int, default=1234)
+    args = ap.parse_args(argv)
+    tensors, metadata, banks, f32t = build(seed=args.seed)
+    n_bytes = write_gguf(tensors, metadata, args.output)
+    save = {}
+    for name, bank in banks.items():
+        for k, v in bank.items():
+            save[f"{name}.{k}"] = v
+    for name, arr in f32t.items():
+        save[f"F32:{name}"] = arr
+    save["__config__"] = np.array([N_EMBD, N_LAYER, N_HEAD, N_HEAD_KV,
+                                   N_FF, N_VOCAB, HEAD_DIM], dtype=np.int64)
+    np.savez(args.npz, **save)
+    n_sdt = sum(1 for t in tensors if t[1] in (SDT_T1, SDT_T2))
+    print(json.dumps({"tensors": len(tensors), "sdt_tensors": n_sdt,
+                      "f32_tensors": len(tensors) - n_sdt,
+                      "file_bytes": n_bytes}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

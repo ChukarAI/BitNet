@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage-3 tests: SDT GGUF files load through llama.cpp.
+"""Stage-3/4 tests: SDT GGUF files load through llama.cpp.
 
 Builds the C++ smoke test (src/sdt/test_llama_load.cpp) against the
 llama.cpp build in 3rdparty/llama.cpp/build, exports synthetic v2
@@ -8,8 +8,9 @@ llama.cpp build in 3rdparty/llama.cpp/build, exports synthetic v2
   * each file loads through llama_model_loader (types 43/44 + F32
     .row_bias tensors) and the ggml_mul_mat forward matches the
     Stage-2 kernel within 1e-6 (done by the C++ binary)
-  * the converted file (<file>.sdt-converted.gguf) has the expected
-    tensors (2x count, ggml types, bias tensors)
+  * conversion is in-memory (Stage 4): no .sdt-converted.gguf cache
+    file is written next to the source, and a file in a read-only
+    directory loads fine
   * corrupt files are rejected by the loader (invalid trit byte,
     truncated file, unknown tensor type 999)
 
@@ -126,26 +127,27 @@ def main():
             print(r.stdout[-1500:])
             print(r.stderr[-1500:])
 
-    # --- converted file structure (v2) --------------------------------
-    # read_gguf assumes the SDT layout (2-D tensors), so parse the
-    # converted file's header with a small local reader.
-    conv = files["v2"] + ".sdt-converted.gguf"
-    check(os.path.exists(conv), "converted file written next to the source")
-    if os.path.exists(conv):
-        conv_tensors = _read_gguf_header(conv)
-        names = [t[0] for t in conv_tensors]
-        check(len(conv_tensors) == 2 * len(layers), "converted tensor count is 2x")
-        for name in layers:
-            check(name in names, f"converted has {name}")
-            check(name + ".row_bias" in names, f"converted has {name}.row_bias")
-        for name, dims, typ in conv_tensors:
-            if name.endswith(".row_bias"):
-                check(typ == 0, f"{name} is F32")
-                check(dims == [banks[name.removesuffix(".row_bias")]["row_bias"].shape[0]],
-                      f"{name} shape is [O]")
-            else:
-                check(typ in (43, 44), f"{name} type is 43/44 (got {typ})")
-                check(len(dims) == 2, f"{name} is 2-D")
+    # --- in-memory conversion (Stage 4) ------------------------------
+    # No cache file may be written next to any source file, and the
+    # model must load from a read-only directory.
+    for tag, path in files.items():
+        check(not os.path.exists(path + ".sdt-converted.gguf"),
+              f"no converted cache file written for {tag}")
+    ro_dir = os.path.join(tmp, "readonly")
+    os.makedirs(ro_dir)
+    import shutil
+    ro_path = os.path.join(ro_dir, "model-v2.gguf")
+    shutil.copy(files["v2"], ro_path)
+    os.chmod(ro_path, 0o444)
+    os.chmod(ro_dir, 0o555)
+    r = run([test_bin, ro_path], expect=0)
+    check(r.returncode == 0, "SDT file loads from a read-only directory")
+    if r.returncode != 0:
+        print("  --- output ---")
+        print(r.stdout[-1500:])
+        print(r.stderr[-1500:])
+    os.chmod(ro_dir, 0o755)
+    os.chmod(ro_path, 0o644)
 
     # --- corrupt files are rejected -----------------------------------
     v2 = files["v2"]
@@ -180,12 +182,18 @@ def main():
     open(bad_path, "wb").write(bytes(bad))
     r = run([test_bin, bad_path], expect=None)
     check(r.returncode != 0, "invalid trit byte 0xFF rejected by the loader")
+    r = run([test_bin, "--loader-only", bad_path], expect=None)
+    check(r.returncode != 0,
+          "invalid trit byte 0xFF rejected by the llama.cpp loader directly")
 
     # (b) truncated file.
     trunc_path = os.path.join(tmp, "bad-trunc.gguf")
     open(trunc_path, "wb").write(raw[: len(raw) // 2])
     r = run([test_bin, trunc_path], expect=None)
     check(r.returncode != 0, "truncated file rejected by the loader")
+    r = run([test_bin, "--loader-only", trunc_path], expect=None)
+    check(r.returncode != 0,
+          "truncated file rejected by the llama.cpp loader directly")
 
     # (c) unknown tensor type 999: patch the first tensor info's type.
     with open(v2, "rb") as f:
@@ -207,6 +215,15 @@ def main():
     open(bad2_path, "wb").write(bytes(bad2))
     r = run([test_bin, bad2_path], expect=None)
     check(r.returncode != 0, "unknown tensor type 999 rejected by the loader")
+    r = run([test_bin, "--loader-only", bad2_path], expect=None)
+    check(r.returncode != 0,
+          "unknown tensor type 999 rejected by the llama.cpp loader directly")
+
+    # Control: a good file must be ACCEPTED by --loader-only, so the
+    # three rejections above are the loader rejecting, not the mode
+    # itself always failing.
+    r = run([test_bin, "--loader-only", v2], expect=None)
+    check(r.returncode == 0, "good file accepted by --loader-only")
 
     print()
     if FAILURES:
@@ -216,28 +233,6 @@ def main():
         return 1
     print("ALL LLAMA-LOAD TESTS PASS")
     return 0
-
-
-def _read_gguf_header(path):
-    """Minimal GGUF header reader: returns [(name, dims, type)]."""
-    with open(path, "rb") as f:
-        hdr = f.read(24)
-        _, _, n_tensors, n_kv = struct.unpack("<IIQQ", hdr)
-        for _ in range(n_kv):
-            (klen,) = struct.unpack("<Q", f.read(8))
-            f.seek(klen, 1)
-            (vtype,) = struct.unpack("<I", f.read(4))
-            _skip_value(f, vtype)
-        out = []
-        for _ in range(n_tensors):
-            (nlen,) = struct.unpack("<Q", f.read(8))
-            name = f.read(nlen).decode()
-            (ndims,) = struct.unpack("<I", f.read(4))
-            dims = list(struct.unpack("<%dQ" % ndims, f.read(8 * ndims)))
-            (ttype,) = struct.unpack("<I", f.read(4))
-            f.read(8)
-            out.append((name, dims, ttype))
-        return out
 
 
 def _skip_value(f, vtype):

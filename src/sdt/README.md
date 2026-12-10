@@ -1,4 +1,4 @@
-# SDT engine — Stage 3 (ggml registration + llama.cpp loader + float-acc prefill)
+# SDT engine — Stage 4 (full-model Qwen3 wiring + in-memory conversion + e2e)
 
 Self-contained SDT support inside the BitNet fork, plus a patch for the
 vendored `llama.cpp` submodule (`src/sdt/llama-patch/`) that registers
@@ -11,9 +11,11 @@ Stage 1 (2026-12-09, branch `sdt/stage-1`, commit `b7e7ef8`) proved
 format + exporter + loader + two-pass kernel. Stage 2 (2026-12-10,
 branch `sdt/stage-2`, commit `0ab2978`) fused the kernel, added the
 9-level path, shipped trit packing, and measured the kernel against a
-scalar Q4_K_M baseline. Stage 3 (2026-12-10, branch `sdt/stage-3`)
-wires SDT into ggml/llama.cpp and runs the float-acc prefill
-experiment.
+scalar Q4_K_M baseline. Stage 3 (2026-12-10, branch `sdt/stage-3`,
+commit `4326f1d`) wires SDT into ggml/llama.cpp and runs the float-acc
+prefill experiment. Stage 4 (2026-12-10, branch `sdt/stage-4`) wires
+a full Qwen3 model end to end, converts in memory, and re-measures
+the Stage-3 float-acc anomaly with interleaved runs.
 
 ## What Stage 2 is
 
@@ -61,22 +63,77 @@ Full design in `llama-patch/README.md`. Short version:
 - **Loader conversion** — SDT files are sectioned blobs, not ggml
   per-block layout, so the loader (`src/sdt-convert.cpp`) detects an
   SDT file, validates it fail-closed (same rules as the Stage-2
-  loader), repacks it into canonical ggml blocks, and writes
-  `<file>.sdt-converted.gguf` next to the source. v1 (2-bit) converts
-  losslessly to trit. Corrupt files throw before any tensor loads.
+  loader), and repacks it into canonical ggml blocks. **Stage 4:
+  the conversion is in memory** (`sdt_gguf_convert_to_buffer` +
+  memory-backed `llama_file` + `gguf_init_from_buffer`); no
+  `<file>.sdt-converted.gguf` cache is written, so read-only
+  directories work (tested). v1 (2-bit) converts losslessly to trit.
+  Corrupt files throw before any tensor loads. mmap is disabled for
+  SDT files (data is copied from the converted buffer) — a
+  performance/memory limitation, not zero-copy yet.
 - **Smoke test** — `utils/test_llama_load.py` loads synthetic v2, v1
   and tied files through `llama_model_loader`, runs `ggml_mul_mat`
   + bias, and compares against the Stage-2 kernel: **all 5 tensors
-  match, max err 1.19e-07** (tolerance 1e-6). Converted-file structure
-  (2× tensors, types 43/44, F32 `.row_bias` `[O]`) verified. Invalid
-  trit byte `0xFF`, truncated file, and unknown type 999 are all
-  rejected by the loader. **ALL LLAMA-LOAD TESTS PASS.**
-- **Known limits** — the converted file is a cache next to the
-  source (read-only directory fails; in-memory conversion is a later
-  stage); `FILE*`/split paths are not converted; only the mul_mat
-  path is implemented; full model architecture wiring (attention,
-  sampler, server) is **not** done — Stage 3 proves load + forward,
-  not end-to-end generation.
+  match, max err 1.19e-07** (tolerance 1e-6). Invalid trit byte
+  `0xFF`, truncated file, and unknown type 999 are all rejected by
+  the loader. **Stage 4 adds `--loader-only` mode** to the C++
+  driver: it constructs only the llama.cpp loader (no Stage-2
+  reference load first), proving the llama.cpp loader itself
+  rejects the three corrupt files — the normal mode loads the
+  Stage-2 reference first and would mask that. A good file is
+  accepted by `--loader-only` as a control. **ALL LLAMA-LOAD TESTS
+  PASS.**
+- **Known limits** — `FILE*`/split paths are not converted;
+  detection scans only the first 1 MiB of metadata; passthrough is
+  limited to plain scalar types (F32/F16/I8/I16/I32/I64/F64) and
+  1-D/2-D tensors; only the mul_mat path is implemented; full model
+  architecture wiring is Stage 4 (below).
+
+## Stage 4: full-model Qwen3 wiring + in-memory conversion + e2e
+
+- **In-memory conversion** — see the Stage 3 loader note above:
+  `sdt_gguf_convert_to_buffer` returns GGUF bytes, the loader owns
+  them in `sdt_converted_buf`, and a memory-backed `llama_file`
+  (mmap disabled for it) feeds `gguf_init_from_buffer`. No cache file
+  is written; a file in a read-only directory loads fine (tested).
+  The converter also passes non-SDT tensors through unchanged, so
+  F32 embeddings/norms can live in the same file as SDT linears.
+- **Qwen3 wiring** — `llama-model.h` holds per-layer SDT row-bias
+  fields (`wq_sdt_b`, `wk_sdt_b`, `wv_sdt_b`, `wo_sdt_b`,
+  `ffn_gate_sdt_b`, `ffn_down_sdt_b`, `ffn_up_sdt_b`) plus
+  `output_sdt_b` for the lm_head. `llm_graph_context::build_sdt_mm`
+  runs the linear then adds `beta * sum(x)` as an outer product
+  (`ggml_sum_rows` + `ggml_mul_mat` of reshaped beta). `qwen3.cpp`
+  uses it for q/k/v, the attention output projection (attention
+  output first, then the SDT linear — `build_attn` cannot add the
+  input-dependent beta term), the explicit SwiGLU FFN branch, and
+  the lm_head. Only Qwen3 is wired; other architectures do not
+  load/use `.row_bias`. Fused-QKV and BitNet-per-projection-norm
+  combinations are not wired.
+- **End-to-end test** — `utils/sdt_make_tiny_qwen3.py` builds a tiny
+  synthetic Qwen3 SDT model (n_embd 128, 2 layers, 4 heads, 2 kv
+  heads, n_ff 256, vocab 256; layer 0 all T2 tied, layer 1 all T2
+  free except attn_v T1, lm_head T2 tied; F32 embedding/norms) plus
+  an `.npz` of the exact stored banks. `utils/test_e2e.py` runs it
+  through the public llama.cpp API (prompt `[3, 17, 42, 9, 200]`,
+  3 greedy steps) and compares every step's logits against an
+  independent float64 numpy reference: **all 4 steps pass, max err
+  3.2e-07 / 3.6e-07 / 2.7e-07 / 2.8e-07** (tolerance 1e-6), greedy
+  tokens match the reference argmax at every step. The driver uses
+  F32 KV cache and disabled flash attention so the comparison
+  measures SDT math: the default F16 KV cache moves the logits by
+  ~5e-4 and flash attention by ~1.2e-3 (both measured 2026-12-10),
+  which are llama.cpp runtime properties, not SDT.
+- **Server smoke test** — `llama-server` loads the tiny SDT model
+  and `/health` returns ok (in-memory conversion works through the
+  server path). `/completion` (text or token-id prompt) crashes the
+  server process: the fixture has `tokenizer.ggml.model=no_vocab`,
+  so the vocab type is NONE and llama.cpp asserts in
+  `llama-vocab.cpp` when it tries to tokenize/detokenize. This is a
+  fixture limitation, not an SDT failure — generation through the
+  server path is unproven until the fixture has a minimal real
+  vocab; generation itself is proven by the C-API e2e test above.
+- **Float-acc anomaly: resolved as an artifact** — see below.
 
 ## Build & test
 
@@ -84,6 +141,7 @@ Full design in `llama-patch/README.md`. Short version:
 make -C src/sdt test        # C++ unit tests
 python3 utils/test_sdt_export.py   # full pipeline incl. GGUF round-trip
 python3 utils/test_llama_load.py   # llama.cpp load + forward (needs the llama.cpp build, see llama-patch/README.md)
+python3 utils/test_e2e.py          # full-model Qwen3 forward + greedy generation vs float64 reference
 make -C src/sdt bench       # benchmark (takes ~2 min, single thread)
 ```
 
@@ -156,15 +214,18 @@ dequantized weight. The micro Q4_K-like loop supports op-count as a
 major factor, but it used already-float weights, so it does not prove
 the exact allocation of the Q4_K advantage.
 
-**One unresolved anomaly, reported honestly:** in the full-bench
-run, the free float-acc prefill read ~0.35 tok/s — *below* fused
-double (~0.43) — contradicting the isolated tests (96%). Tied
-float-acc behaved as expected in the full bench (~0.51). The
-free-float full-bench number is not reproduced by any isolated test
-and is not quoted as an effect; bench order / cache / memory-state is
-the suspected cause, unproven. The bottleneck conclusion above rests
-on the isolated interleaved tests, not on the full-bench float-acc
-numbers.
+**Stage-4 re-measurement: the anomaly was a bench-order artifact.**
+`src/sdt/bench_floatacc_interleaved.cpp` re-runs the four prefill
+configs at full-bench scale (all 7 Qwen3-1.7B shapes, 8 tokens, x28
+layer blocks) but interleaved round by round (15 rounds, rotating
+order), so load drift hits every config equally. Median results:
+free double 0.43 tok/s, free float 0.45 tok/s (ratio 0.955),
+tied double 0.50 tok/s, tied float 0.53 tok/s (ratio 0.932),
+scalar Q4_K 0.61 tok/s. Free float is now FASTER than double, matching
+the isolated tests (95-96%) — the Stage-3 full-bench 0.35 tok/s does
+not repeat under interleaving and is not quoted as an effect. The
+bottleneck conclusion stands: float accumulation buys ~4.5% (free) /
+~7% (tied) and does not close the Q4_K prefill gap.
 
 ## Known Stage-2 limits (honest)
 
@@ -178,13 +239,15 @@ numbers.
 - Real-model generation probes still wait on SDT+ (Kaggle queue);
   all tests use synthetic weights, as in Stage 1.
 
-## Stage 4 starts here
+## What is next
 
-1. Full model architecture wiring in llama.cpp (attention, norms,
-   sampler, server) so an SDT model runs end to end.
-2. SIMD kernel work — the actual speed stage — measured against
+1. SIMD kernel work — the actual speed stage — measured against
    llama.cpp's SIMD Q4_K_M on the same machine.
-3. Elastic runtime switch (light/heavy from one file).
-4. Real-model export + 8 generation probes once SDT+ lands.
-5. In-memory conversion (drop the converted-file cache) for
-   Vibe Local / Android.
+2. Elastic runtime switch (light/heavy from one file).
+3. Real-model export + 8 generation probes once SDT+ lands.
+4. Minimal-vocab fixture so the server `/completion` smoke test can
+   run end to end (the `no_vocab` fixture crashes the server on any
+   completion — see Stage 4 above).
+5. Wiring SDT row-bias into architectures other than Qwen3, if a
+   real model needs it (fused QKV and BitNet-norm combinations
+   included).

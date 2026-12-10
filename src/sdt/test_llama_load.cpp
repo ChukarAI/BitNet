@@ -37,8 +37,35 @@ double max_abs_err(const std::vector<float> & a, const std::vector<float> & b) {
 } // namespace
 
 int main(int argc, char ** argv) {
+    // --loader-only <file>: construct ONLY the llama.cpp loader (no
+    // Stage-2 reference load first). Exit 0 if the loader accepts the
+    // file, 2 if it rejects it. This proves corrupt files are rejected
+    // by the llama.cpp loader itself: the normal mode loads the
+    // Stage-2 reference first and returns 2 before the llama.cpp
+    // loader is ever constructed, so a corrupt file rejected there
+    // says nothing about the llama.cpp loader.
+    if (argc == 3 && std::strcmp(argv[1], "--loader-only") == 0) {
+        const std::string path = argv[2];
+        try {
+            std::vector<std::string> splits;
+            llama_model_loader ml(nullptr, nullptr, nullptr, path, splits,
+                                  nullptr,
+                                  /*use_mmap*/ false, /*use_direct_io*/ false,
+                                  /*check_tensors*/ true, /*no_alloc*/ true,
+                                  nullptr, nullptr);
+            std::printf("llama.cpp loader accepted %s (%d tensors)\n",
+                        path.c_str(), ml.n_tensors);
+            return 0;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "llama.cpp loader rejected %s: %s\n",
+                         path.c_str(), e.what());
+            return 2;
+        }
+    }
     if (argc != 2) {
-        std::fprintf(stderr, "usage: test_llama_load <sdt-gguf-file>\n");
+        std::fprintf(stderr,
+                     "usage: test_llama_load <sdt-gguf-file>\n"
+                     "       test_llama_load --loader-only <sdt-gguf-file>\n");
         return 2;
     }
     const std::string path = argv[1];

@@ -367,8 +367,267 @@ index 6448a84..7fcff32 100644
              unicode-data.cpp
              unicode.cpp
              unicode.h
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 4c86e43..1cbfac2 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1401,6 +1401,28 @@ ggml_tensor * llm_graph_context::build_lora_mm(
+     return res;
+ }
+ 
++ggml_tensor * llm_graph_context::build_sdt_mm(
++          ggml_tensor * w,
++          ggml_tensor * w_sdt_b,
++          ggml_tensor * cur,
++          ggml_tensor * w_s) const {
++    ggml_tensor * res = build_lora_mm(w, cur, w_s);
++
++    if (w_sdt_b) {
++        // SDT: y = W*x + beta * sum(x), one sum per token.
++        // beta is [O] and sum_rows(x) is [1, N]; their product is the
++        // [O, N] outer product. (Plain ggml_mul cannot broadcast
++        // [O, 1] against [1, N], so this is a tiny mul_mat. In ggml's
++        // convention the weight is transposed: beta reshaped to
++        // [1, O] times sum [1, N] gives [O, N].)
++        ggml_tensor * s = ggml_sum_rows(ctx0, cur);
++        ggml_tensor * beta2 = ggml_reshape_2d(ctx0, w_sdt_b, 1, w_sdt_b->ne[0]);
++        res = ggml_add(ctx0, res, ggml_mul_mat(ctx0, beta2, s));
++    }
++
++    return res;
++}
++
+ ggml_tensor * llm_graph_context::build_lora_mm_id(
+           ggml_tensor * w,   // ggml_tensor * as
+           ggml_tensor * cur, // ggml_tensor * b
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 4b5b75c..67bb6c5 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -935,6 +935,17 @@ struct llm_graph_context {
+               ggml_tensor * cur,
+               ggml_tensor * w_s = nullptr) const;
+ 
++    // SDT mat_mul: build_lora_mm plus the row_bias term beta * sum(x)
++    // when the SDT row-bias tensor is given (nullptr for non-SDT
++    // weights). The bias is input-dependent, so it cannot use the
++    // plain additive-bias fields; it is added after the matmul as the
++    // outer product of beta [O, 1] with sum_rows(input) [1, N].
++    ggml_tensor * build_sdt_mm(
++              ggml_tensor * w,
++              ggml_tensor * w_sdt_b,
++              ggml_tensor * cur,
++              ggml_tensor * w_s = nullptr) const;
++
+     // do mat_mul_id, while optionally apply lora and per-expert scale
+     ggml_tensor * build_lora_mm_id(
+               ggml_tensor * w,   // ggml_tensor * as
+diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
+index ed572da..f9b367b 100644
+--- a/src/llama-mmap.cpp
++++ b/src/llama-mmap.cpp
+@@ -102,7 +102,18 @@ struct llama_file::impl {
+         seek(0, SEEK_SET);
+     }
+ 
++    impl(const uint8_t * data, size_t sz) {
++        is_mem = true;
++        mem_data = data;
++        size = sz;
++        mem_pos = 0;
++        owns_fp = false;
++    }
++
+     size_t tell() const {
++        if (is_mem) {
++            return mem_pos;
++        }
+         LARGE_INTEGER li;
+         li.QuadPart = 0;
+         BOOL ret = SetFilePointerEx(fp_win32, li, &li, FILE_CURRENT);
+@@ -114,6 +125,26 @@ struct llama_file::impl {
+     }
+ 
+     void seek(size_t offset, int whence) const {
++        if (is_mem) {
++            size_t base = 0;
++            if (whence == SEEK_CUR) {
++                base = mem_pos;
++            } else if (whence == SEEK_END) {
++                base = size;
++            }
++            if (whence == SEEK_END) {
++                if (offset > size) {
++                    throw std::runtime_error("seek error: past end of buffer");
++                }
++                mem_pos = size - offset;
++            } else {
++                if (base + offset > size) {
++                    throw std::runtime_error("seek error: past end of buffer");
++                }
++                mem_pos = base + offset;
++            }
++            return;
++        }
+         static_assert(SEEK_SET == FILE_BEGIN, "SEEK_SET != FILE_BEGIN");
+         static_assert(SEEK_CUR == FILE_CURRENT, "SEEK_CUR != FILE_CURRENT");
+         static_assert(SEEK_END == FILE_END, "SEEK_END != FILE_END");
+@@ -127,6 +158,14 @@ struct llama_file::impl {
+     }
+ 
+     void read_raw(void * ptr, size_t len) {
++        if (is_mem) {
++            if (mem_pos + len > size) {
++                throw std::runtime_error("unexpectedly reached end of buffer");
++            }
++            std::memcpy(ptr, mem_data + mem_pos, len);
++            mem_pos += len;
++            return;
++        }
+         size_t bytes_read = 0;
+         while (bytes_read < len) {
+             size_t chunk_size = std::min<size_t>(len - bytes_read, 64*1024*1024);
+@@ -150,6 +189,9 @@ struct llama_file::impl {
+     }
+ 
+     void write_raw(const void * ptr, size_t len) const {
++        if (is_mem) {
++            throw std::runtime_error("cannot write to an in-memory file");
++        }
+         size_t bytes_written = 0;
+         while (bytes_written < len) {
+             size_t chunk_size = std::min<size_t>(len - bytes_written, 64*1024*1024);
+@@ -171,6 +213,9 @@ struct llama_file::impl {
+     }
+ 
+     bool has_direct_io() const {
++        if (is_mem) {
++            return false;
++        }
+         return true;
+     }
+ 
+@@ -232,7 +277,18 @@ struct llama_file::impl {
+         seek(0, SEEK_SET);
+     }
+ 
++    impl(const uint8_t * data, size_t sz) {
++        is_mem = true;
++        mem_data = data;
++        size = sz;
++        mem_pos = 0;
++        owns_fp = false;
++    }
++
+     size_t tell() const {
++        if (is_mem) {
++            return mem_pos;
++        }
+         if (fd == -1) {
+             off_t ret = llama_mmap_ftell(fp);
+             if (ret == -1) {
+@@ -250,6 +306,26 @@ struct llama_file::impl {
+     }
+ 
+     void seek(size_t offset, int whence) const {
++        if (is_mem) {
++            size_t base = 0;
++            if (whence == SEEK_CUR) {
++                base = mem_pos;
++            } else if (whence == SEEK_END) {
++                base = size;
++            }
++            if (whence == SEEK_END) {
++                if (offset > size) {
++                    throw std::runtime_error("seek error: past end of buffer");
++                }
++                mem_pos = size - offset;
++            } else {
++                if (base + offset > size) {
++                    throw std::runtime_error("seek error: past end of buffer");
++                }
++                mem_pos = base + offset;
++            }
++            return;
++        }
+         off_t ret = 0;
+         if (fd == -1) {
+             ret = llama_mmap_fseek(fp, offset, whence);
+@@ -262,6 +338,14 @@ struct llama_file::impl {
+     }
+ 
+     void read_raw_unsafe(void * ptr, size_t len) {
++        if (is_mem) {
++            if (mem_pos + len > size) {
++                throw std::runtime_error("unexpectedly reached end of buffer");
++            }
++            std::memcpy(ptr, mem_data + mem_pos, len);
++            mem_pos += len;
++            return;
++        }
+         if (len == 0) {
+             return;
+         }
+@@ -355,6 +439,9 @@ struct llama_file::impl {
+     }
+ 
+     void write_raw(const void * ptr, size_t len) const {
++        if (is_mem) {
++            throw std::runtime_error("cannot write to an in-memory file");
++        }
+         if (len == 0) {
+             return;
+         }
+@@ -393,6 +480,13 @@ struct llama_file::impl {
+     FILE * fp{};
+     size_t size{};
+     bool owns_fp = true;
++
++    // In-memory file state (used when constructed from a buffer).
++    bool is_mem = false;
++    const uint8_t * mem_data = nullptr;
++    // Mutable: seek() is const (FILE* seeks are too), but the memory
++    // position is part of the file state.
++    mutable size_t mem_pos = 0;
+ };
+ 
+ llama_file::llama_file(const char * fname, const char * mode, const bool use_direct_io) :
+@@ -400,6 +494,8 @@ llama_file::llama_file(const char * fname, const char * mode, const bool use_dir
+ 
+ llama_file::llama_file(FILE * file) : pimpl(std::make_unique<impl>(file)) {}
+ 
++llama_file::llama_file(const uint8_t * data, size_t size) : pimpl(std::make_unique<impl>(data, size)) {}
++
+ llama_file::~llama_file() = default;
+ 
+ size_t llama_file::tell() const { return pimpl->tell(); }
+@@ -409,6 +505,9 @@ size_t llama_file::read_alignment() const { return pimpl->read_alignment(); }
+ bool llama_file::has_direct_io() const { return pimpl->has_direct_io(); }
+ 
+ int llama_file::file_id() const {
++    if (pimpl->is_mem) {
++        return -1; // no file descriptor for an in-memory file
++    }
+ #ifdef _WIN32
+     return _fileno(pimpl->fp);
+ #else
+diff --git a/src/llama-mmap.h b/src/llama-mmap.h
+index b7d5c61..8bc44d9 100644
+--- a/src/llama-mmap.h
++++ b/src/llama-mmap.h
+@@ -16,6 +16,10 @@ using llama_mlocks = std::vector<std::unique_ptr<llama_mlock>>;
+ struct llama_file {
+     llama_file(const char * fname, const char * mode, bool use_direct_io = false);
+     llama_file(FILE * file);
++    // In-memory file: reads from a caller-owned buffer (must outlive
++    // the file). Used for converted SDT models so no cache file is
++    // written next to the source; mmap is not supported for it.
++    llama_file(const uint8_t * data, size_t size);
+     ~llama_file();
+ 
+     size_t tell() const;
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 2c715e3..c2b76d4 100644
+index 2c715e3..ec2c553 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -4,6 +4,7 @@
@@ -388,42 +647,55 @@ index 2c715e3..c2b76d4 100644
          case LLAMA_FTYPE_MOSTLY_IQ2_XXS:   name = LLAMA_FTYPE_PREFIX "IQ2_XXS - 2.0625 bpw"; break;
          case LLAMA_FTYPE_MOSTLY_IQ2_XS:    name = LLAMA_FTYPE_PREFIX "IQ2_XS - 2.3125 bpw"; break;
          case LLAMA_FTYPE_MOSTLY_IQ2_S:     name = LLAMA_FTYPE_PREFIX "IQ2_S - 2.5 bpw"; break;
-@@ -549,6 +552,16 @@ llama_model_loader::llama_model_loader(
+@@ -549,6 +552,21 @@ llama_model_loader::llama_model_loader(
      tensor_buft_overrides = param_tensor_buft_overrides_p;
  
      if (!fname.empty()) {
 +        // SDT: experimental SDT GGUF files use file type ids 1000/1001
 +        // and a sectioned blob layout that the stock GGUF reader cannot
-+        // parse. Convert to a ggml-native file first (cached next to
-+        // the source, see sdt-convert.h); the converted file is what
-+        // gets loaded below. Corrupt SDT files throw here.
++        // parse. Convert to ggml-native GGUF bytes in memory (no file
++        // is written next to the source, so read-only directories work);
++        // the converted bytes are what gets loaded below. Corrupt SDT
++        // files throw here. mmap is impossible for an in-memory buffer,
++        // so SDT files always load with plain reads.
 +        std::string load_fname = fname;
++        bool is_sdt = false;
 +        if (sdt_gguf_is_sdt_file(fname)) {
-+            load_fname = sdt_gguf_convert(fname);
++            is_sdt = true;
++            sdt_converted_buf = sdt_gguf_convert_to_buffer(fname);
++            use_mmap = false;
 +        }
 +
          // Load the main GGUF
          struct ggml_context * ctx = NULL;
          struct gguf_init_params params = {
-@@ -556,7 +569,7 @@ llama_model_loader::llama_model_loader(
+@@ -556,7 +574,11 @@ llama_model_loader::llama_model_loader(
              /*.ctx      = */ &ctx,
          };
  
 -        metadata_ptr.reset(gguf_init_from_file(fname.c_str(), params));
-+        metadata_ptr.reset(gguf_init_from_file(load_fname.c_str(), params));
++        if (is_sdt) {
++            metadata_ptr.reset(gguf_init_from_buffer(sdt_converted_buf.data(), sdt_converted_buf.size(), params));
++        } else {
++            metadata_ptr.reset(gguf_init_from_file(load_fname.c_str(), params));
++        }
          metadata = metadata_ptr.get();
          if (metadata == nullptr) {
              throw std::runtime_error(format("%s: failed to load model from %s", __func__, fname.c_str()));
-@@ -565,7 +578,7 @@ llama_model_loader::llama_model_loader(
+@@ -565,7 +587,11 @@ llama_model_loader::llama_model_loader(
          get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
          llm_kv = LLM_KV(llm_arch_from_string(arch_name));
  
 -        files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));
-+        files.emplace_back(new llama_file(load_fname.c_str(), "rb", use_direct_io));
++        if (is_sdt) {
++            files.emplace_back(new llama_file(sdt_converted_buf.data(), sdt_converted_buf.size()));
++        } else {
++            files.emplace_back(new llama_file(load_fname.c_str(), "rb", use_direct_io));
++        }
          contexts.emplace_back(ctx);
  
          if (use_mmap && use_direct_io) {
-@@ -578,7 +591,7 @@ llama_model_loader::llama_model_loader(
+@@ -578,7 +604,7 @@ llama_model_loader::llama_model_loader(
  
                  // reopen file using std::fopen for mmap
                  files.pop_back();
@@ -432,7 +704,7 @@ index 2c715e3..c2b76d4 100644
              }
          }
  
-@@ -765,6 +778,8 @@ llama_model_loader::llama_model_loader(
+@@ -765,6 +791,8 @@ llama_model_loader::llama_model_loader(
              case GGML_TYPE_TQ2_0:   ftype = LLAMA_FTYPE_MOSTLY_TQ2_0;   break;
              case GGML_TYPE_TL1:     ftype = LLAMA_FTYPE_MOSTLY_TL1;     break;
              case GGML_TYPE_TL2:     ftype = LLAMA_FTYPE_MOSTLY_TL2;     break;
@@ -441,12 +713,172 @@ index 2c715e3..c2b76d4 100644
              case GGML_TYPE_IQ2_XXS: ftype = LLAMA_FTYPE_MOSTLY_IQ2_XXS; break;
              case GGML_TYPE_IQ2_XS:  ftype = LLAMA_FTYPE_MOSTLY_IQ2_XS;  break;
              case GGML_TYPE_IQ2_S:   ftype = LLAMA_FTYPE_MOSTLY_IQ2_S;   break;
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+index c476026..9df58d6 100644
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -84,6 +84,12 @@ struct llama_model_loader {
+     llama_ftype ftype;
+     llama_fver  fver;
+ 
++    // Converted SDT model bytes, if the loaded file was an SDT file.
++    // Conversion is in-memory (see sdt-convert.h); the buffer must
++    // outlive the loader because tensor data is read from it and the
++    // gguf metadata may reference it. mmap is disabled for SDT files.
++    std::vector<uint8_t> sdt_converted_buf;
++
+     llama_mmaps mappings;
+ 
+     std::map<std::string, llama_tensor_weight, weight_name_comparer> weights_map;
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 5a43edd..b3bfca1 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -260,6 +260,13 @@ struct llama_layer {
+     struct ggml_tensor * wk        = nullptr;
+     struct ggml_tensor * wv        = nullptr;
+     struct ggml_tensor * wo        = nullptr;
++    // SDT row_bias tensors ("<weight>.row_bias"): the input-dependent
++    // beta * sum(x) term of an SDT linear. Null for non-SDT weights;
++    // see llm_graph_context::build_sdt_mm.
++    struct ggml_tensor * wq_sdt_b  = nullptr;
++    struct ggml_tensor * wk_sdt_b  = nullptr;
++    struct ggml_tensor * wv_sdt_b  = nullptr;
++    struct ggml_tensor * wo_sdt_b  = nullptr;
+     struct ggml_tensor * wqkv      = nullptr;
+     struct ggml_tensor * wq_a      = nullptr;
+     struct ggml_tensor * wq_b      = nullptr;
+@@ -343,6 +350,10 @@ struct llama_layer {
+     struct ggml_tensor * ffn_gate_b = nullptr;
+     struct ggml_tensor * ffn_down_b = nullptr; // b2
+     struct ggml_tensor * ffn_up_b   = nullptr; // b3
++    // SDT row_bias tensors for the FFN linears (see wq_sdt_b above).
++    struct ggml_tensor * ffn_gate_sdt_b = nullptr;
++    struct ggml_tensor * ffn_down_sdt_b = nullptr;
++    struct ggml_tensor * ffn_up_sdt_b   = nullptr;
+     struct ggml_tensor * ffn_act    = nullptr;
+     struct ggml_tensor * ffn_exp_probs_b = nullptr;
+     struct ggml_tensor * ffn_gate_tid2eid = nullptr;
+@@ -572,6 +583,8 @@ struct llama_model {
+     struct ggml_tensor * output_norm_b   = nullptr;
+     struct ggml_tensor * output          = nullptr;
+     struct ggml_tensor * output_b        = nullptr;
++    // SDT row_bias for the lm_head (see wq_sdt_b above).
++    struct ggml_tensor * output_sdt_b    = nullptr;
+     struct ggml_tensor * output_norm_enc = nullptr;
+ 
+ 
+diff --git a/src/models/qwen3.cpp b/src/models/qwen3.cpp
+index d271b55..2286a5c 100644
+--- a/src/models/qwen3.cpp
++++ b/src/models/qwen3.cpp
+@@ -24,6 +24,8 @@ void llama_model_qwen3::load_arch_tensors(llama_model_loader &) {
+     if (output == NULL) {
+         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+     }
++    // SDT row_bias for the lm_head (only present in SDT files).
++    output_sdt_b = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight.row_bias"), {n_vocab}, TENSOR_NOT_REQUIRED);
+ 
+     // output rerank head
+     cls_out = create_tensor(tn(LLM_TENSOR_CLS_OUT, "weight"), {n_embd, hparams.n_cls_out}, TENSOR_NOT_REQUIRED);
+@@ -36,6 +38,12 @@ void llama_model_qwen3::load_arch_tensors(llama_model_loader &) {
+         create_tensor_qkv(layer, i, n_embd, n_embd_head_k * n_head, n_embd_gqa, n_embd_gqa, 0);
+         layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_k * n_head, n_embd}, 0);
+ 
++        // SDT row_bias tensors (only present in SDT files).
++        layer.wq_sdt_b = create_tensor(tn(LLM_TENSOR_ATTN_Q, "weight.row_bias", i), {n_embd_head_k * n_head}, TENSOR_NOT_REQUIRED);
++        layer.wk_sdt_b = create_tensor(tn(LLM_TENSOR_ATTN_K, "weight.row_bias", i), {n_embd_gqa}, TENSOR_NOT_REQUIRED);
++        layer.wv_sdt_b = create_tensor(tn(LLM_TENSOR_ATTN_V, "weight.row_bias", i), {n_embd_gqa}, TENSOR_NOT_REQUIRED);
++        layer.wo_sdt_b = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight.row_bias", i), {n_embd}, TENSOR_NOT_REQUIRED);
++
+         layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), {n_embd_head_k}, 0);
+         layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {n_embd_head_k}, 0);
+ 
+@@ -44,6 +52,11 @@ void llama_model_qwen3::load_arch_tensors(llama_model_loader &) {
+         layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, 0);
+         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);
+ 
++        // SDT row_bias tensors for the FFN linears (only in SDT files).
++        layer.ffn_gate_sdt_b = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight.row_bias", i), {n_ff}, TENSOR_NOT_REQUIRED);
++        layer.ffn_up_sdt_b   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight.row_bias", i), {n_ff}, TENSOR_NOT_REQUIRED);
++        layer.ffn_down_sdt_b = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight.row_bias", i), {n_embd}, TENSOR_NOT_REQUIRED);
++
+         // BitNet per-projection input norms (optional)
+         layer.attn_q_norm_in   = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM_IN,   "weight", i), {n_embd}, TENSOR_NOT_REQUIRED);
+         layer.attn_k_norm_in   = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM_IN,   "weight", i), {n_embd}, TENSOR_NOT_REQUIRED);
+@@ -109,15 +122,15 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
+             }
+ 
+             // compute Q and K and RoPE them
+-            ggml_tensor * Qcur = build_lora_mm(model.layers[il].wq, q_inp);
++            ggml_tensor * Qcur = build_sdt_mm(model.layers[il].wq, model.layers[il].wq_sdt_b, q_inp);
+             cb(Qcur, "Qcur_raw", il);
+             Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_tokens);
+ 
+-            ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, k_inp);
++            ggml_tensor * Kcur = build_sdt_mm(model.layers[il].wk, model.layers[il].wk_sdt_b, k_inp);
+             cb(Kcur, "Kcur_raw", il);
+             Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+ 
+-            ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, v_inp);
++            ggml_tensor * Vcur = build_sdt_mm(model.layers[il].wv, model.layers[il].wv_sdt_b, v_inp);
+             cb(Vcur, "Vcur_raw", il);
+             Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+ 
+@@ -154,6 +167,16 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
+ 
+                 cur = build_lora_mm(model.layers[il].wo, cur);
+                 cb(cur, "attn_o_out", il);
++            } else if (model.layers[il].wo_sdt_b) {
++                // SDT o-projection: attention output first, then the SDT
++                // matmul with its row_bias term (build_attn cannot add
++                // it: the bias depends on the attention output).
++                cur = build_attn(inp_attn,
++                        NULL, NULL, NULL,
++                        Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f/sqrtf(float(n_embd_head)), il);
++
++                cur = build_sdt_mm(model.layers[il].wo, model.layers[il].wo_sdt_b, cur);
++                cb(cur, "attn_o_out", il);
+             } else {
+                 cur = build_attn(inp_attn,
+                         model.layers[il].wo, model.layers[il].wo_b, model.layers[il].wo_s,
+@@ -208,6 +231,21 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
+ 
+             cur = build_lora_mm(model.layers[il].ffn_down, cur);
+             cb(cur, "ffn_down", il);
++        } else if (model.layers[il].ffn_gate_sdt_b || model.layers[il].ffn_up_sdt_b || model.layers[il].ffn_down_sdt_b) {
++            // SDT FFN: SwiGLU with the row_bias term on each linear.
++            ggml_tensor * gate_out = build_sdt_mm(model.layers[il].ffn_gate, model.layers[il].ffn_gate_sdt_b, cur);
++            cb(gate_out, "ffn_gate", il);
++            gate_out = ggml_silu(ctx0, gate_out);
++            cb(gate_out, "ffn_silu", il);
++
++            ggml_tensor * up_out = build_sdt_mm(model.layers[il].ffn_up, model.layers[il].ffn_up_sdt_b, cur);
++            cb(up_out, "ffn_up", il);
++
++            cur = ggml_mul(ctx0, gate_out, up_out);
++            cb(cur, "ffn_gate_up", il);
++
++            cur = build_sdt_mm(model.layers[il].ffn_down, model.layers[il].ffn_down_sdt_b, cur);
++            cb(cur, "ffn_down", il);
+         } else {
+             cur = build_ffn(cur,
+                     model.layers[il].ffn_up,   NULL, model.layers[il].ffn_up_s,
+@@ -236,7 +274,7 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
+     res->t_embd = cur;
+ 
+     // lm_head
+-    cur = build_lora_mm(model.output, cur, model.output_s);
++    cur = build_sdt_mm(model.output, model.output_sdt_b, cur, model.output_s);
+ 
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
 diff --git a/src/sdt-convert.cpp b/src/sdt-convert.cpp
 new file mode 100644
-index 0000000..6b75b74
+index 0000000..5b9566d
 --- /dev/null
 +++ b/src/sdt-convert.cpp
-@@ -0,0 +1,559 @@
+@@ -0,0 +1,593 @@
 +// SDT GGUF conversion: experimental SDT files (type ids 1000/1001,
 +// sectioned blobs) -> ggml-native GGUF (types 43/44, per-block layout,
 +// separate .row_bias tensors). Validation mirrors the Stage-2 loader
@@ -592,9 +1024,13 @@ index 0000000..6b75b74
 +
 +struct TensorInfo {
 +    std::string name;
-+    uint64_t ne0 = 0, ne1 = 0;
++    uint32_t n_dims = 0;
++    uint64_t ne[4] = {0, 0, 0, 0};
 +    uint32_t type = 0;
 +    uint64_t offset = 0;
++    // Convenience for the 1-D/2-D tensors this converter handles.
++    uint64_t ne0() const { return ne[0]; }
++    uint64_t ne1() const { return n_dims > 1 ? ne[1] : 1; }
 +};
 +
 +[[noreturn]] void fail(const std::string & msg) {
@@ -757,9 +1193,14 @@ index 0000000..6b75b74
 +        if (!r.str(info.name)) fail("truncated tensor name");
 +        uint32_t n_dims = 0;
 +        if (!r.u32(n_dims)) fail("truncated tensor dims");
-+        if (n_dims != 2) fail("SDT tensors must be 2-D");
-+        if (!r.u64(info.ne0) || !r.u64(info.ne1)) {
-+            fail("truncated tensor shape");
++        // SDT tensors are 2-D; passthrough tensors (embeddings, norms)
++        // may be 1-D or 2-D.
++        if (n_dims != 1 && n_dims != 2) fail("tensor dims must be 1 or 2");
++        info.n_dims = n_dims;
++        for (uint32_t d = 0; d < n_dims; ++d) {
++            if (!r.u64(info.ne[d])) {
++                fail("truncated tensor shape");
++            }
 +        }
 +        if (!r.u32(info.type)) fail("truncated tensor type");
 +        if (!r.u64(info.offset)) fail("truncated tensor offset");
@@ -800,35 +1241,82 @@ index 0000000..6b75b74
 +    return false;
 +}
 +
-+std::string sdt_gguf_convert(const std::string & fname) {
++std::vector<uint8_t> sdt_gguf_convert_to_buffer(const std::string & fname) {
 +    const std::vector<uint8_t> data = read_file(fname);
 +    const Parsed p = parse_sdt(data);
 +
-+    // Convert each tensor: unpack codes, validate scales, repack into
-+    // canonical blocks, extract row_bias as fp32.
-+    struct Converted {
++    // Converted output tensors. SDT tensors become a canonical-block
++    // weight plus an F32 .row_bias; anything else passes through
++    // unchanged (same name, dims, type, bytes).
++    struct OutTensor {
 +        std::string name;
-+        bool is_t2;
-+        uint64_t rows, cols_padded;
++        std::vector<uint64_t> dims;
++        uint32_t type;
++        const uint8_t * data;
++        size_t size;
++    };
++    std::vector<OutTensor> tensors;
++
++    // Converted SDT tensors own their repacked blocks + fp32 bias here
++    // so the OutTensor data pointers stay valid while writing.
++    struct Converted {
 +        std::vector<uint8_t> blocks; // canonical ggml blocks
 +        std::vector<float> row_bias;
 +    };
-+    std::vector<Converted> out;
-+    out.reserve(p.tensors.size());
++    std::vector<Converted> owned;
++    owned.reserve(p.tensors.size());
++
 +    for (size_t ti = 0; ti < p.tensors.size(); ++ti) {
 +        const TensorInfo & info = p.tensors[ti];
-+        const bool is_t2 = info.type == kFileT2;
-+        if (info.type != kFileT1 && info.type != kFileT2) {
-+            fail("unknown tensor type for " + info.name);
-+        }
-+        if (info.ne0 == 0 || info.ne1 == 0 || info.ne0 % kGroupSize != 0) {
-+            fail("bad tensor shape for " + info.name);
++        const bool is_sdt = info.type == kFileT1 || info.type == kFileT2;
++        if (!p.cols.empty() && p.cols.size() != p.tensors.size()) {
++            fail("sdt.cols length does not match tensor count");
 +        }
 +        if (info.offset % p.alignment != 0) {
 +            fail("unaligned tensor offset for " + info.name);
 +        }
-+        const uint64_t rows = info.ne1;
-+        const uint64_t cols_padded = info.ne0;
++
++        if (!is_sdt) {
++            // Passthrough: only plain scalar types (no quantization,
++            // no blocks). The exporter writes F32 here.
++            size_t elem_size = 0;
++            switch (info.type) {
++                case GGML_TYPE_F32: elem_size = 4; break;
++                case GGML_TYPE_F16: elem_size = 2; break;
++                case GGML_TYPE_I8: elem_size = 1; break;
++                case GGML_TYPE_I16: elem_size = 2; break;
++                case GGML_TYPE_I32: elem_size = 4; break;
++                case GGML_TYPE_I64: elem_size = 8; break;
++                case GGML_TYPE_F64: elem_size = 8; break;
++                default:
++                    fail("unsupported passthrough tensor type for " + info.name);
++            }
++            uint64_t n_elems = 1;
++            std::vector<uint64_t> dims;
++            for (uint32_t d = 0; d < info.n_dims; ++d) {
++                if (info.ne[d] == 0) fail("bad tensor shape for " + info.name);
++                n_elems *= info.ne[d];
++                dims.push_back(info.ne[d]);
++            }
++            if (!p.cols.empty() && p.cols[ti] != info.ne[0]) {
++                fail("bad sdt.cols entry for passthrough tensor " + info.name);
++            }
++            const uint64_t file_off = p.data_start + info.offset;
++            const uint64_t n_bytes = n_elems * elem_size;
++            if (file_off + n_bytes > data.size()) {
++                fail("tensor data outside file for " + info.name);
++            }
++            tensors.push_back({info.name, dims, info.type,
++                               data.data() + file_off, (size_t) n_bytes});
++            continue;
++        }
++
++        const bool is_t2 = info.type == kFileT2;
++        if (info.ne0() == 0 || info.ne1() == 0 || info.ne0() % kGroupSize != 0) {
++            fail("bad tensor shape for " + info.name);
++        }
++        const uint64_t rows = info.ne1();
++        const uint64_t cols_padded = info.ne0();
 +        const uint64_t groups = cols_padded / kGroupSize;
 +        const uint64_t n_codes = rows * cols_padded;
 +        const uint64_t code_bytes =
@@ -843,9 +1331,6 @@ index 0000000..6b75b74
 +        const uint64_t file_off = p.data_start + info.offset;
 +        if (file_off + expect > data.size()) {
 +            fail("tensor data outside file for " + info.name);
-+        }
-+        if (!p.cols.empty() && p.cols.size() != p.tensors.size()) {
-+            fail("sdt.cols length does not match tensor count");
 +        }
 +        if (!p.cols.empty()) {
 +            const uint64_t c = p.cols[ti];
@@ -886,10 +1371,6 @@ index 0000000..6b75b74
 +        const uint16_t * bias16 = (const uint16_t *) (blob + pos);
 +
 +        Converted c;
-+        c.name = info.name;
-+        c.is_t2 = is_t2;
-+        c.rows = rows;
-+        c.cols_padded = cols_padded;
 +        c.row_bias.resize((size_t) rows);
 +        for (uint64_t o = 0; o < rows; ++o) {
 +            const float b = fp16_to_fp32(bias16[o]);
@@ -941,37 +1422,30 @@ index 0000000..6b75b74
 +                }
 +            }
 +        }
-+        out.push_back(std::move(c));
++        // Keep the repacked blocks + bias alive in `owned`; the
++        // OutTensor entries point into them.
++        owned.push_back(std::move(c));
++        const Converted & kept = owned.back();
++        tensors.push_back({info.name,
++                           {cols_padded, rows},
++                           is_t2 ? (uint32_t) GGML_TYPE_SDT_T2
++                                 : (uint32_t) GGML_TYPE_SDT_T1,
++                           kept.blocks.data(), kept.blocks.size()});
++        tensors.push_back({info.name + ".row_bias",
++                           {rows},
++                           (uint32_t) GGML_TYPE_F32,
++                           (const uint8_t *) kept.row_bias.data(),
++                           kept.row_bias.size() * sizeof(float)});
 +    }
 +
-+    // Write the converted GGUF (v3, same alignment).
++    // Write the converted GGUF (v3, same alignment) into memory.
 +    Writer w;
 +    w.u32(0x46554747u);
 +    w.u32(3);
-+    w.u64((uint64_t) (out.size() * 2));
++    w.u64((uint64_t) tensors.size());
 +    w.u64((uint64_t) p.kv.size());
 +    for (const KvEntry & e : p.kv) {
 +        w.raw(e.raw.data(), e.raw.size());
-+    }
-+    struct OutTensor {
-+        std::string name;
-+        std::vector<uint64_t> dims;
-+        uint32_t type;
-+        const uint8_t * data;
-+        size_t size;
-+    };
-+    std::vector<OutTensor> tensors;
-+    for (const Converted & c : out) {
-+        tensors.push_back({c.name,
-+                           {c.cols_padded, c.rows},
-+                           c.is_t2 ? (uint32_t) GGML_TYPE_SDT_T2
-+                                   : (uint32_t) GGML_TYPE_SDT_T1,
-+                           c.blocks.data(), c.blocks.size()});
-+        tensors.push_back({c.name + ".row_bias",
-+                           {c.rows},
-+                           (uint32_t) GGML_TYPE_F32,
-+                           (const uint8_t *) c.row_bias.data(),
-+                           c.row_bias.size() * sizeof(float)});
 +    }
 +    // Tensor infos first; offsets are computed after the infos block.
 +    // Two passes: write infos with placeholder offsets, then patch.
@@ -996,25 +1470,19 @@ index 0000000..6b75b74
 +    }
 +    (void) infos_start;
 +
-+    const std::string out_path = fname + ".sdt-converted.gguf";
-+    FILE * f = std::fopen(out_path.c_str(), "wb");
-+    if (!f) fail("cannot write converted file: " + out_path);
-+    if (std::fwrite(w.buf.data(), 1, w.buf.size(), f) != w.buf.size()) {
-+        std::fclose(f);
-+        fail("cannot write converted file: " + out_path);
-+    }
-+    std::fclose(f);
-+    return out_path;
++    return w.buf;
 +}
 diff --git a/src/sdt-convert.h b/src/sdt-convert.h
 new file mode 100644
-index 0000000..59b8067
+index 0000000..7d01243
 --- /dev/null
 +++ b/src/sdt-convert.h
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,30 @@
 +#pragma once
 +
++#include <cstdint>
 +#include <string>
++#include <vector>
 +
 +// SDT GGUF conversion (ChukarAI fork, local only).
 +//
@@ -1022,19 +1490,21 @@ index 0000000..59b8067
 +// types 1000 (T1) / 1001 (T2), which are not ggml type ids, and a
 +// sectioned blob layout (all code1, then code2, scales, bias) that does
 +// not match ggml's per-block layout. This module converts such a file
-+// into a ggml-native GGUF that the stock loader can read:
++// into a ggml-native GGUF held in memory:
 +//   - tensor types 1000/1001 -> GGML_TYPE_SDT_T1/T2 (43/44)
 +//   - blobs repacked into canonical 128-weight blocks (trit codes +
 +//     fp16 scales; v1 2-bit files convert losslessly)
-+//   - one extra F32 tensor per layer: "<name>.row_bias"
-+// All other metadata is copied verbatim. The converted file is written
-+// next to the source as "<fname>.sdt-converted.gguf" (a conversion
-+// cache; it is read by the loader while the model is loaded).
++//   - one extra F32 tensor per SDT layer: "<name>.row_bias"
++//   - non-SDT tensors (F32/F16 embeddings, norms, ...) pass through
++//     unchanged, so a full model file converts as a whole.
++// All metadata is copied verbatim. Conversion is in-memory only: no
++// file is written next to the source, so read-only directories work
++// (this matters for Vibe Local / Android).
 +
 +// True if the file carries the SDT marker (sdt.format_version key).
 +// Returns false (never throws) for anything that is not an SDT file.
 +bool sdt_gguf_is_sdt_file(const std::string & fname);
 +
-+// Convert an SDT GGUF file (v1 or v2); returns the converted path.
++// Convert an SDT GGUF file (v1 or v2) to ggml-native GGUF bytes.
 +// Throws std::runtime_error on any corrupt input.
-+std::string sdt_gguf_convert(const std::string & fname);
++std::vector<uint8_t> sdt_gguf_convert_to_buffer(const std::string & fname);
