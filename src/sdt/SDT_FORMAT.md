@@ -1,11 +1,16 @@
-# SDT GGUF Format v1 (Stage 1 — frozen)
+# SDT GGUF Format v2 (Stage 2 — current)
 
-Status: **frozen for Stage 1** (2026-12-09). This is the on-disk format the
-Python exporter writes and the C++ loader in `src/sdt/` reads. It is a
-**superset-compatible, experimental** format: plain BitNet b1.58 (T1-only)
-layers are representable in it, and stock `llama.cpp`/`ggml` **cannot**
-load these files yet — registering the type ids with ggml is Stage 3/4
-work, not Stage 1.
+Status: **v2 is current** (2026-12-10). The loader reads **v1 and v2**;
+the exporter writes **v2 by default** (`--packing trit`) and v1 on
+request (`--packing bit2`). v1 (Stage 1, 2026-12-09) differs only in
+the code packing (§3): 2 bits/code instead of trit packing. Everything
+else in this file applies to both versions unless stated.
+
+This is the on-disk format the Python exporter writes and the C++
+loader in `src/sdt/` reads. It is a **superset-compatible,
+experimental** format: plain BitNet b1.58 (T1-only) layers are
+representable in it, and stock `llama.cpp`/`ggml` **cannot** load these
+files yet — registering the type ids with ggml is Stage 3/4 work.
 
 Source of truth for the math: `SDT_SPEC.md` §2 and
 `workspace/projects/sdt/engine-design.md` §2–§3. If this file and the
@@ -56,6 +61,29 @@ y[o]   = sum_g ( a1[o,g] * sum_{i in g} x[i]*T1[o,i]
   is what `diag_h == 0` means (`E[x²] = 0`). The C++ tests assert the
   `reconstruct_from_codes` behaviour explicitly.
 
+### Tied ratios and the 9-level path (Stage 2)
+
+When `a2/a1 == 1/3` for a group (within `kTieTol = 0.0015`, see
+`sdt_kernel.h`), the pair `(T1, T2)` is one uniform 9-level code:
+
+```
+L = 3*T1 + T2  in {-4, -3, -2, -1, 0, +1, +2, +3, +4}
+w[o,i] = (a1[o,g]/3) * L[o,i] + beta[o]
+y contribution per group = (a1/3) * sum(x*L) + beta * sum(x)
+```
+
+The kernel dispatches **per group** to a single-accumulator loop in
+that case. It uses scale `a1/3`, not the stored `a2`: the two differ
+by the fp16 tie error (at most `a1 * 0.0015` per weight), so the
+9-level path is an approximation on stored files, exact only when the
+stored ratio is exactly 1/3. The exporter `--tied` mode locks every
+T2 ratio to 1/3 (stored `alpha2 = fp16(fp16(alpha1)/3)`, the closest
+fp16 value to a 1/3 ratio; measured max deviation 1.1e-4 on the
+synthetic tests) and reports the tying cost against the original
+banks (`tied_recon_error_vs_original`) — the accuracy cost of tying
+is a measurable ablation input, not an assumption. A free ratio of
+`0.33` is 0.0033 away from 1/3 and does **not** take the 9-level path.
+
 ### INT8 activations (W1.58A8 / W3.16A8 parity with Python)
 
 Per token, exactly as `QuantizedLinearWrapper._quant_act_int8_per_token`:
@@ -81,19 +109,29 @@ per tensor, in order), so the loader knows the exact input width.
 
 | # | Section | Size (bytes) | Notes |
 |---|---|---|---|
-| 1 | `code1` packed | `O*G*32` | 2 bits/code, 4 codes/byte |
-| 2 | `code2` packed | `O*G*32` | T2 layers only |
+| 1 | `code1` packed | `O*G*26` (v2) / `O*G*32` (v1) | trit (v2) or 2-bit (v1) packing |
+| 2 | `code2` packed | `O*G*26` (v2) / `O*G*32` (v1) | T2 layers only |
 | 3 | `alpha1` | `O*G*2` | fp16 LE, row-major `[o][g]` |
 | 4 | `alpha2` | `O*G*2` | T2 layers only, fp16 LE |
 | 5 | `row_bias` | `O*2` | fp16 LE, `[o]` |
 
-Packing: ternary value `t ∈ {-1,0,+1}` maps to `p = t + 1 ∈ {0,1,2}`.
-Code `j` of a group goes into byte `j >> 2` at bit shift `2*(j & 3)`.
-Packed value `3` is **invalid**; the loader rejects it. Padded and dead
-columns use `t = 0`, i.e. `p = 1`.
+Packing, v2 (trit): ternary value `t ∈ {-1,0,+1}` maps to
+`p = t + 1 ∈ {0,1,2}`. Five codes pack into one byte, base-3:
+`byte = ((((p0*3+p1)*3+p2)*3+p3)*3+p4)`. Each 128-code group becomes
+26 bytes: 25 full 5-code groups plus one partial group of the last 3
+codes (`byte < 27`). A full-group byte must be `<= 242` (`3^5 - 1`); a
+partial-group byte must be `<= 26` (`3^3 - 1`). Anything larger is
+**invalid**; the loader rejects it. Padded and dead columns use
+`t = 0`, i.e. `p = 1`.
 
-Total data bytes: T1 `O*(34*G + 2)`, T2 `O*(68*G + 2)`.
-The loader verifies the stored byte size against this formula.
+Packing, v1 (2-bit): code `j` of a group goes into byte `j >> 2` at
+bit shift `2*(j & 3)`. Packed value `3` is **invalid**; the loader
+rejects it.
+
+Total data bytes (v2): T1 `O*(28*G + 2)`, T2 `O*(56*G + 2)`.
+Total data bytes (v1): T1 `O*(34*G + 2)`, T2 `O*(68*G + 2)`.
+The loader verifies the stored byte size against the formula for the
+file's format version.
 
 ## 4. GGUF container
 
@@ -109,8 +147,9 @@ Metadata (all keys as in GGUF spec; value types: `uint32 = 4`,
 | `general.architecture` | string | `"sdt"` |
 | `general.name` | string | model name, e.g. `"Qwen3-1.7B-sdt"` |
 | `general.alignment` | uint32 | `32` |
-| `sdt.format_version` | uint32 | `1` |
+| `sdt.format_version` | uint32 | `2` (v2; v1 files say `1`) |
 | `sdt.group_size` | uint32 | `128` |
+| `sdt.packing` | string | `"trit"` (v2) or `"bit2"` (v1) |
 | `sdt.t2_ratio` | float32 | fraction of body params upgraded to T2 |
 | `sdt.granularity` | string | `"matrix"` (v1; `row_mixed` is NOT supported) |
 | `sdt.source` | string | e.g. `"sdt_plus_recovery v3"`, `"synthetic"` |
@@ -130,28 +169,33 @@ body_bpw    = body_bits / body_params
 ```
 
 The exporter prints this and stores it as `sdt.body_bpw`. It is the
-number that must be quoted for a Stage-1 file — not the design note's
+number that must be quoted for a Stage-2 file — not the design note's
 §2.4 table.
 
-### Known divergence: 2-bit packing vs the §2.4 BPW table
+### v2 (trit packing) — current numbers, measured exactly
+
+Trit packing stores 5 codes per byte, i.e. 1.6 bits/code ideally —
+but each 128-code group wastes the tail byte (3 codes in 1 byte), so
+the real code cost is `26*8/128 = 1.625` bits/code:
+
+- T1 layer: `1.625 + 16/128 + 16/I` bits/weight
+  (≈ 1.758 at I=2048, ≈ 1.753 at I=6144)
+- T2 layer: `3.25 + 32/128 + 16/I` bits/weight
+  (≈ 3.508 at I=2048, ≈ 3.503 at I=6144)
+- 50% mixed (I=2048): ≈ 2.633 body BPW; 75%: ≈ 3.070
 
 The design note's §2.4 table (0% → 1.732, 50% → 2.597, 75% → 3.033,
-100% → 3.457 body BPW) assumes **1.585-bit trit packing**
-(5 trits/byte, as in `compute_bpw_metrics`), while its §2.1 says each
-code is stored in **2 bits**. Those two cannot both hold. Stage 1
-resolves the conflict in favour of §2.1: **2-bit packing** (simple,
-unambiguous, easy to verify). Consequence, measured exactly:
+100% → 3.457) assumed ideal 1.585-bit packing with no partial-byte
+waste; the real v2 numbers are 0.02–0.05 BPW above the table. Quote
+the measured file BPW, not the table.
+
+### v1 (2-bit packing) — superseded numbers, for old files
 
 - T1 layer: `2.0 + 16/128 + 16/I` bits/weight
   (≈ 2.133 at I=2048, ≈ 2.128 at I=6144)
 - T2 layer: `4.0 + 32/128 + 16/I` bits/weight
   (≈ 4.258 at I=2048, ≈ 4.253 at I=6144)
 - 50% mixed (I=2048): ≈ 3.195 body BPW; 75%: ≈ 3.726
-
-Trit packing (5 trits/byte, 1.585 bits/code) is a planned storage
-optimisation: the kernel works on unpacked int8 codes either way, so
-only the pack/unpack codec changes, not the matmul. It must land
-**before** any size/BPW claim that quotes the §2.4 table.
 
 ### fp16 scales
 
@@ -182,20 +226,29 @@ stored (see §2): the quantizer already zeroed those codes.
 ## 7. Loader validation (fail-closed)
 
 The C++ loader rejects a file if any of these fail: bad magic or
-version ≠ 3, `sdt.format_version ≠ 1`, `sdt.group_size ≠ 128`,
-unknown tensor type, `ne[0] % 128 ≠ 0`, stored byte size ≠ §3 formula,
-any packed value `== 3`, any `alpha1 < 0`, any `alpha2 < 0`, any
-`alpha1 == 0` with `alpha2 != 0`, any ratio outside `[0.24, 0.45]`,
+version ≠ 3, `sdt.format_version` not 1 or 2, `sdt.group_size ≠ 128`,
+unknown tensor type, `ne[0] % 128 ≠ 0`, stored byte size ≠ §3 formula
+for the file's version, any packed value `== 3` (v1) or any trit byte
+`> 242` / partial byte `> 26` (v2), any `alpha1 < 0`, any `alpha2 < 0`,
+any `alpha1 == 0` with `alpha2 != 0`, any ratio outside `[0.24, 0.45]`,
 truncated file, or a tensor offset outside the file.
 
-## 8. What Stage 1 is NOT
+## 8. What Stage 2 is NOT (and what it measured)
 
 - Not a ggml type: no `llama.cpp` changes, no `ggml_type` enum entry.
   The submodule `3rdparty/llama.cpp` is untouched.
 - Not end-to-end inference: no `llama-model` wiring, no sampler, no
   server. The loader + kernel operate on single linear layers.
-- Not fast: the kernel is the literal two-pass kernel from the design
-  note §3.1 (`x·T1ᵀ` then `x·T2ᵀ`). The fused single-pass kernel and
-  the 9-level single-accumulator path are Stage 2. No speed claims.
+- Not fast in production terms: the kernel is scalar, single-threaded,
+  no SIMD, double accumulation. `bench_sdt` (`make -C src/sdt bench`,
+  results in `bench_results_stage2.json`) measures it against a scalar
+  Q4_K_M baseline on Qwen3-1.7B shapes on one AMD EPYC thread: fusion
+  +43% decode / +48% prefill vs two-pass, 9-level tied path +14% /
+  +13% over fused, decode SDT-75% 0.42 tok/s vs scalar Q4_K 0.35
+  (+20%), prefill Q4_K 0.57 vs SDT-75% 0.43 (Q4_K wins prefill; cause
+  unproven — the float-accumulation experiment was decode-only).
+  Absolute tok/s (~0.3–0.6) is meaningless; only the ratios are
+  evidence. No speed claim goes in the paper before a SIMD kernel is
+  measured against llama.cpp's SIMD Q4_K_M.
 - Not elastic at runtime yet (Stage 3): a file holds both planes, but
   there is no light/heavy runtime switch — the loader loads everything.

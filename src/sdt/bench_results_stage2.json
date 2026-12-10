@@ -1,0 +1,88 @@
+{
+  "machine": "AMD EPYC 9D25 126-Core Processor",
+  "threads": 1,
+  "compiler": "13.3.0",
+  "model": "Qwen3-1.7B shapes, 28 layers, prefill 8 tokens",
+  "results": [
+    {
+      "name": "sdt-75%-twopass-fp32",
+      "decode_ms": 3379.6,
+      "decode_tok_s": 0.3,
+      "prefill_ms": 27197.4,
+      "prefill_tok_s": 0.29
+    },
+    {
+      "name": "sdt-75%-fused-fp32",
+      "decode_ms": 2357.8,
+      "decode_tok_s": 0.42,
+      "prefill_ms": 18728.1,
+      "prefill_tok_s": 0.43
+    },
+    {
+      "name": "sdt-75%-tied-fp32",
+      "decode_ms": 2092.8,
+      "decode_tok_s": 0.48,
+      "prefill_ms": 16270.7,
+      "prefill_tok_s": 0.49
+    },
+    {
+      "name": "sdt-50%-fused-fp32",
+      "decode_ms": 2213.2,
+      "decode_tok_s": 0.45,
+      "prefill_ms": 18120.4,
+      "prefill_tok_s": 0.44
+    },
+    {
+      "name": "sdt-0%-fused-fp32",
+      "decode_ms": 2022.7,
+      "decode_tok_s": 0.49,
+      "prefill_ms": 17193.7,
+      "prefill_tok_s": 0.47
+    },
+    {
+      "name": "sdt-75%-twopass-int8",
+      "decode_ms": 2467.6,
+      "decode_tok_s": 0.41,
+      "prefill_ms": 30283.7,
+      "prefill_tok_s": 0.26
+    },
+    {
+      "name": "sdt-75%-fused-int8",
+      "decode_ms": 2459.1,
+      "decode_tok_s": 0.41,
+      "prefill_ms": 20547.5,
+      "prefill_tok_s": 0.39
+    },
+    {
+      "name": "sdt-75%-tied-int8",
+      "decode_ms": 2340.5,
+      "decode_tok_s": 0.43,
+      "prefill_ms": 19243.5,
+      "prefill_tok_s": 0.42
+    },
+    {
+      "name": "sdt-75%-fused-fp32-floatacc",
+      "decode_ms": 2249.5,
+      "decode_tok_s": 0.44,
+      "prefill_ms": 0.0,
+      "prefill_tok_s": 0.0
+    },
+    {
+      "name": "q4k-fp32",
+      "decode_ms": 2894.9,
+      "decode_tok_s": 0.35,
+      "prefill_ms": 14006.1,
+      "prefill_tok_s": 0.57
+    }
+  ],
+  "method": "single thread, scalar, no SIMD, -O2; per-layer times summed x28 layers; prefill 8 tokens, rows-outer kernels; INT8 configs include activation quantization; SDT accumulates in double, Q4_K baseline in float; Q4_K baseline is a scalar matmul over ggml's real Q4_K quantizer/dequantizer, NOT llama.cpp's SIMD kernel",
+  "notes": [
+    "fusion (single-pass vs two-pass): +43% decode, +48% prefill at 75% T2 fp32",
+    "9-level tied path vs fused free: +14% decode, +13% prefill at 75% T2 fp32",
+    "decode: SDT-75% fused 0.42 tok/s vs scalar Q4_K 0.35 (+20%); tied 0.48 (+37%)",
+    "prefill: scalar Q4_K 0.57 tok/s beats SDT-75% fused 0.43 (-25%); cause unproven (float-acc prefill not measured)",
+    "INT8 activations do not help this scalar double kernel (0.41 vs 0.42 decode)",
+    "float-acc (bench-only experiment) decode 0.44 vs double 0.42 (+5%): double accumulation is not the decode bottleneck",
+    "absolute tok/s is meaningless (scalar correctness kernel); only the ratios are evidence"
+  ]
+}

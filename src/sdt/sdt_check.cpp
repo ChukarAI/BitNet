@@ -94,7 +94,12 @@ int main(int argc, char** argv) {
         std::vector<float> y8(ny, 0.0f);
         matmat_int8(*t, q.data(), scales.data(), ntok, y8.data());
         const double e8 = max_abs_err(y8, exp8);
-        const bool ok = e32 < 5e-4 && e8 < 5e-4;
+        // 1e-3, not 5e-4: a tied group runs the 9-level path, which uses
+        // scale a1/3 instead of the stored a2; the two differ by the
+        // fp16 tie error (bounded by kTieTol = 0.0015 on the ratio).
+        // Exactness of the 9-level math itself is covered by the C++
+        // unit tests at 1e-6 with an exactly-tied in-memory tensor.
+        const bool ok = e32 < 1e-3 && e8 < 1e-3;
         std::printf("%s: fp32 max_err=%.3g int8 max_err=%.3g %s\n",
                     name.c_str(), e32, e8, ok ? "PASS" : "FAIL");
         if (!ok) ++failures;

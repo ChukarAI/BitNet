@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Stage-1 tests for the SDT exporter + C++ loader/kernel.
+"""Stage-2 tests for the SDT exporter + C++ loader/kernel.
 
 Covers, end to end (Python exporter -> GGUF file -> C++ sdt_check):
   * exporter validation rejects bad banks (codes, ratio, granularity)
   * GGUF bytes match the spec (independent reader, no exporter code)
-  * metadata + BPW are exact
+  * metadata + BPW are exact (format v2 trit packing by default)
   * C++ kernel matches Python-computed y on fp32 and int8 paths
   * C++ loader rejects corrupted files (bad magic, packed value 3,
-    truncated file)
+    invalid trit byte, truncated file)
+  * --tied export locks ratios to 1/3 and the 9-level path still matches
+  * --packing bit2 writes format v1 and the loader still reads it
 
 Run from the repo root:  python3 utils/test_sdt_export.py
 Requires: numpy, g++ (via make in src/sdt).
@@ -130,17 +132,21 @@ def read_gguf(path):
         tensors.append({"name": name, "ne0": ne0, "ne1": ne1,
                         "type": typ, "offset": off})
     data_start = (pos + 31) // 32 * 32
+    packing = meta.get("sdt.packing", "bit2")
+    code_bytes_per_group = 26 if packing == "trit" else 32
     for t in tensors:
         o, i, g = t["ne1"], t["ne0"], t["ne0"] // GROUP
-        nbytes = o * g * 32 * (2 if t["type"] == 1001 else 1) \
-            + o * g * 2 * (2 if t["type"] == 1001 else 1) + o * 2
+        planes = 2 if t["type"] == 1001 else 1
+        nbytes = o * g * code_bytes_per_group * planes \
+            + o * g * 2 * planes + o * 2
         blob = buf[data_start + t["offset"]: data_start + t["offset"] + nbytes]
         assert len(blob) == nbytes, (t["name"], len(blob), nbytes)
         t["blob"] = blob
+        t["packing"] = packing
     return meta, tensors, data_start
 
 
-def unpack_codes(blob, n_codes):
+def unpack_codes_bit2(blob, n_codes):
     p = np.frombuffer(blob, dtype=np.uint8)
     vals = np.empty((len(p), 4), dtype=np.int8)
     for k in range(4):
@@ -148,17 +154,55 @@ def unpack_codes(blob, n_codes):
     return vals.reshape(-1)[:n_codes]
 
 
+def unpack_codes_trit(blob, n_codes):
+    """Independent trit unpack: 5 codes/byte, base-3, 26 bytes per 128.
+
+    The stream is per 128-code block: 25 full 5-code groups, then one
+    partial group of 3 codes. (A sequential unpack that only treats the
+    very last byte as partial desyncs after the first row.)
+    """
+    p = np.frombuffer(blob, dtype=np.uint8)
+    out = np.empty(n_codes, dtype=np.int8)
+    b = 0
+    o = 0
+    while o < n_codes:
+        for _ in range(25):
+            v = int(p[b])
+            b += 1
+            assert v <= 242, f"invalid trit byte {v}"
+            for k in range(4, -1, -1):
+                out[o + k] = (v % 3) - 1
+                v //= 3
+            o += 5
+        v = int(p[b])
+        b += 1
+        assert v <= 26, f"invalid trit partial byte {v}"
+        for k in range(2, -1, -1):
+            out[o + k] = (v % 3) - 1
+            v //= 3
+        o += 3
+    return out
+
+
+def unpack_codes(blob, n_codes, packing="bit2"):
+    if packing == "trit":
+        return unpack_codes_trit(blob, n_codes)
+    return unpack_codes_bit2(blob, n_codes)
+
+
 def dequant_tensor(t, banks):
     o, i_pad, g = t["ne1"], t["ne0"], t["ne0"] // GROUP
     blob = t["blob"]
+    packing = t.get("packing", "bit2")
+    code_len = (o * i_pad // GROUP) * (26 if packing == "trit" else 32)
     pos = 0
     n = o * i_pad
-    c1 = unpack_codes(blob[pos:pos + n // 4], n).reshape(o, i_pad)
-    pos += n // 4
+    c1 = unpack_codes(blob[pos:pos + code_len], n, packing).reshape(o, i_pad)
+    pos += code_len
     c2 = None
     if t["type"] == 1001:
-        c2 = unpack_codes(blob[pos:pos + n // 4], n).reshape(o, i_pad)
-        pos += n // 4
+        c2 = unpack_codes(blob[pos:pos + code_len], n, packing).reshape(o, i_pad)
+        pos += code_len
     a1 = np.frombuffer(blob[pos:pos + o * g * 2], dtype="<f2").astype(np.float32).reshape(o, g)
     pos += o * g * 2
     a2 = None
@@ -197,8 +241,9 @@ def main():
           f"BPW report {report['body_bpw']:.6f} == file BPW {expect_bpw:.6f}")
     check(abs(meta["sdt.body_bpw"] - expect_bpw) < 1e-4,
           "sdt.body_bpw metadata matches")
-    check(meta["sdt.format_version"] == 1 and meta["sdt.group_size"] == 128,
+    check(meta["sdt.format_version"] == 2 and meta["sdt.group_size"] == 128,
           "format_version/group_size metadata")
+    check(meta.get("sdt.packing") == "trit", "packing metadata is trit")
     check(meta["general.architecture"] == "sdt", "architecture metadata")
     check(meta["sdt.granularity"] == "matrix", "granularity metadata")
     check(len(meta["sdt.cols"]) == len(layers), "sdt.cols length")
@@ -208,21 +253,23 @@ def main():
               f"sdt.cols for {name}")
 
     # 2. Independent reader: codes / scales / bias match the banks.
+    packing = meta.get("sdt.packing", "bit2")
     for t in tensors:
         bank = banks[t["name"]]
         o, i_pad, g = t["ne1"], t["ne0"], t["ne0"] // GROUP
         blob = t["blob"]
         pos = 0
         n = o * i_pad
-        c1 = unpack_codes(blob[pos:pos + n // 4], n).reshape(o, i_pad)
-        pos += n // 4
+        code_len = (n // GROUP) * (26 if packing == "trit" else 32)
+        c1 = unpack_codes(blob[pos:pos + code_len], n, packing).reshape(o, i_pad)
+        pos += code_len
         in_f = bank["code1"].shape[1]
         check(np.array_equal(c1[:, :in_f], bank["code1"]),
               f"code1 matches bank for {t['name']}")
         check((c1[:, in_f:] == 0).all(), f"pad codes are 0 for {t['name']}")
         if t["type"] == 1001:
-            c2 = unpack_codes(blob[pos:pos + n // 4], n).reshape(o, i_pad)
-            pos += n // 4
+            c2 = unpack_codes(blob[pos:pos + code_len], n, packing).reshape(o, i_pad)
+            pos += code_len
             check(np.array_equal(c2[:, :in_f], bank["code2"]),
                   f"code2 matches bank for {t['name']}")
         a1 = np.frombuffer(blob[pos:pos + o * g * 2], dtype="<f2").astype(np.float32).reshape(o, g)
@@ -329,6 +376,91 @@ def main():
                         "--granularity", "row_mixed"],
                        capture_output=True, text=True)
     check(r.returncode != 0, "exporter rejects row_mixed granularity")
+
+    # 7. --tied export: ratios locked to 1/3, 9-level path still matches.
+    def fixture_and_check(gguf, tag):
+        m, ts, _ = read_gguf(gguf)
+        fx = os.path.join(tmp, f"fixture_{tag}.txt")
+        with open(fx, "w") as f:
+            for t in ts:
+                name = t["name"]
+                w_full = dequant_tensor(t, banks)
+                in_f = banks[name]["code1"].shape[1]
+                out_f = banks[name]["code1"].shape[0]
+                w = w_full[:, :in_f]
+                ntok = 3
+                x = rng.uniform(-2, 2, size=(ntok, in_f)).astype(np.float32)
+                y32 = (x @ w.T).astype(np.float32)
+                scale = np.abs(x).max(axis=1, keepdims=True) / 127.0
+                scale = np.maximum(scale, 1e-8).astype(np.float32)
+                q = np.clip(round_half_away(x / scale), -127, 127)
+                xq = (q * scale).astype(np.float32)
+                y8 = (xq @ w.T).astype(np.float32)
+                f.write(f"TENSOR {name} {ntok}\n")
+                for row in x:
+                    f.write(" ".join(f"{v:.9g}" for v in row) + "\n")
+                for row in y32:
+                    f.write(" ".join(f"{v:.9g}" for v in row) + "\n")
+                for row in y8:
+                    f.write(" ".join(f"{v:.9g}" for v in row) + "\n")
+        r = subprocess.run([os.path.join(SDT_DIR, "build", "sdt_check"),
+                            "--gguf", gguf, "--vectors", fx],
+                           capture_output=True, text=True)
+        check(r.returncode == 0, f"sdt_check passes for {tag}:\n{r.stdout.strip()}")
+        return r
+
+    tied_path = os.path.join(tmp, "tied.gguf")
+    r = subprocess.run([sys.executable, EXPORTER, "--input", npz_path,
+                        "--output", tied_path, "--model-name", "test-sdt-tied",
+                        "--source", "synthetic-test", "--tied"],
+                       capture_output=True, text=True)
+    check(r.returncode == 0, f"tied exporter exit 0 (stderr: {r.stderr.strip()[:200]})")
+    rep_tied = json.loads(r.stdout)
+    check(rep_tied["tied"] is True and rep_tied["format_version"] == 2,
+          "tied report: tied=true, format v2")
+    check(rep_tied["tied_recon_error_vs_original"] > 0,
+          f"tying costs something: recon error vs original "
+          f"{rep_tied['tied_recon_error_vs_original']:.2e}")
+    meta7, tensors7, _ = read_gguf(tied_path)
+    for t in tensors7:
+        if t["type"] != 1001:
+            continue
+        o, g = t["ne1"], t["ne0"] // GROUP
+        code_len = o * g * 26
+        pos = 2 * code_len
+        a1 = np.frombuffer(t["blob"][pos:pos + o * g * 2], dtype="<f2").astype(np.float32).reshape(o, g)
+        pos += o * g * 2
+        a2 = np.frombuffer(t["blob"][pos:pos + o * g * 2], dtype="<f2").astype(np.float32).reshape(o, g)
+        ratio = a2[a1 > 0] / a1[a1 > 0]
+        check(bool(np.all(np.abs(ratio - 1.0 / 3.0) <= 0.0015 + 1e-6)),
+              f"tied ratios within 0.0015 of 1/3 for {t['name']} "
+              f"(max dev {np.abs(ratio - 1.0/3.0).max():.2e})")
+    fixture_and_check(tied_path, "tied")
+
+    # 8. --packing bit2 writes format v1; the loader still reads it.
+    v1_path = os.path.join(tmp, "v1.gguf")
+    r = subprocess.run([sys.executable, EXPORTER, "--input", npz_path,
+                        "--output", v1_path, "--model-name", "test-sdt-v1",
+                        "--source", "synthetic-test", "--packing", "bit2"],
+                       capture_output=True, text=True)
+    check(r.returncode == 0, f"bit2 exporter exit 0 (stderr: {r.stderr.strip()[:200]})")
+    rep_v1 = json.loads(r.stdout)
+    check(rep_v1["format_version"] == 1 and rep_v1["packing"] == "bit2",
+          "bit2 report: format v1")
+    check(rep_v1["body_bpw"] > report["body_bpw"],
+          f"v1 BPW {rep_v1['body_bpw']:.3f} > v2 BPW {report['body_bpw']:.3f}")
+    fixture_and_check(v1_path, "v1")
+
+    # 9. Loader rejects an invalid trit byte (0xFF > 242).
+    bad_trit = bytearray(raw)
+    _, tensors9, data_start9 = read_gguf(gguf_path)
+    bad_trit[data_start9 + tensors9[0]["offset"]] = 0xFF
+    bad_trit_path = os.path.join(tmp, "bad_trit.gguf")
+    open(bad_trit_path, "wb").write(bad_trit)
+    r = subprocess.run([os.path.join(SDT_DIR, "build", "sdt_check"),
+                        "--gguf", bad_trit_path, "--vectors", fixture],
+                       capture_output=True, text=True)
+    check(r.returncode != 0, "loader rejects invalid trit byte 0xFF")
 
     print(f"\n{len(FAILURES)} failures" if FAILURES else "\nALL PYTHON TESTS PASS")
     return 1 if FAILURES else 0

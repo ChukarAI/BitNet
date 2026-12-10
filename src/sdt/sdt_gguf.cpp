@@ -191,7 +191,7 @@ bool load_gguf(const std::string& path, Model& out, std::string& error) {
     }
     if (!have_format_version) return fail("missing sdt.format_version");
     if (!have_group_size) return fail("missing sdt.group_size");
-    if (format_version != kFormatVersion) {
+    if (format_version != kFormatVersion && format_version != kFormatVersionV1) {
         return fail("unsupported sdt.format_version");
     }
     if (group_size != kGroupSize) {
@@ -264,7 +264,12 @@ bool load_gguf(const std::string& path, Model& out, std::string& error) {
 
         const uint64_t n_codes =
             static_cast<uint64_t>(t.rows) * static_cast<uint64_t>(t.cols_padded);
-        const uint64_t code_bytes = n_codes / 4;
+        // Code section size depends on the packing: v1 = 2 bits/code,
+        // v2 = trit packing, 26 bytes per 128 codes.
+        const uint64_t code_bytes =
+            format_version == kFormatVersionV1
+                ? n_codes / 4
+                : (n_codes / kGroupSize) * kTritBytesPerGroup;
         uint64_t expect = code_bytes;                    // code1
         if (is_t2) expect += code_bytes;                 // code2
         expect += static_cast<uint64_t>(t.rows) *
@@ -291,8 +296,15 @@ bool load_gguf(const std::string& path, Model& out, std::string& error) {
         t.code1.assign(static_cast<size_t>(n_codes), 0);
         {
             std::string err;
-            if (!unpack_codes(blob.data() + p, static_cast<size_t>(n_codes),
-                              t.code1.data(), err)) {
+            const bool ok =
+                format_version == kFormatVersionV1
+                    ? unpack_codes_bit2(blob.data() + p,
+                                        static_cast<size_t>(n_codes),
+                                        t.code1.data(), err)
+                    : unpack_codes_trit(blob.data() + p,
+                                        static_cast<size_t>(n_codes),
+                                        t.code1.data(), err);
+            if (!ok) {
                 return fail("code1 unpack failed for " + info.name + ": " + err);
             }
         }
@@ -300,8 +312,15 @@ bool load_gguf(const std::string& path, Model& out, std::string& error) {
         if (is_t2) {
             t.code2.assign(static_cast<size_t>(n_codes), 0);
             std::string err;
-            if (!unpack_codes(blob.data() + p, static_cast<size_t>(n_codes),
-                              t.code2.data(), err)) {
+            const bool ok =
+                format_version == kFormatVersionV1
+                    ? unpack_codes_bit2(blob.data() + p,
+                                        static_cast<size_t>(n_codes),
+                                        t.code2.data(), err)
+                    : unpack_codes_trit(blob.data() + p,
+                                        static_cast<size_t>(n_codes),
+                                        t.code2.data(), err);
+            if (!ok) {
                 return fail("code2 unpack failed for " + info.name + ": " + err);
             }
             p += static_cast<size_t>(code_bytes);

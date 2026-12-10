@@ -1,6 +1,9 @@
-// Stage-1 unit tests for the SDT kernel (no files involved).
-// Every test compares the two-pass kernel against a plain FP32
-// dequantized matmul. Run: make test   (builds ./build/test_sdt)
+// Stage-1/2 unit tests for the SDT kernel (no files involved).
+// Stage 1: every test compares the two-pass kernel against a plain FP32
+// dequantized matmul. Stage 2: the fused single-pass kernel must agree
+// with the two-pass reference to ~1e-6, and the 9-level path must agree
+// with an exactly-tied tensor to ~1e-6.
+// Run: make test   (builds ./build/test_sdt)
 #include <cmath>
 #include <cstdio>
 #include <random>
@@ -324,11 +327,255 @@ static void test_matmat_and_int8() {
     }
 }
 
+static void test_trit_codec() {
+    // All 9 (t1, t2) combos round-trip through the trit packing.
+    std::vector<int8_t> codes;
+    for (int t1 = -1; t1 <= 1; ++t1) {
+        for (int t2 = -1; t2 <= 1; ++t2) {
+            codes.push_back(static_cast<int8_t>(t1));
+            codes.push_back(static_cast<int8_t>(t2));
+        }
+    }
+    while (codes.size() % 128 != 0) codes.push_back(0);
+    std::vector<uint8_t> packed(codes.size() / 128 * 26, 0);
+    pack_codes_trit(codes.data(), codes.size(), packed.data());
+    std::vector<int8_t> back(codes.size(), 0);
+    std::string err;
+    CHECK(unpack_codes_trit(packed.data(), codes.size(), back.data(), err),
+          "trit unpack failed: %s", err.c_str());
+    CHECK(back == codes, "trit pack/unpack round-trip mismatch");
+
+    // Random codes round-trip (4 groups of 128).
+    std::vector<int8_t> rnd(128 * 4);
+    std::uniform_int_distribution<int> code(-1, 1);
+    for (auto& v : rnd) v = static_cast<int8_t>(code(g_rng));
+    std::vector<uint8_t> p2(4 * 26, 0);
+    pack_codes_trit(rnd.data(), rnd.size(), p2.data());
+    std::vector<int8_t> b2(rnd.size(), 0);
+    CHECK(unpack_codes_trit(p2.data(), rnd.size(), b2.data(), err),
+          "random trit unpack failed");
+    CHECK(b2 == rnd, "random trit pack/unpack mismatch");
+
+    // Every single-code value in every position of a 5-code group.
+    for (int pos = 0; pos < 5; ++pos) {
+        for (int v = -1; v <= 1; ++v) {
+            std::vector<int8_t> one(128, 0);
+            one[pos] = static_cast<int8_t>(v);
+            std::vector<uint8_t> pp(26, 0);
+            pack_codes_trit(one.data(), 128, pp.data());
+            std::vector<int8_t> bb(128, 0);
+            CHECK(unpack_codes_trit(pp.data(), 128, bb.data(), err),
+                  "single-code trit unpack failed");
+            CHECK(bb == one, "single-code trit mismatch pos=%d v=%d", pos, v);
+        }
+    }
+
+    // Invalid bytes are rejected: 0xFF in a full group (> 242),
+    // 27 in the partial group (> 26).
+    std::vector<uint8_t> bad = p2;
+    bad[0] = 0xFF;
+    CHECK(!unpack_codes_trit(bad.data(), rnd.size(), b2.data(), err),
+          "trit byte 0xFF was accepted");
+    bad = p2;
+    bad[25] = 27;  // partial group of the first 128 codes
+    CHECK(!unpack_codes_trit(bad.data(), rnd.size(), b2.data(), err),
+          "trit partial byte 27 was accepted");
+    bad = p2;
+    bad[25] = 26;  // max valid partial value must be accepted
+    CHECK(unpack_codes_trit(bad.data(), rnd.size(), b2.data(), err),
+          "trit partial byte 26 was rejected: %s", err.c_str());
+}
+
+static void test_singlepass_vs_twopass() {
+    // The fused kernel must agree with the two-pass reference to ~1e-6
+    // on every shape/ratio, including the near-tie ratio 0.33 (which
+    // must NOT take the 9-level path: |0.33 - 1/3| = 0.0033 > kTieTol).
+    const std::vector<std::pair<int64_t, int64_t>> shapes = {
+        {1, 1}, {2, 127}, {37, 100}, {64, 128}, {128, 384}, {16, 256},
+    };
+    const std::vector<float> ratios = {0.25f, 0.33f, 1.0f / 3.0f, 0.44f};
+    for (const auto& [rows, cols] : shapes) {
+        for (bool is_t2 : {false, true}) {
+            for (float ratio : ratios) {
+                if (!is_t2 && ratio != ratios[0]) continue;
+                Tensor t = make_tensor(rows, cols, is_t2, ratio);
+                const std::vector<float> x = rand_x(cols);
+                std::vector<float> y(static_cast<size_t>(rows), 0.0f);
+                std::vector<float> y2(static_cast<size_t>(rows), 0.0f);
+                matvec_fp32(t, x.data(), y.data());
+                matvec_fp32_twopass(t, x.data(), y2.data());
+                const double err = max_abs_err(y, y2);
+                CHECK(err < 1e-6,
+                      "single vs two-pass O=%lld I=%lld t2=%d ratio=%.4f "
+                      "err=%.3g",
+                      (long long)rows, (long long)cols, (int)is_t2, ratio,
+                      err);
+            }
+        }
+    }
+
+    // INT8 path: fused vs two-pass, same tolerance.
+    Tensor t = make_tensor(48, 300, true, 1.0f / 3.0f);
+    const int64_t ntok = 4;
+    std::vector<float> x(static_cast<size_t>(ntok * 300));
+    for (auto& v : x) v = urand(-2.0f, 2.0f);
+    std::vector<int8_t> q(static_cast<size_t>(ntok * 300));
+    std::vector<float> scales(static_cast<size_t>(ntok));
+    for (int64_t tok = 0; tok < ntok; ++tok) {
+        scales[static_cast<size_t>(tok)] = quant_act_int8_per_token(
+            x.data() + tok * 300, 300, q.data() + tok * 300);
+    }
+    std::vector<float> y8(static_cast<size_t>(ntok * 48), 0.0f);
+    std::vector<float> y8b(static_cast<size_t>(ntok * 48), 0.0f);
+    matmat_int8(t, q.data(), scales.data(), ntok, y8.data());
+    matmat_int8_twopass(t, q.data(), scales.data(), ntok, y8b.data());
+    CHECK(max_abs_err(y8, y8b) < 1e-6, "int8 single vs two-pass err %.3g",
+          max_abs_err(y8, y8b));
+
+    // matmat (fused) vs matmat (two-pass) on fp32.
+    std::vector<float> yf(static_cast<size_t>(ntok * 48), 0.0f);
+    std::vector<float> yf2(static_cast<size_t>(ntok * 48), 0.0f);
+    matmat_fp32(t, x.data(), ntok, yf.data());
+    matmat_fp32_twopass(t, x.data(), ntok, yf2.data());
+    CHECK(max_abs_err(yf, yf2) < 1e-6, "matmat single vs two-pass err %.3g",
+          max_abs_err(yf, yf2));
+}
+
+static void test_nine_level_exact() {
+    // Exactly-tied tensor (a2 = a1/3 in fp32): the 9-level path must
+    // match both the two-pass kernel and the dequantized reference.
+    Tensor t = make_tensor(64, 384, true, 1.0f / 3.0f);
+    const std::vector<float> x = rand_x(384);
+    std::vector<float> y(64, 0.0f), y2(64, 0.0f), ref(64, 0.0f);
+    matvec_fp32(t, x.data(), y.data());
+    matvec_fp32_twopass(t, x.data(), y2.data());
+    ref_matvec(t, x.data(), ref.data());
+    CHECK(max_abs_err(y, y2) < 1e-6, "9-level vs two-pass err %.3g",
+          max_abs_err(y, y2));
+    CHECK(max_abs_err(y, ref) < 1e-6, "9-level vs fp32 ref err %.3g",
+          max_abs_err(y, ref));
+
+    // The 9-combo test with an exactly-tied tensor: y must equal the
+    // single-accumulator formula (a1/3) * sum(x*L) + beta*sum(x).
+    for (int t1 = -1; t1 <= 1; ++t1) {
+        for (int t2 = -1; t2 <= 1; ++t2) {
+            Tensor u;
+            u.name = "nine9";
+            u.is_t2 = true;
+            u.rows = 1;
+            u.cols = 128;
+            u.groups = 1;
+            u.cols_padded = 128;
+            u.code1.assign(128, static_cast<int8_t>(t1));
+            u.code2.assign(128, static_cast<int8_t>(t2));
+            u.alpha1 = {0.02f};
+            u.alpha2 = {0.02f / 3.0f};
+            u.row_bias = {0.01f};
+            std::vector<float> xx(128, 1.0f);
+            float yy = 0.0f;
+            matvec_fp32(u, xx.data(), &yy);
+            const int L = 3 * t1 + t2;
+            const double expect = 128.0 * ((0.02 / 3.0) * L + 0.01);
+            CHECK(std::fabs(static_cast<double>(yy) - expect) < 1e-5,
+                  "9-level combo t1=%d t2=%d L=%d got %.6f want %.6f", t1,
+                  t2, L, (double)yy, expect);
+        }
+    }
+}
+
+static void test_mixed_tie_dispatch() {
+    // 4 groups: groups 0 and 2 tied (ratio 1/3), groups 1 and 3 free
+    // (ratio 0.40). The kernel dispatches per group and must still
+    // match the reference.
+    Tensor t = make_tensor(16, 512, true, 0.40f);
+    for (int64_t o = 0; o < 16; ++o) {
+        for (int64_t g : {0, 2}) {
+            const size_t idx = static_cast<size_t>(o * t.groups + g);
+            t.alpha2[idx] = t.alpha1[idx] / 3.0f;
+        }
+    }
+    CHECK(group_is_tied(t.alpha1[0], t.alpha2[0]),
+          "tied group 0 not detected");
+    CHECK(!group_is_tied(t.alpha1[1], t.alpha2[1]),
+          "free group 1 wrongly detected as tied");
+    CHECK(group_is_tied(t.alpha1[2], t.alpha2[2]),
+          "tied group 2 not detected");
+    CHECK(!group_is_tied(t.alpha1[3], t.alpha2[3]),
+          "free group 3 wrongly detected as tied");
+    const std::vector<float> x = rand_x(512);
+    std::vector<float> y(16, 0.0f), ref(16, 0.0f), y2(16, 0.0f);
+    matvec_fp32(t, x.data(), y.data());
+    ref_matvec(t, x.data(), ref.data());
+    matvec_fp32_twopass(t, x.data(), y2.data());
+    CHECK(max_abs_err(y, ref) < 1e-6, "mixed dispatch vs ref err %.3g",
+          max_abs_err(y, ref));
+    CHECK(max_abs_err(y, y2) < 1e-6, "mixed dispatch vs two-pass err %.3g",
+          max_abs_err(y, y2));
+}
+
+static void test_tie_boundary() {
+    // group_is_tied: exact 1/3 -> true; 0.33 -> false (0.0033 away);
+    // 0.33467 -> true (0.00133 away); 0.335 -> false (0.00167 away).
+    CHECK(group_is_tied(0.03f, 0.01f), "exact 1/3 not tied");
+    CHECK(!group_is_tied(0.03f, 0.0099f), "ratio 0.33 wrongly tied");
+    CHECK(group_is_tied(0.03f, 0.01004f), "ratio 0.33467 not tied");
+    CHECK(!group_is_tied(0.03f, 0.01005f), "ratio 0.335 wrongly tied");
+    CHECK(!group_is_tied(0.0f, 0.0f), "a1==0 must not be tied");
+    CHECK(!group_is_tied(0.03f, 0.0f), "a2==0 must not be tied");
+}
+
+static void test_rows_matmat() {
+    // Rows-outer matmat must match the token-outer versions exactly
+    // (same math, different loop order), fp32 and int8, fused and
+    // two-pass.
+    Tensor t = make_tensor(48, 300, true, 0.40f);
+    const int64_t ntok = 4;
+    std::vector<float> x(static_cast<size_t>(ntok * 300));
+    for (auto& v : x) v = urand(-2.0f, 2.0f);
+    std::vector<float> yr(static_cast<size_t>(ntok * 48), 0.0f);
+    std::vector<float> yt(static_cast<size_t>(ntok * 48), 0.0f);
+    matmat_fp32_rows(t, x.data(), ntok, yr.data());
+    matmat_fp32(t, x.data(), ntok, yt.data());
+    CHECK(max_abs_err(yr, yt) < 1e-6, "fp32 rows vs token-outer err %.3g",
+          max_abs_err(yr, yt));
+    matmat_fp32_twopass_rows(t, x.data(), ntok, yr.data());
+    matmat_fp32_twopass(t, x.data(), ntok, yt.data());
+    CHECK(max_abs_err(yr, yt) < 1e-6,
+          "fp32 two-pass rows vs token-outer err %.3g", max_abs_err(yr, yt));
+
+    std::vector<int8_t> q(static_cast<size_t>(ntok * 300));
+    std::vector<float> scales(static_cast<size_t>(ntok));
+    for (int64_t tok = 0; tok < ntok; ++tok) {
+        scales[static_cast<size_t>(tok)] = quant_act_int8_per_token(
+            x.data() + tok * 300, 300, q.data() + tok * 300);
+    }
+    matmat_int8_rows(t, q.data(), scales.data(), ntok, yr.data());
+    matmat_int8(t, q.data(), scales.data(), ntok, yt.data());
+    CHECK(max_abs_err(yr, yt) < 1e-6, "int8 rows vs token-outer err %.3g",
+          max_abs_err(yr, yt));
+    matmat_int8_twopass_rows(t, q.data(), scales.data(), ntok, yr.data());
+    matmat_int8_twopass(t, q.data(), scales.data(), ntok, yt.data());
+    CHECK(max_abs_err(yr, yt) < 1e-6,
+          "int8 two-pass rows vs token-outer err %.3g", max_abs_err(yr, yt));
+}
+
 int main() {
     test_pack_unpack();
     std::printf("  pack/unpack ok\n");
+    test_trit_codec();
+    std::printf("  trit codec ok\n");
     test_random_vs_fp32();
     std::printf("  random-vs-fp32 ok\n");
+    test_singlepass_vs_twopass();
+    std::printf("  single-vs-two-pass ok\n");
+    test_nine_level_exact();
+    std::printf("  nine-level exact ok\n");
+    test_mixed_tie_dispatch();
+    std::printf("  mixed tie dispatch ok\n");
+    test_tie_boundary();
+    std::printf("  tie boundary ok\n");
+    test_rows_matmat();
+    std::printf("  rows matmat ok\n");
     test_nine_combos();
     std::printf("  nine-combos ok\n");
     test_beta_term();

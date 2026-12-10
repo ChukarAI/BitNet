@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SDT Stage-1 exporter: quantized banks (.npz) -> SDT GGUF v1 file.
+"""SDT Stage-2 exporter: quantized banks (.npz) -> SDT GGUF v2 file.
 
 Reads the exact output of the SDT quantizer (see src/sdt/SDT_FORMAT.md §6):
 per layer ``<name>.code1/code2`` (int8, values in {-1,0,1}),
@@ -14,6 +14,14 @@ it hands over are plain arrays; serialise them to .npz first
 Usage:
     python3 utils/sdt_export.py --input banks.npz --output model.gguf \
         --model-name Qwen3-1.7B-sdt --source "sdt_plus_recovery v3"
+
+    # Tied ratios (uniform 9-level path, design note §3.3):
+    python3 utils/sdt_export.py --input banks.npz --output tied.gguf \
+        --tied
+
+    # Old 2-bit packing (format v1) instead of the default trit packing:
+    python3 utils/sdt_export.py --input banks.npz --output v1.gguf \
+        --packing bit2
 
 The exporter is fail-closed: it rejects out-of-range codes, bad shapes,
 alpha1 <= 0, alpha2/alpha1 outside [0.25, 0.44], and row_mixed layers.
@@ -30,10 +38,13 @@ import sys
 import numpy as np
 
 GROUP_SIZE = 128
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2  # trit packing (v1 = 2-bit packing)
+FORMAT_VERSION_V1 = 1
 SDT_T1 = 1000
 SDT_T2 = 1001
 ALIGNMENT = 32
+# Trit packing: 128 codes -> 25 full 5-code bytes + 1 partial 3-code byte.
+TRIT_BYTES_PER_GROUP = 26
 
 # GGUF metadata value types (GGUF spec v3).
 MT_UINT32 = 4
@@ -45,7 +56,7 @@ class ExportError(ValueError):
     pass
 
 
-def _pack_codes(codes):
+def _pack_codes_bit2(codes):
     """codes: int8 [O, I_padded] in {-1,0,1} -> packed bytes, 4 codes/byte.
 
     Ternary t maps to p = t + 1 in {0,1,2}; code j goes to byte j>>2 at
@@ -55,6 +66,30 @@ def _pack_codes(codes):
     packed = (p[:, :, 0] | (p[:, :, 1] << 2) | (p[:, :, 2] << 4)
               | (p[:, :, 3] << 6)).astype(np.uint8)
     return packed.tobytes(order="C")
+
+
+def _pack_codes_trit(codes):
+    """codes: int8 [O, I_padded] -> trit-packed bytes, 5 codes/byte.
+
+    128 codes -> 26 bytes: 25 full groups of 5 codes
+    (byte = ((((p0*3+p1)*3+p2)*3+p3)*3+p4), max 242) plus one partial
+    group of the last 3 codes (byte < 27).
+    """
+    out_f, in_f = codes.shape
+    p = (codes.astype(np.int32) + 1)  # {0,1,2}
+    n_groups = in_f // GROUP_SIZE
+    out = np.zeros((out_f, n_groups * TRIT_BYTES_PER_GROUP), dtype=np.uint8)
+    for g in range(n_groups):
+        grp = p[:, g * GROUP_SIZE:(g + 1) * GROUP_SIZE]  # [O, 128]
+        full = grp[:, :125].reshape(out_f, 25, 5)
+        b = ((((full[:, :, 0] * 3 + full[:, :, 1]) * 3 + full[:, :, 2]) * 3
+              + full[:, :, 3]) * 3 + full[:, :, 4])
+        out[:, g * TRIT_BYTES_PER_GROUP:
+               g * TRIT_BYTES_PER_GROUP + 25] = b.astype(np.uint8)
+        tail = grp[:, 125:128]  # 3 codes
+        out[:, g * TRIT_BYTES_PER_GROUP + 25] = (
+            (tail[:, 0] * 3 + tail[:, 1]) * 3 + tail[:, 2]).astype(np.uint8)
+    return out.tobytes(order="C")
 
 
 def _pad_columns(codes, n_groups):
@@ -156,6 +191,26 @@ def _fp16_recon_error(bank, kind):
     return float(np.abs(w32 - wh).max())
 
 
+def _tied_cost(bank):
+    """Cost of tying a T2 layer's ratios to exactly 1/3 (fp32 scales).
+
+    Returns (max |alpha2_orig - alpha1/3|, max |w_orig - w_tied|).
+    This is the accuracy cost of the uniform 9-level path — a measurable
+    ablation input, not an assumption.
+    """
+    a1 = bank["alpha1"].astype(np.float32)
+    a2o = bank["alpha2"].astype(np.float32)
+    beta = bank["row_bias"].astype(np.float32)
+    c1 = bank["code1"].astype(np.float32)
+    c2 = bank["code2"].astype(np.float32)
+    a1e = np.repeat(a1, GROUP_SIZE, axis=1)[:, :c1.shape[1]]
+    a2e = np.repeat(a2o, GROUP_SIZE, axis=1)[:, :c1.shape[1]]
+    w_orig = c1 * a1e + c2 * a2e + beta[:, None]
+    w_tied = c1 * a1e + c2 * (a1e / 3.0) + beta[:, None]
+    return (float(np.abs(a2o - a1 / 3.0).max()),
+            float(np.abs(w_orig - w_tied).max()))
+
+
 def _gguf_string(s):
     b = s.encode("utf-8")
     return struct.pack("<Q", len(b)) + b
@@ -192,41 +247,66 @@ MT_ARRAY = 9
 
 
 def export_banks(banks, layers, output_path, model_name, source,
-                 granularity="matrix"):
+                 granularity="matrix", tied=False, packing="trit"):
     """banks: {layer_name: dict of arrays}; layers: ordered names.
+
+    tied: lock every T2 layer's alpha2 to alpha1/3 (uniform 9-level
+    path, design note §3.3). The stored alpha2 is then
+    fp16(fp16(alpha1)/3) — the closest fp16 value to a 1/3 ratio —
+    and the report carries the tying cost vs the original banks.
+    packing: "trit" (format v2, default) or "bit2" (format v1).
 
     Returns a report dict. Raises ExportError on any validation failure.
     """
     if granularity != "matrix":
         raise ExportError(
-            f"granularity {granularity!r} not supported in format v1 "
+            f"granularity {granularity!r} not supported in the spec "
             "(matrix only; row_mixed is not in the spec)")
+    if packing not in ("trit", "bit2"):
+        raise ExportError(f"packing {packing!r} not supported")
     if not layers:
         raise ExportError("no layers to export")
+    format_version = FORMAT_VERSION if packing == "trit" else FORMAT_VERSION_V1
 
     tensors = []  # (name, type_id, O, I, I_padded, G, blob)
     body_params = 0
     body_bits = 0
     upgraded_params = 0
     max_fp16_err = 0.0
+    tied_max_alpha2_delta = 0.0
+    tied_max_recon_error = 0.0
+
+    pack = _pack_codes_trit if packing == "trit" else _pack_codes_bit2
 
     for name in layers:
         if name not in banks:
             raise ExportError(f"layer {name!r} listed but not in banks")
         bank = banks[name]
+        if tied and "code2" in bank and "alpha2" in bank:
+            d_a2, d_w = _tied_cost(bank)
+            tied_max_alpha2_delta = max(tied_max_alpha2_delta, d_a2)
+            tied_max_recon_error = max(tied_max_recon_error, d_w)
+            bank = dict(bank)
+            bank["alpha2"] = (
+                bank["alpha1"].astype(np.float32) / 3.0).astype(np.float32)
         kind, out_f, in_f, n_groups = _validate_layer(name, bank)
         err = _fp16_recon_error(bank, kind)
         max_fp16_err = max(max_fp16_err, err)
 
         code1_padded = _pad_columns(bank["code1"], n_groups)
-        blob = _pack_codes(code1_padded)
+        blob = pack(code1_padded)
         if kind == "t2":
             code2_padded = _pad_columns(bank["code2"], n_groups)
-            blob += _pack_codes(code2_padded)
+            blob += pack(code2_padded)
         a1h = bank["alpha1"].astype(np.float16)
         blob += a1h.astype("<f2").tobytes(order="C")
         if kind == "t2":
-            a2h = bank["alpha2"].astype(np.float16)
+            if tied:
+                # Closest fp16 value to a 1/3 ratio against the STORED
+                # alpha1 (fp16), not the fp32 original.
+                a2h = (a1h.astype(np.float32) / 3.0).astype(np.float16)
+            else:
+                a2h = bank["alpha2"].astype(np.float16)
             blob += a2h.astype("<f2").tobytes(order="C")
         bh = bank["row_bias"].astype(np.float16)
         blob += bh.astype("<f2").tobytes(order="C")
@@ -247,8 +327,9 @@ def export_banks(banks, layers, output_path, model_name, source,
         ("general.architecture", MT_STRING, _s("sdt")),
         ("general.name", MT_STRING, _s(model_name)),
         ("general.alignment", MT_UINT32, _u32(ALIGNMENT)),
-        ("sdt.format_version", MT_UINT32, _u32(FORMAT_VERSION)),
+        ("sdt.format_version", MT_UINT32, _u32(format_version)),
         ("sdt.group_size", MT_UINT32, _u32(GROUP_SIZE)),
+        ("sdt.packing", MT_STRING, _s(packing)),
         ("sdt.t2_ratio", MT_FLOAT32, _f32(t2_ratio)),
         ("sdt.granularity", MT_STRING, _s(granularity)),
         ("sdt.source", MT_STRING, _s(source)),
@@ -292,12 +373,17 @@ def export_banks(banks, layers, output_path, model_name, source,
         f.write(data)
 
     return {
+        "format_version": format_version,
+        "packing": packing,
+        "tied": tied,
         "tensors": len(tensors),
         "t2_tensors": sum(1 for t in tensors if t[1] == SDT_T2),
         "body_params": body_params,
         "body_bpw": body_bpw,
         "t2_ratio": t2_ratio,
         "max_fp16_recon_error": max_fp16_err,
+        "tied_max_alpha2_delta": tied_max_alpha2_delta,
+        "tied_recon_error_vs_original": tied_max_recon_error,
         "file_bytes": data_start + len(data),
     }
 
@@ -329,11 +415,17 @@ def main(argv=None):
     ap.add_argument("--model-name", default="sdt-model")
     ap.add_argument("--source", default="synthetic")
     ap.add_argument("--granularity", default="matrix")
+    ap.add_argument("--tied", action="store_true",
+                    help="lock T2 alpha2 to alpha1/3 (uniform 9-level path)")
+    ap.add_argument("--packing", default="trit", choices=("trit", "bit2"),
+                    help="code packing: trit (format v2, default) or "
+                         "bit2 (format v1)")
     args = ap.parse_args(argv)
 
     banks, layers = load_banks_npz(args.input)
     report = export_banks(banks, layers, args.output, args.model_name,
-                          args.source, args.granularity)
+                          args.source, args.granularity, args.tied,
+                          args.packing)
     if report["max_fp16_recon_error"] > 1e-3:
         print(f"ERROR: fp16 recon error {report['max_fp16_recon_error']:.2e} "
               f"> 1e-3; refusing to trust this file", file=sys.stderr)
