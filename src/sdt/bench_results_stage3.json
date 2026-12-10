@@ -1,0 +1,19 @@
+{
+  "machine": "AMD EPYC 9D25 126-Core Processor",
+  "threads": 1,
+  "compiler": "13.3.0",
+  "model": "Qwen3-1.7B shapes, 28 layers, prefill 8 tokens",
+  "results": [
+    {"name": "sdt-75%-twopass-fp32", "decode_ms": 3443.0, "decode_tok_s": 0.29, "prefill_ms": 27005.7, "prefill_tok_s": 0.30},
+    {"name": "sdt-75%-fused-fp32", "decode_ms": 2351.5, "decode_tok_s": 0.43, "prefill_ms": 18538.3, "prefill_tok_s": 0.43},
+    {"name": "sdt-75%-tied-fp32", "decode_ms": 2129.0, "decode_tok_s": 0.47, "prefill_ms": 16597.2, "prefill_tok_s": 0.48},
+    {"name": "sdt-50%-fused-fp32", "decode_ms": 2262.0, "decode_tok_s": 0.44, "prefill_ms": 17849.9, "prefill_tok_s": 0.45},
+    {"name": "sdt-0%-fused-fp32", "decode_ms": 1990.6, "decode_tok_s": 0.50, "prefill_ms": 16169.4, "prefill_tok_s": 0.49},
+    {"name": "sdt-75%-twopass-int8", "decode_ms": 2408.1, "decode_tok_s": 0.42, "prefill_ms": 28872.4, "prefill_tok_s": 0.28},
+    {"name": "sdt-75%-fused-int8", "decode_ms": 2382.6, "decode_tok_s": 0.42, "prefill_ms": 19222.4, "prefill_tok_s": 0.42},
+    {"name": "sdt-75%-tied-int8", "decode_ms": 2272.8, "decode_tok_s": 0.44, "prefill_ms": 19950.2, "prefill_tok_s": 0.40},
+    {"name": "sdt-75%-fused-fp32-floatacc", "decode_ms": 2244.1, "decode_tok_s": 0.45, "prefill_ms": 22713.3, "prefill_tok_s": 0.35},
+    {"name": "sdt-75%-tied-fp32-floatacc", "decode_ms": 1929.3, "decode_tok_s": 0.52, "prefill_ms": 15691.5, "prefill_tok_s": 0.51},
+    {"name": "q4k-fp32", "decode_ms": 2807.7, "decode_tok_s": 0.36, "prefill_ms": 13138.0, "prefill_tok_s": 0.61}
+  ]
+}

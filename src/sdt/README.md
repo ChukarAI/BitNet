@@ -1,14 +1,19 @@
-# SDT engine — Stage 2 (fused kernel + trit packing + benchmark)
+# SDT engine — Stage 3 (ggml registration + llama.cpp loader + float-acc prefill)
 
-Self-contained SDT support inside the BitNet fork. No `llama.cpp`
-changes, no `ggml_type` changes, no existing BitNet code touched — the
-submodule `3rdparty/llama.cpp` is untouched. Everything SDT lives here
-(`src/sdt/`) and in `utils/sdt_export.py`.
+Self-contained SDT support inside the BitNet fork, plus a patch for the
+vendored `llama.cpp` submodule (`src/sdt/llama-patch/`) that registers
+the SDT quant types in ggml and teaches the `llama-model` loader to
+read SDT GGUF files. No existing BitNet code touched; plain BitNet
+still works. The submodule patch is a file in this repo, not a commit
+in the submodule (the submodule belongs to another fork).
 
 Stage 1 (2026-12-09, branch `sdt/stage-1`, commit `b7e7ef8`) proved
-format + exporter + loader + two-pass kernel. Stage 2 (2026-12-10)
-fuses the kernel, adds the 9-level path, ships trit packing, and
-measures the kernel against a scalar Q4_K_M baseline.
+format + exporter + loader + two-pass kernel. Stage 2 (2026-12-10,
+branch `sdt/stage-2`, commit `0ab2978`) fused the kernel, added the
+9-level path, shipped trit packing, and measured the kernel against a
+scalar Q4_K_M baseline. Stage 3 (2026-12-10, branch `sdt/stage-3`)
+wires SDT into ggml/llama.cpp and runs the float-acc prefill
+experiment.
 
 ## What Stage 2 is
 
@@ -37,12 +42,48 @@ measures the kernel against a scalar Q4_K_M baseline.
 - **Tests** — `test_sdt.cpp` (399 checks) and
   `utils/test_sdt_export.py` (exporter → GGUF → C++ cross-check,
   incl. tied files and v1 files). All green as of 2026-12-10.
+  Stage 3 adds `test_llama_load.cpp` + `utils/test_llama_load.py`
+  (llama.cpp load + forward match, see below).
+
+## Stage 3: ggml registration + llama.cpp loader
+
+Full design in `llama-patch/README.md`. Short version:
+
+- **File ids vs ggml ids** — `1000`/`1001` are file ids only; ggml
+  needs dense ids, so the patch registers `GGML_TYPE_SDT_T1 = 43`,
+  `GGML_TYPE_SDT_T2 = 44` locally (upstream allocation later would
+  change these, not the file ids).
+- **Canonical block, 128 weights** — T1: 26 trit bytes + fp16 `a1`
+  (28 B); T2: 2×26 trit bytes + fp16 `a1` + fp16 `a2` (56 B).
+  `row_bias` is **not** in the block: the loader creates a separate
+  F32 tensor `<name>.row_bias` `[O]`. `vec_dot`/`dequantize` compute
+  the scale part only; the caller must add `beta * sum(x)`.
+- **Loader conversion** — SDT files are sectioned blobs, not ggml
+  per-block layout, so the loader (`src/sdt-convert.cpp`) detects an
+  SDT file, validates it fail-closed (same rules as the Stage-2
+  loader), repacks it into canonical ggml blocks, and writes
+  `<file>.sdt-converted.gguf` next to the source. v1 (2-bit) converts
+  losslessly to trit. Corrupt files throw before any tensor loads.
+- **Smoke test** — `utils/test_llama_load.py` loads synthetic v2, v1
+  and tied files through `llama_model_loader`, runs `ggml_mul_mat`
+  + bias, and compares against the Stage-2 kernel: **all 5 tensors
+  match, max err 1.19e-07** (tolerance 1e-6). Converted-file structure
+  (2× tensors, types 43/44, F32 `.row_bias` `[O]`) verified. Invalid
+  trit byte `0xFF`, truncated file, and unknown type 999 are all
+  rejected by the loader. **ALL LLAMA-LOAD TESTS PASS.**
+- **Known limits** — the converted file is a cache next to the
+  source (read-only directory fails; in-memory conversion is a later
+  stage); `FILE*`/split paths are not converted; only the mul_mat
+  path is implemented; full model architecture wiring (attention,
+  sampler, server) is **not** done — Stage 3 proves load + forward,
+  not end-to-end generation.
 
 ## Build & test
 
 ```sh
 make -C src/sdt test        # C++ unit tests
 python3 utils/test_sdt_export.py   # full pipeline incl. GGUF round-trip
+python3 utils/test_llama_load.py   # llama.cpp load + forward (needs the llama.cpp build, see llama-patch/README.md)
 make -C src/sdt bench       # benchmark (takes ~2 min, single thread)
 ```
 
@@ -65,16 +106,15 @@ per-layer times summed. Full numbers in `bench_results_stage2.json`.
 
 What the numbers say — and what they don't:
 
-- **Fusion works**: +43% decode, +48% prefill vs two-pass at 75% T2.
-- **The 9-level path works**: +14% decode, +13% prefill over fused
-  free ratios at 75% T2.
-- **Decode**: SDT-75% fused beats scalar Q4_K by ~20% (0.42 vs 0.35);
-  tied by ~37% (0.48 vs 0.35).
-- **Prefill**: scalar Q4_K beats SDT-75% fused by ~33% (0.57 vs
-  0.43). Cause **unproven** — the float-accumulation experiment was
-  decode-only (+5%: double accumulation is not the decode bottleneck),
-  so the prefill gap could be double accumulation, dequant
-  amortization, or loop structure. Needs a float-acc prefill run.
+- **Fusion works**: +43% decode, +45% prefill vs two-pass at 75% T2
+  (from milliseconds; an earlier draft said +48% prefill — wrong).
+- **The 9-level path works**: +13% decode, +15% prefill over fused
+  free ratios at 75% T2 (earlier draft said +13% prefill — wrong).
+- **Decode**: SDT-75% fused beats scalar Q4_K by ~23% (0.42 vs 0.35);
+  tied by ~38% (0.48 vs 0.35).
+- **Prefill**: scalar Q4_K beats SDT-75% fused by ~34% (0.57 vs
+  0.43). **Cause now measured, not guessed** — see the float-acc
+  prefill experiment below.
 - **INT8 activations buy nothing** in this scalar double kernel
   (0.41 vs 0.42 decode) — they only save activation traffic, and the
   kernel converts to double anyway. They'd matter in an int8-native
@@ -83,6 +123,48 @@ What the numbers say — and what they don't:
   correctness kernel. Only the ratios are evidence. No speed claim
   goes in the paper before a SIMD kernel is measured against
   llama.cpp's SIMD Q4_K_M.
+
+## Float-acc prefill experiment (Stage 3)
+
+`bench_sdt.cpp` gained a float-accumulation rows-outer variant
+(bench-only mirror of the shipped kernel, same loop order/dispatch,
+all accumulators float) plus tied float-acc configs, and the prefill
+timing reps went from median-of-2 to median-of-5. Raw numbers in
+`bench_results_stage3.json`.
+
+Isolated measurements (interleaved, same machine/method):
+
+- **Inner loop only** (128 weights × 8 tokens, best of 2000):
+  free double 2.23 µs → float 1.66 µs (74%); tied double 1.61 µs →
+  float 1.34 µs (83%). A Q4_K-like one-FMA loop with weights already
+  float: 0.68 µs (30% of free-double).
+- **Single layer, interleaved** (gate 6144×2048, 8 tokens, best of
+  20): free double 225.32 ms → float 216.57 ms (96%); tied double
+  148.48 ms → float 133.34 ms (90%).
+- **All 7 Qwen3-1.7B linear shapes**, 8 tokens: float is 95% of
+  double time on the free path and 92–93% on the tied path, on every
+  shape.
+
+Conclusion: **double accumulation is NOT the main prefill
+bottleneck.** Float accumulation buys ~5% (free) / ~7–8% (tied) in
+isolated layer tests — far from closing the Q4_K prefill gap (tied
+float-acc prefill ~0.51–0.52 tok/s vs scalar Q4_K ~0.59–0.61). The
+remaining gap is operation count / loop structure / dequantization
+amortization: the free path accumulates `sg`, `s1`, `s2` per weight,
+the tied path `sg` and `sL`, while Q4_K does one float FMA per
+dequantized weight. The micro Q4_K-like loop supports op-count as a
+major factor, but it used already-float weights, so it does not prove
+the exact allocation of the Q4_K advantage.
+
+**One unresolved anomaly, reported honestly:** in the full-bench
+run, the free float-acc prefill read ~0.35 tok/s — *below* fused
+double (~0.43) — contradicting the isolated tests (96%). Tied
+float-acc behaved as expected in the full bench (~0.51). The
+free-float full-bench number is not reproduced by any isolated test
+and is not quoted as an effect; bench order / cache / memory-state is
+the suspected cause, unproven. The bottleneck conclusion above rests
+on the isolated interleaved tests, not on the full-bench float-acc
+numbers.
 
 ## Known Stage-2 limits (honest)
 
@@ -96,11 +178,13 @@ What the numbers say — and what they don't:
 - Real-model generation probes still wait on SDT+ (Kaggle queue);
   all tests use synthetic weights, as in Stage 1.
 
-## Stage 3 starts here
+## Stage 4 starts here
 
-1. ggml type registration + `llama-model` loader wiring so stock
-   llama.cpp tooling can load SDT files end to end.
-2. Float-accumulation prefill experiment (to explain the prefill gap),
-   then SIMD kernel work — the actual speed stage.
+1. Full model architecture wiring in llama.cpp (attention, norms,
+   sampler, server) so an SDT model runs end to end.
+2. SIMD kernel work — the actual speed stage — measured against
+   llama.cpp's SIMD Q4_K_M on the same machine.
 3. Elastic runtime switch (light/heavy from one file).
 4. Real-model export + 8 generation probes once SDT+ lands.
+5. In-memory conversion (drop the converted-file cache) for
+   Vibe Local / Android.

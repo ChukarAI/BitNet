@@ -1,4 +1,5 @@
-// Stage-2 benchmark: SDT kernel vs scalar Q4_K_M on Qwen3-1.7B shapes.
+// Stage-2 benchmark, extended in Stage 3 with the float-acc prefill
+// experiment: SDT kernel vs scalar Q4_K_M on Qwen3-1.7B shapes.
 //
 // What it measures (single thread, scalar, no SIMD, same machine):
 //   * decode: one full-model forward, 1 token (all 196 linears)
@@ -15,7 +16,8 @@
 //   * the SDT kernel accumulates in double; the Q4_K baseline in float.
 //     That asymmetry favors Q4_K and is stated in the report; a
 //     float-accumulation SDT variant is included as a bench-only
-//     experiment to quantify it (it is NOT the shipped kernel).
+//     experiment to quantify it on decode AND prefill (it is NOT the
+//     shipped kernel).
 //   * no attention, embeddings, norms, or sampling are included:
 //     this is linear-layer time only, identical on both sides.
 //
@@ -181,6 +183,68 @@ void matvec_fp32_floatacc(const Tensor& t, const float* x, float* y) {
     }
 }
 
+// Bench-only float-accumulation rows-outer variant (Stage 3): the exact
+// mirror of the shipped matmat_fp32_rows (same loop order row -> group ->
+// token -> column, same per-group dispatch), but every accumulator is
+// float. It isolates the cost of double accumulation on prefill: if this
+// is no faster than the shipped double rows kernel, double accumulation
+// is not the prefill bottleneck. NOT shipped: it is only less precise.
+void matmat_fp32_rows_floatacc(const Tensor& t, const float* x,
+                              int64_t n_tokens, float* y) {
+    std::vector<float> acc(static_cast<size_t>(n_tokens * t.rows), 0.0f);
+    for (int64_t o = 0; o < t.rows; ++o) {
+        const int8_t* c1 = t.code1.data() + o * t.cols_padded;
+        const int8_t* c2 = t.is_t2 ? t.code2.data() + o * t.cols_padded : nullptr;
+        const float* a1 = t.alpha1.data() + o * t.groups;
+        const float* a2 = t.is_t2 ? t.alpha2.data() + o * t.groups : nullptr;
+        const float beta = t.row_bias[static_cast<size_t>(o)];
+        for (int64_t g = 0; g < t.groups; ++g) {
+            const int64_t base = g * 128;
+            const int64_t len =
+                base + 128 <= t.cols ? 128 : t.cols - base;
+            const bool tied = t.is_t2 && group_is_tied(a1[g], a2[g]);
+            for (int64_t tok = 0; tok < n_tokens; ++tok) {
+                const float* xt = x + tok * t.cols + base;
+                float sg = 0.0f;
+                float contrib = 0.0f;
+                if (!t.is_t2) {
+                    float s1 = 0.0f;
+                    for (int64_t j = 0; j < len; ++j) {
+                        const float xv = xt[j];
+                        sg += xv;
+                        s1 += xv * static_cast<float>(c1[base + j]);
+                    }
+                    contrib = a1[g] * s1 + beta * sg;
+                } else if (tied) {
+                    float sL = 0.0f;
+                    for (int64_t j = 0; j < len; ++j) {
+                        const float xv = xt[j];
+                        sg += xv;
+                        const int L = 3 * static_cast<int>(c1[base + j]) +
+                                      static_cast<int>(c2[base + j]);
+                        sL += xv * static_cast<float>(L);
+                    }
+                    contrib = a1[g] / 3.0f * sL + beta * sg;
+                } else {
+                    float s1 = 0.0f;
+                    float s2 = 0.0f;
+                    for (int64_t j = 0; j < len; ++j) {
+                        const float xv = xt[j];
+                        sg += xv;
+                        s1 += xv * static_cast<float>(c1[base + j]);
+                        s2 += xv * static_cast<float>(c2[base + j]);
+                    }
+                    contrib = a1[g] * s1 + a2[g] * s2 + beta * sg;
+                }
+                acc[static_cast<size_t>(tok * t.rows + o)] += contrib;
+            }
+        }
+    }
+    for (int64_t i = 0; i < n_tokens * t.rows; ++i) {
+        y[i] = acc[static_cast<size_t>(i)];
+    }
+}
+
 struct Result {
     std::string name;
     double decode_ms = 0;   // full model, 1 token
@@ -251,6 +315,21 @@ int main(int argc, char** argv) {
                          max_abs_err(yr, ref));
             return 1;
         }
+        // float-acc rows (prefill) vs the shipped double rows kernel
+        {
+            std::vector<float> xp2(static_cast<size_t>(4 * t.cols));
+            for (auto& v : xp2) v = urand(-2.0f, 2.0f);
+            std::vector<float> yd(static_cast<size_t>(4 * t.rows), 0.0f);
+            std::vector<float> yf(static_cast<size_t>(4 * t.rows), 0.0f);
+            matmat_fp32_rows(t, xp2.data(), 4, yd.data());
+            matmat_fp32_rows_floatacc(t, xp2.data(), 4, yf.data());
+            if (max_abs_err(yf, yd) > 1e-3) {
+                std::fprintf(stderr,
+                             "float-acc rows pre-check FAILED (err %.3g)\n",
+                             max_abs_err(yf, yd));
+                return 1;
+            }
+        }
         const std::vector<float> wf = make_fp32_weights(64, 2048);
         q4k::Layer q = q4k::Layer::quantize(wf.data(), 64, 2048);
         std::vector<float> wq;
@@ -299,6 +378,7 @@ int main(int argc, char** argv) {
         {"sdt-75%-fused-int8", 1, false, false, true, false},
         {"sdt-75%-tied-int8", 1, true, false, true, false},
         {"sdt-75%-fused-fp32-floatacc", 1, false, false, false, true},
+        {"sdt-75%-tied-fp32-floatacc", 1, true, false, false, true},
         {"q4k-fp32", -1, false, false, false, false},
     };
 
@@ -392,7 +472,10 @@ int main(int argc, char** argv) {
                     static_cast<size_t>(kPrefillTokens * s.rows), 0.0f);
                 if (cfg.t2_mode >= 0) {
                     const Tensor& t = (*sdt_layers)[li];
-                    if (cfg.int8) {
+                    if (cfg.floatacc) {
+                        matmat_fp32_rows_floatacc(t, xs_pre[li].data(),
+                                                  kPrefillTokens, y.data());
+                    } else if (cfg.int8) {
                         for (int tok = 0; tok < kPrefillTokens; ++tok) {
                             sc_pre[li][tok] = quant_act_int8_per_token(
                                 xs_pre[li].data() + tok * s.cols, s.cols,
@@ -426,9 +509,10 @@ int main(int argc, char** argv) {
         Result r;
         r.name = cfg.name;
         const double dec_one = time_ms(run_decode, 7);
-        // The float-acc experiment is decode-only: its prefill would
-        // just re-run the shipped double rows kernel.
-        const double pre_one = cfg.floatacc ? 0.0 : time_ms(run_prefill, 2);
+        // Prefill uses 5 reps (not 2): a median of 2 is fragile on a
+        // shared VM -- Stage 3 showed one slow rep can move a prefill
+        // number by ~20% (the free-floatacc 0.35 tok/s outlier).
+        const double pre_one = time_ms(run_prefill, 5);
         // One "layer block" = the 7 shapes; a full model has 28 blocks.
         r.decode_ms = dec_one * kNumLayers;
         r.prefill_ms = pre_one * kNumLayers;
@@ -438,14 +522,9 @@ int main(int argc, char** argv) {
                              : 0.0;
         results.push_back(r);
         if (!json_only) {
-            if (cfg.floatacc) {
-                std::printf("%-32s decode %8.1f ms  %6.2f tok/s | prefill %8s\n",
-                            r.name.c_str(), r.decode_ms, r.decode_toks, "n/a");
-            } else {
-                std::printf("%-32s decode %8.1f ms  %6.2f tok/s | prefill %8.1f ms  %6.2f tok/s\n",
-                            r.name.c_str(), r.decode_ms, r.decode_toks,
-                            r.prefill_ms, r.prefill_toks);
-            }
+            std::printf("%-32s decode %8.1f ms  %6.2f tok/s | prefill %8.1f ms  %6.2f tok/s\n",
+                        r.name.c_str(), r.decode_ms, r.decode_toks,
+                        r.prefill_ms, r.prefill_toks);
             std::fflush(stdout);
         }
     }

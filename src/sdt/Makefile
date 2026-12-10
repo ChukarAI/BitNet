@@ -22,6 +22,21 @@ $(BUILD)/bench_sdt: bench_sdt.cpp q4k_baseline.cpp $(SRCS) sdt_kernel.h \
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) bench_sdt.cpp q4k_baseline.cpp $(SRCS) -o $@
 
+# Stage-3: llama.cpp smoke test. Needs the llama.cpp build (see
+# src/sdt/llama-patch/README.md); the Python driver
+# (utils/test_llama_load.py) builds it itself and is the entry point.
+LLAMA_DIR := ../../3rdparty/llama.cpp
+LLAMA_BUILD ?= $(LLAMA_DIR)/build
+LLAMA_LIBS := $(LLAMA_BUILD)/bin/libllama.so $(LLAMA_BUILD)/bin/libggml.so \
+	$(LLAMA_BUILD)/bin/libggml-cpu.so $(LLAMA_BUILD)/bin/libggml-base.so
+
+$(BUILD)/test_llama_load: test_llama_load.cpp $(SRCS) sdt_kernel.h sdt_gguf.h $(LLAMA_LIBS)
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -I$(LLAMA_DIR)/src -I$(LLAMA_DIR)/include \
+		-I$(LLAMA_DIR)/ggml/include -I$(LLAMA_DIR)/ggml/src \
+		-I$(LLAMA_DIR)/common test_llama_load.cpp $(SRCS) $(LLAMA_LIBS) \
+		-Wl,-rpath,$(abspath $(LLAMA_BUILD)/bin) -o $@ -lpthread -ldl
+
 test: all
 	./$(BUILD)/test_sdt
 
