@@ -209,6 +209,55 @@ Full design in `llama-patch/README.md`. Short version:
   `[a-z]+` GBNF grammar — a property of the random fixture output,
   not of SDT.
 
+## Kernel co-design requirement (2026-12-17, decided with Nikan)
+
+Source: `workspace/projects/sdt/kernel-codesign-2026-12-17.md` (SDT
+chat). Phone measurement on the Nothing Phone 2a: Ternary Bonsai 2 2B
+(521 MB) decodes 6.3 tok/s thinking-off / 5.1 on, prefill 8–9 →
+~3.3 GB/s effective read; LFM3-1.7B Q4_K_M (1.02 GB) sustains
+11.4 tok/s decode → ~11.6 GB/s. The current ternary kernel uses
+~1/4 of achievable bandwidth — the bottleneck is compute /
+weight-unpacking, not memory. At LFM3 bandwidth Bonsai would decode
+~22 tok/s.
+
+**Requirement:** the SDT method does not change, but the weight
+format/layout is co-designed with the phone kernel from the start —
+no unpack-to-float at inference:
+
+- Block layout matched to a LUT kernel (add/subtract instead of
+  multiply).
+- int8 activations, NEON instructions.
+- Fusion + cache tiling.
+
+Low bits on paper give no speed without the right kernel.
+**Freeze gate:** the exact packed block layout (group=128 scales,
+T1/T2 plane interleaving, row_bias placement) is NOT frozen against
+a LUT/NEON kernel tile shape yet. Freeze the layout only with
+kernel-prototype numbers (bandwidth saturation on the Phone 2a),
+before any public format release. Speed claims still only with
+same-machine measurement vs Q4_K_M.
+
+**Alignment of Stages 1–5 with this requirement:**
+
+- Aligned already: int8 per-token activations implemented
+  (`quant_act_int8_per_token`, `matmat_int8` + rows variant);
+  unstructured/scattered T2 forbidden by the format (per-tensor
+  T1/T2, no bitmask); no speed claim without same-machine
+  measurement (Q4_K baseline is scalar and labeled as such); the
+  tied 9-level path (ratio 1/3) is LUT-friendly in principle.
+- Misaligned / open: the Stage-5 SIMD kernel unpacks codes to
+  double and FMAs — exactly the unpack-to-float the requirement
+  forbids for the phone kernel (the NEON file mirrors that
+  structure; it is compile-verified only, never run on ARM). No LUT
+  add/subtract kernel exists in any stage. The packed layout (file
+  blob = code1 plane, code2 plane, fp16 scales, row_bias; canonical
+  ggml block 28B T1 / 56B T2; separate T1/T2 planes, no
+  interleaving; row_bias a separate tensor in the ggml path;
+  group=128) is unvalidated against a LUT/NEON tile shape. Decode
+  matvec has no cache tiling. No bandwidth-saturation number on the
+  Phone 2a exists yet, so the freeze gate cannot be passed today.
+  ggml `vec_dot` is still scalar.
+
 ## Build & test
 
 ```sh
@@ -316,6 +365,13 @@ bottleneck conclusion stands: float accumulation buys ~4.5% (free) /
 
 ## What is next
 
+0. **Kernel co-design (2026-12-17 requirement, see section above):**
+   LUT add/subtract kernel prototype with int8 activations + NEON +
+   fusion/cache tiling, and a bandwidth-saturation measurement on
+   the Phone 2a. **Freeze gate:** the packed layout (group size,
+   T1/T2 interleaving, row_bias placement, scale granularity) is
+   frozen only with those prototype numbers, before any public
+   format release. Same-machine speed claims vs Q4_K_M only.
 1. SIMD in the ggml `vec_dot` (the llama.cpp decode path still uses
    the scalar vec_dot; the Stage-5 SIMD kernel is the standalone
    one). Needs its own trit-unpack vectorization on canonical
