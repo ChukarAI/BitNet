@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""SDT Stage-2 exporter: quantized banks (.npz) -> SDT GGUF v2 file.
+"""SDT exporter: quantized banks (.npz) -> SDT GGUF file.
 
 Reads the exact output of the SDT quantizer (see src/sdt/SDT_FORMAT.md §6):
 per layer ``<name>.code1/code2`` (int8, values in {-1,0,1}),
 ``<name>.alpha1/alpha2`` (float32 [O, G]), ``<name>.row_bias`` (float32 [O]),
 plus a ``__layers__`` string array. Writes a GGUF v3 file with the
 experimental SDT tensor types (1000 = T1, 1001 = T2).
+
+Stage 6 adds vocab6 layers (embedding / lm_head, format v3): per layer
+``<name>.v6code`` (int8, values in [-31, 31]) and ``<name>.v6scale``
+(float32 [O, G]), written as type 1002. Quantizer contract:
+scale = absmax(group)/31, code = clamp(round(w/scale), -31, 31).
 
 numpy-only (no torch): the Kaggle quantizer runs on torch, but the banks
 it hands over are plain arrays; serialise them to .npz first
@@ -40,8 +45,12 @@ import numpy as np
 GROUP_SIZE = 128
 FORMAT_VERSION = 2  # trit packing (v1 = 2-bit packing)
 FORMAT_VERSION_V1 = 1
+FORMAT_VERSION_V3 = 3  # v2 + vocab6 type
 SDT_T1 = 1000
 SDT_T2 = 1001
+SDT_V6 = 1002
+V6_LEVELS = 31
+V6_BYTES_PER_GROUP = 96  # 128 codes * 6 bits
 ALIGNMENT = 32
 # Trit packing: 128 codes -> 25 full 5-code bytes + 1 partial 3-code byte.
 TRIT_BYTES_PER_GROUP = 26
@@ -101,6 +110,59 @@ def _pad_columns(codes, n_groups):
     padded = np.zeros((out_f, in_padded), dtype=np.int8)
     padded[:, :in_f] = codes
     return padded
+
+
+def _pack_codes_v6(codes):
+    """codes: int8 [O, I_padded] in [-31, 31] -> 6-bit packed bytes.
+
+    6-bit two's complement, LSB-first continuous stream; 128 codes ->
+    96 bytes, group boundaries stay byte-aligned. Matches the C++
+    pack_codes_v6 exactly.
+    """
+    v = (codes.astype(np.int32) & 0x3F).astype(np.uint8).ravel()
+    # unpackbits is MSB-first per byte: columns 2..7 are the low 6 bits,
+    # most-significant first. Reverse to LSB-first per code, flatten to
+    # the bit stream, then pack bytes LSB-first.
+    bits = np.unpackbits(v).reshape(-1, 8)[:, 2:]   # [n, 6]
+    bits = bits[:, ::-1].ravel()
+    pad = (-bits.size) % 8
+    if pad:
+        bits = np.concatenate([bits, np.zeros(pad, dtype=np.uint8)])
+    packed = np.packbits(bits.reshape(-1, 8)[:, ::-1], axis=1)
+    return packed.tobytes(order="C")
+
+
+def _validate_v6(name, bank):
+    """Validate one vocab6 bank; return (O, I, G)."""
+    code = bank["v6code"]
+    if code.dtype != np.int8:
+        raise ExportError(f"{name}: v6code must be int8, got {code.dtype}")
+    if code.ndim != 2:
+        raise ExportError(f"{name}: v6code must be 2-D [O, I]")
+    out_f, in_f = (int(d) for d in code.shape)
+    if out_f == 0 or in_f == 0:
+        raise ExportError(f"{name}: empty weight shape {code.shape}")
+    if int(code.min()) < -V6_LEVELS or int(code.max()) > V6_LEVELS:
+        raise ExportError(
+            f"{name}: v6code outside [-{V6_LEVELS}, {V6_LEVELS}]")
+    n_groups = (in_f + GROUP_SIZE - 1) // GROUP_SIZE
+    scale = bank["v6scale"]
+    if scale.shape != (out_f, n_groups):
+        raise ExportError(
+            f"{name}: v6scale shape {scale.shape} != ({out_f}, {n_groups})")
+    scale = scale.astype(np.float32)
+    if (scale < 0).any() or not np.isfinite(scale).all():
+        raise ExportError(f"{name}: v6scale must be finite and >= 0")
+    return out_f, in_f, n_groups
+
+
+def _fp16_recon_error_v6(bank):
+    sc = bank["v6scale"].astype(np.float32)
+    sch = sc.astype(np.float16).astype(np.float32)
+    c = bank["v6code"].astype(np.float32)
+    se = np.repeat(sc, GROUP_SIZE, axis=1)[:, :c.shape[1]]
+    she = np.repeat(sch, GROUP_SIZE, axis=1)[:, :c.shape[1]]
+    return float(np.abs(c * se - c * she).max())
 
 
 def _validate_layer(name, bank):
@@ -271,6 +333,8 @@ def export_banks(banks, layers, output_path, model_name, source,
     tensors = []  # (name, type_id, O, I, I_padded, G, blob)
     body_params = 0
     body_bits = 0
+    vocab_params = 0
+    vocab_bits = 0
     upgraded_params = 0
     max_fp16_err = 0.0
     tied_max_alpha2_delta = 0.0
@@ -278,10 +342,29 @@ def export_banks(banks, layers, output_path, model_name, source,
 
     pack = _pack_codes_trit if packing == "trit" else _pack_codes_bit2
 
+    has_v6 = any("v6code" in banks.get(n, {}) for n in layers)
+    if has_v6:
+        if packing != "trit":
+            raise ExportError("vocab6 layers require trit packing (format v3)")
+        format_version = FORMAT_VERSION_V3
+
     for name in layers:
         if name not in banks:
             raise ExportError(f"layer {name!r} listed but not in banks")
         bank = banks[name]
+        if "v6code" in bank:
+            out_f, in_f, n_groups = _validate_v6(name, bank)
+            err = _fp16_recon_error_v6(bank)
+            max_fp16_err = max(max_fp16_err, err)
+            code_padded = _pad_columns(bank["v6code"], n_groups)
+            blob = _pack_codes_v6(code_padded)
+            sh = bank["v6scale"].astype(np.float16)
+            blob += sh.astype("<f2").tobytes(order="C")
+            tensors.append((name, SDT_V6, out_f, in_f,
+                            n_groups * GROUP_SIZE, n_groups, blob))
+            vocab_params += out_f * in_f
+            vocab_bits += len(blob) * 8
+            continue
         if tied and "code2" in bank and "alpha2" in bank:
             d_a2, d_w = _tied_cost(bank)
             tied_max_alpha2_delta = max(tied_max_alpha2_delta, d_a2)
@@ -319,8 +402,9 @@ def export_banks(banks, layers, output_path, model_name, source,
         if kind == "t2":
             upgraded_params += out_f * in_f
 
-    body_bpw = body_bits / float(body_params)
-    t2_ratio = upgraded_params / float(body_params)
+    body_bpw = body_bits / float(body_params) if body_params else 0.0
+    vocab_bpw = vocab_bits / float(vocab_params) if vocab_params else 0.0
+    t2_ratio = upgraded_params / float(body_params) if body_params else 0.0
     cols_list = [t[3] for t in tensors]  # unpadded I per tensor, in order
 
     metadata = [
@@ -378,8 +462,11 @@ def export_banks(banks, layers, output_path, model_name, source,
         "tied": tied,
         "tensors": len(tensors),
         "t2_tensors": sum(1 for t in tensors if t[1] == SDT_T2),
+        "v6_tensors": sum(1 for t in tensors if t[1] == SDT_V6),
         "body_params": body_params,
         "body_bpw": body_bpw,
+        "vocab_params": vocab_params,
+        "vocab_bpw": vocab_bpw,
         "t2_ratio": t2_ratio,
         "max_fp16_recon_error": max_fp16_err,
         "tied_max_alpha2_delta": tied_max_alpha2_delta,
@@ -397,11 +484,15 @@ def load_banks_npz(path):
     banks = {}
     for name in layers:
         bank = {}
-        for field in ("code1", "code2", "alpha1", "alpha2", "row_bias"):
+        for field in ("code1", "code2", "alpha1", "alpha2", "row_bias",
+                      "v6code", "v6scale"):
             key = f"{name}.{field}"
             if key in z:
                 bank[field] = z[key]
-        if "code1" not in bank or "alpha1" not in bank \
+        if "v6code" in bank or "v6scale" in bank:
+            if "v6code" not in bank or "v6scale" not in bank:
+                raise ExportError(f"{name}: vocab6 needs v6code and v6scale")
+        elif "code1" not in bank or "alpha1" not in bank \
                 or "row_bias" not in bank:
             raise ExportError(f"{name}: missing code1/alpha1/row_bias in .npz")
         banks[name] = bank

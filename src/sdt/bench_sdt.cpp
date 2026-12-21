@@ -1,6 +1,7 @@
 // Stage-2 benchmark, extended in Stage 3 with the float-acc prefill
-// experiment and in Stage 5 with SIMD configs: SDT kernel vs scalar
-// Q4_K_M on Qwen3-1.7B shapes.
+// experiment, in Stage 5 with SIMD configs, and in Stage 6 with
+// full-coverage (100% T2, the current operating point) LUT configs:
+// SDT kernel vs scalar Q4_K_M on Qwen3-1.7B shapes.
 //
 // What it measures (single thread, same machine):
 //   * decode: one full-model forward, 1 token (all 196 linears)
@@ -44,6 +45,7 @@
 
 #include "q4k_baseline.h"
 #include "sdt_kernel.h"
+#include "sdt_kernel_lut.h"
 #include "sdt_kernel_simd.h"
 
 using namespace sdt;
@@ -363,6 +365,27 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        // Stage-6 LUT pre-check: exact vs scalar int8 fused.
+        {
+            PackedTensor pt;
+            if (!pack_for_lut(t, pt)) {
+                std::fprintf(stderr, "LUT pack pre-check FAILED\n");
+                return 1;
+            }
+            std::vector<int8_t> q(static_cast<size_t>(t.cols));
+            const float scale =
+                quant_act_int8_per_token(x.data(), t.cols, q.data());
+            std::vector<float> y_ref(static_cast<size_t>(t.rows), 0.0f);
+            std::vector<float> y_lut(static_cast<size_t>(t.rows), 0.0f);
+            matmat_int8(t, q.data(), &scale, 1, y_ref.data());
+            matvec_int8_lut(pt, q.data(), scale, y_lut.data());
+            if (max_abs_err(y_lut, y_ref) != 0.0) {
+                std::fprintf(stderr,
+                             "LUT vs scalar int8 pre-check FAILED (err %.3g)\n",
+                             max_abs_err(y_lut, y_ref));
+                return 1;
+            }
+        }
         // float-acc rows (prefill) vs the shipped double rows kernel
         {
             std::vector<float> xp2(static_cast<size_t>(4 * t.cols));
@@ -400,7 +423,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (!json_only) {
-            std::printf("pre-checks: SDT ok, float-acc ok, SIMD ok, Q4_K ok\n");
+            std::printf("pre-checks: SDT ok, float-acc ok, SIMD ok, LUT ok, Q4_K ok\n");
             std::fflush(stdout);
         }
     }
@@ -409,7 +432,8 @@ int main(int argc, char** argv) {
     struct Config {
         const char* name;
         // Which of the 7 shapes are T2 (by mlp flag / explicit set).
-        // t2_mode: 0 = none, 1 = mlp only (75%), 2 = gate+down (50%).
+        // t2_mode: 0 = none, 1 = mlp only (75%), 2 = gate+down (50%),
+        // 3 = all linears (100%, Stage-6 operating point).
         int t2_mode;
         bool tied;
         bool twopass;  // two-pass kernel instead of fused
@@ -418,29 +442,35 @@ int main(int argc, char** argv) {
         bool simd;     // Stage-5 SIMD kernel (AVX2/NEON, scalar fallback)
         bool simd_tokenout;  // SIMD prefill via token-outer matvec
                              // (instead of rows-outer); decode unaffected
+        bool lut;      // Stage-6 LUT kernel (int8, trit-packed)
     };
     const Config kConfigs[] = {
-        {"sdt-75%-twopass-fp32", 1, false, true, false, false, false, false},
-        {"sdt-75%-fused-fp32", 1, false, false, false, false, false, false},
-        {"sdt-75%-tied-fp32", 1, true, false, false, false, false, false},
-        {"sdt-50%-fused-fp32", 2, false, false, false, false, false, false},
-        {"sdt-0%-fused-fp32", 0, false, false, false, false, false, false},
-        {"sdt-75%-twopass-int8", 1, false, true, true, false, false, false},
-        {"sdt-75%-fused-int8", 1, false, false, true, false, false, false},
-        {"sdt-75%-tied-int8", 1, true, false, true, false, false, false},
-        {"sdt-75%-fused-fp32-floatacc", 1, false, false, false, true, false, false},
-        {"sdt-75%-tied-fp32-floatacc", 1, true, false, false, true, false, false},
-        {"sdt-75%-simd-fp32", 1, false, false, false, false, true, false},
-        {"sdt-75%-tied-simd-fp32", 1, true, false, false, false, true, false},
-        {"sdt-50%-simd-fp32", 2, false, false, false, false, true, false},
-        {"sdt-0%-simd-fp32", 0, false, false, false, false, true, false},
-        {"sdt-75%-simd-tokenout-fp32", 1, false, false, false, false, true, true},
-        {"q4k-fp32", -1, false, false, false, false, false, false},
+        {"sdt-75%-twopass-fp32", 1, false, true, false, false, false, false, false},
+        {"sdt-75%-fused-fp32", 1, false, false, false, false, false, false, false},
+        {"sdt-75%-tied-fp32", 1, true, false, false, false, false, false, false},
+        {"sdt-50%-fused-fp32", 2, false, false, false, false, false, false, false},
+        {"sdt-0%-fused-fp32", 0, false, false, false, false, false, false, false},
+        {"sdt-75%-twopass-int8", 1, false, true, true, false, false, false, false},
+        {"sdt-75%-fused-int8", 1, false, false, true, false, false, false, false},
+        {"sdt-75%-tied-int8", 1, true, false, true, false, false, false, false},
+        {"sdt-75%-fused-fp32-floatacc", 1, false, false, false, true, false, false, false},
+        {"sdt-75%-tied-fp32-floatacc", 1, true, false, false, true, false, false, false},
+        {"sdt-75%-simd-fp32", 1, false, false, false, false, true, false, false},
+        {"sdt-75%-tied-simd-fp32", 1, true, false, false, false, true, false, false},
+        {"sdt-50%-simd-fp32", 2, false, false, false, false, true, false, false},
+        {"sdt-0%-simd-fp32", 0, false, false, false, false, true, false, false},
+        {"sdt-75%-simd-tokenout-fp32", 1, false, false, false, false, true, true, false},
+        {"sdt-100%-fused-int8", 3, false, false, true, false, false, false, false},
+        {"sdt-100%-lut-int8", 3, false, false, true, false, false, false, true},
+        {"sdt-100%-tied-lut-int8", 3, true, false, true, false, false, false, true},
+        {"sdt-100%-simd-fp32", 3, false, false, false, false, true, false, false},
+        {"q4k-fp32", -1, false, false, false, false, false, false, false},
     };
 
     // Tensor sets are shared across configs with the same
     // (t2_mode, tied): building 1.4B codes per config is too slow.
     std::map<std::pair<int, bool>, std::vector<Tensor>> sdt_cache;
+    std::map<std::pair<int, bool>, std::vector<PackedTensor>> lut_cache;
     std::vector<q4k::Layer> q4k_layers;
     bool q4k_built = false;
 
@@ -454,6 +484,7 @@ int main(int argc, char** argv) {
                 std::vector<Tensor> built;
                 for (const LayerSpec& s : kLayers) {
                     bool is_t2 = false;
+                    if (cfg.t2_mode == 3) is_t2 = true;
                     if (cfg.t2_mode == 1) is_t2 = s.mlp;
                     if (cfg.t2_mode == 2) {
                         is_t2 = std::strcmp(s.name, "gate_proj") == 0 ||
@@ -464,6 +495,18 @@ int main(int argc, char** argv) {
                 it = sdt_cache.emplace(key, std::move(built)).first;
             }
             sdt_layers = &it->second;
+            if (cfg.lut && lut_cache.find(key) == lut_cache.end()) {
+                std::vector<PackedTensor> packed;
+                for (const Tensor& t : it->second) {
+                    PackedTensor pt;
+                    if (!pack_for_lut(t, pt)) {
+                        std::fprintf(stderr, "pack_for_lut failed\n");
+                        return 1;
+                    }
+                    packed.push_back(std::move(pt));
+                }
+                lut_cache.emplace(key, std::move(packed));
+            }
         } else if (!q4k_built) {
             for (const LayerSpec& s : kLayers) {
                 const std::vector<float> w =
@@ -508,8 +551,15 @@ int main(int argc, char** argv) {
                     } else if (cfg.int8) {
                         sc_dec[li][0] = quant_act_int8_per_token(
                             xs_dec[li].data(), s.cols, qs_dec[li].data());
-                        matmat_int8(t, qs_dec[li].data(), sc_dec[li].data(),
-                                    1, y.data());
+                        if (cfg.lut) {
+                            const auto& packed =
+                                lut_cache.at({cfg.t2_mode, cfg.tied});
+                            matvec_int8_lut(packed[li], qs_dec[li].data(),
+                                            sc_dec[li][0], y.data());
+                        } else {
+                            matmat_int8(t, qs_dec[li].data(),
+                                        sc_dec[li].data(), 1, y.data());
+                        }
                     } else if (cfg.twopass) {
                         matvec_fp32_twopass(t, xs_dec[li].data(), y.data());
                     } else {
@@ -547,7 +597,13 @@ int main(int argc, char** argv) {
                                 xs_pre[li].data() + tok * s.cols, s.cols,
                                 qs_pre[li].data() + tok * s.cols);
                         }
-                        if (cfg.twopass) {
+                        if (cfg.lut) {
+                            const auto& packed =
+                                lut_cache.at({cfg.t2_mode, cfg.tied});
+                            matmat_int8_rows_lut(
+                                packed[li], qs_pre[li].data(),
+                                sc_pre[li].data(), kPrefillTokens, y.data());
+                        } else if (cfg.twopass) {
                             matmat_int8_twopass_rows(
                                 t, qs_pre[li].data(), sc_pre[li].data(),
                                 kPrefillTokens, y.data());

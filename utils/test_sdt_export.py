@@ -136,9 +136,12 @@ def read_gguf(path):
     code_bytes_per_group = 26 if packing == "trit" else 32
     for t in tensors:
         o, i, g = t["ne1"], t["ne0"], t["ne0"] // GROUP
-        planes = 2 if t["type"] == 1001 else 1
-        nbytes = o * g * code_bytes_per_group * planes \
-            + o * g * 2 * planes + o * 2
+        if t["type"] == 1002:  # vocab6: 96 code bytes/group + fp16 scale
+            nbytes = o * g * 96 + o * g * 2
+        else:
+            planes = 2 if t["type"] == 1001 else 1
+            nbytes = o * g * code_bytes_per_group * planes \
+                + o * g * 2 * planes + o * 2
         blob = buf[data_start + t["offset"]: data_start + t["offset"] + nbytes]
         assert len(blob) == nbytes, (t["name"], len(blob), nbytes)
         t["blob"] = blob
@@ -461,6 +464,93 @@ def main():
                         "--gguf", bad_trit_path, "--vectors", fixture],
                        capture_output=True, text=True)
     check(r.returncode != 0, "loader rejects invalid trit byte 0xFF")
+
+    # 10. Vocab6 layer (Stage 6): format v3, type 1002, kernel match.
+    def unpack_v6(blob, n_codes):
+        bits = np.unpackbits(np.frombuffer(blob, dtype=np.uint8))
+        bits = bits.reshape(-1, 8)[:, ::-1].ravel()  # LSB-first stream
+        bits = bits[:n_codes * 6].reshape(n_codes, 6)
+        v = (bits * (1 << np.arange(6))).sum(axis=1).astype(np.int32)
+        assert not (v == 0x20).any(), "invalid -32 code in file"
+        return np.where(v >= 0x20, v - 64, v).astype(np.int8)
+
+    v6_banks, v6_layers = make_banks(np.random.default_rng(21))
+    vocab_name = "model.embed_tokens.weight"
+    v6_code = rng.integers(-31, 32, size=(257, 256)).astype(np.int8)
+    v6_scale = rng.uniform(0.0005, 0.005, size=(257, 2)).astype(np.float32)
+    v6_banks[vocab_name] = {"v6code": v6_code, "v6scale": v6_scale}
+    v6_layers = v6_layers + [vocab_name]
+    v6_npz = os.path.join(tmp, "banks_v6.npz")
+    save_npz(v6_npz, v6_banks, v6_layers)
+    v6_path = os.path.join(tmp, "model_v6.gguf")
+    r = subprocess.run([sys.executable, EXPORTER, "--input", v6_npz,
+                        "--output", v6_path, "--model-name", "test-sdt-v6",
+                        "--source", "synthetic-test"],
+                       capture_output=True, text=True)
+    check(r.returncode == 0, f"v6 exporter exit 0 (stderr: {r.stderr.strip()[:200]})")
+    rep_v6 = json.loads(r.stdout)
+    check(rep_v6["format_version"] == 3 and rep_v6["v6_tensors"] == 1,
+          "v6 report: format v3, one v6 tensor")
+    expect_vocab_bpw = (257 * 2 * 96 + 257 * 2 * 2) * 8 / (257 * 256)
+    check(abs(rep_v6["vocab_bpw"] - expect_vocab_bpw) < 1e-6,
+          f"vocab BPW {rep_v6['vocab_bpw']:.4f} == {expect_vocab_bpw:.4f}")
+    meta10, tensors10, _ = read_gguf(v6_path)
+    check(meta10["sdt.format_version"] == 3, "v6 file format_version metadata")
+    vt = [t for t in tensors10 if t["name"] == vocab_name][0]
+    check(vt["type"] == 1002, "vocab tensor type 1002")
+    code_len = 257 * 2 * 96
+    codes_back = unpack_v6(vt["blob"][:code_len], 257 * 256).reshape(257, 256)
+    check(bool((codes_back == v6_code).all()), "v6 codes round-trip exact")
+    scales_back = np.frombuffer(
+        vt["blob"][code_len:code_len + 257 * 2 * 2],
+        dtype="<f2").astype(np.float32).reshape(257, 2)
+    check(bool((scales_back == v6_scale.astype(np.float16).astype(np.float32)).all()),
+          "v6 scales are fp16-cast of bank scales")
+    # Kernel fixture over all tensors incl. vocab6.
+    fx = os.path.join(tmp, "fixture_v6.txt")
+    with open(fx, "w") as f:
+        for t in tensors10:
+            name = t["name"]
+            if t["type"] == 1002:
+                w = codes_back.astype(np.float32) * np.repeat(
+                    scales_back, GROUP, axis=1)
+                in_f, out_f = 256, 257
+            else:
+                t2 = dict(t)
+                t2["packing"] = "trit"
+                w_full = dequant_tensor(t2, v6_banks)
+                in_f = v6_banks[name]["code1"].shape[1]
+                out_f = v6_banks[name]["code1"].shape[0]
+                w = w_full[:, :in_f]
+            ntok = 3
+            x = rng.uniform(-2, 2, size=(ntok, in_f)).astype(np.float32)
+            y32 = (x @ w.T).astype(np.float32)
+            scale = np.abs(x).max(axis=1, keepdims=True) / 127.0
+            scale = np.maximum(scale, 1e-8).astype(np.float32)
+            q = np.clip(round_half_away(x / scale), -127, 127)
+            xq = (q * scale).astype(np.float32)
+            y8 = (xq @ w.T).astype(np.float32)
+            f.write(f"TENSOR {name} {ntok}\n")
+            for row in x:
+                f.write(" ".join(f"{v:.9g}" for v in row) + "\n")
+            for row in y32:
+                f.write(" ".join(f"{v:.9g}" for v in row) + "\n")
+            for row in y8:
+                f.write(" ".join(f"{v:.9g}" for v in row) + "\n")
+    r = subprocess.run([os.path.join(SDT_DIR, "build", "sdt_check"),
+                        "--gguf", v6_path, "--vectors", fx],
+                       capture_output=True, text=True)
+    check(r.returncode == 0, f"sdt_check passes for v6:\n{r.stdout.strip()}")
+    # Exporter rejects out-of-range v6 code.
+    bad_v6 = dict(v6_banks)
+    bad_v6[vocab_name] = {"v6code": np.full((4, 128), 32, dtype=np.int8),
+                          "v6scale": np.ones((4, 1), dtype=np.float32)}
+    bad_v6_npz = os.path.join(tmp, "bad_v6.npz")
+    save_npz(bad_v6_npz, bad_v6, v6_layers)
+    r = subprocess.run([sys.executable, EXPORTER, "--input", bad_v6_npz,
+                        "--output", os.path.join(tmp, "x.gguf")],
+                       capture_output=True, text=True)
+    check(r.returncode != 0, "exporter rejects v6 code 32")
 
     print(f"\n{len(FAILURES)} failures" if FAILURES else "\nALL PYTHON TESTS PASS")
     return 1 if FAILURES else 0

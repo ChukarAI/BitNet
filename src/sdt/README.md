@@ -1,4 +1,4 @@
-# SDT engine — Stage 5 (SIMD kernel + real-vocab server test)
+# SDT engine — Stage 6 (vocab6 + LUT kernel + public builder)
 
 Self-contained SDT support inside the BitNet fork, plus a patch for the
 vendored `llama.cpp` submodule (`src/sdt/llama-patch/`) that registers
@@ -18,7 +18,13 @@ commit `3da61f9`) wires a full Qwen3 model end to end, converts in
 memory, and re-measures the Stage-3 float-acc anomaly with
 interleaved runs. Stage 5 (2026-12-10, branch `sdt/stage-5`) vectorizes
 the kernel (AVX2 on x86_64, NEON on ARM64) and proves the server
-`/completion` path with a minimal real vocab.
+`/completion` path with a minimal real vocab. Stage 6 (2026-12-21,
+branch `sdt/stage-6`) moves to the current operating point (full
+second-plane coverage, vocab6, trained scales; best honest KLD
+0.38282, release gate under 0.3 not reached): vocab6 format +
+ggml registration, the LUT add/subtract int8 kernel from the
+2026-12-17 co-design requirement, and a public builder tool that
+turns a HF checkpoint into a runnable SDT file.
 
 ## What Stage 2 is
 
@@ -209,6 +215,89 @@ Full design in `llama-patch/README.md`. Short version:
   `[a-z]+` GBNF grammar — a property of the random fixture output,
   not of SDT.
 
+## Stage 6: vocab6 + LUT kernel + public builder (2026-12-21)
+
+Operating point change (from the SDT chat): full T2 coverage,
+vocab6 embedding/lm_head, trained per-group scales. The engine
+supports all three; the packed layout is still **not frozen**
+(freeze gate below: KLD under 0.3 AND Phone 2a bandwidth numbers).
+
+- **Vocab6 format v3** — file type 1002, symmetric 6-bit codes in
+  [-31, 31] (6-bit two's complement LSB-first stream, 96 bytes per
+  128 codes) + fp16 per-group scale, no row bias; 6.125 bpw incl.
+  scales. Quantizer contract: `scale = absmax(group)/31`,
+  `code = clamp(round(w/scale), -31, 31)` (research
+  `fake_quant_vocab`). Exporter banks: `<name>.v6code` +
+  `<name>.v6scale`; any vocab6 layer makes the file format v3.
+  Standalone loader/kernel dispatch on `is_v6`; ggml local id 45
+  (`GGML_TYPE_SDT_V6`, 98-byte block), converter repacks, embedding
+  lookup via `get_rows` dequantize (SDT types added to the quantized
+  get_rows case — without it the server aborts on vocab6 embedding),
+  lm_head via scalar vec_dot with no bias tensor. Tied embeddings
+  work (head duplicates the vocab6 embedding).
+- **LUT kernel** — `sdt_kernel_lut.h/.cpp`: weights stay trit-packed
+  (5 codes/byte, 0.203 bytes/weight), activations int8. Per 5-column
+  subgroup the 243 signed sums are precomputed; inner loop is one
+  table lookup + integer add per packed byte per plane. No
+  unpack-to-float, no multiply in the weight path. Column cache
+  tiling (default 256 cols; per-token LUTs ~25 KB), prefill
+  rows-outer builds all-token LUTs per tile and reads each row's
+  packed weights once. Group sums are exact integers and
+  accumulation order matches the scalar int8 kernel, so results are
+  **bit-identical** to it (tested, err == 0.0, incl. partial groups
+  and tile sizes 128–4096). NEON form
+  (`sdt_kernel_lut_neon.h/.cpp`): mask-blend add/subtract on
+  unpacked codes (NEON has no gather; unpacked traffic is ~4.9x
+  the packed form, so packed LUT is the bandwidth path and the
+  NEON kernel is the compute-side reference). NDK compile-verified
+  only, NOT run on ARM hardware.
+- **Benchmark** — `bench_lut_interleaved.cpp`,
+  `bench_results_stage6.json`. Full-coverage configs, interleaved
+  rounds with rotating order (Stage-4 lesson), median, 1 thread,
+  Qwen3-1.7B shapes ×28, prefill 8 tokens, activation quantization
+  inside the timed loop. Machine: Intel Xeon Platinum 8321HC
+  (shared VM under heavy external load, load avg 7–18 on 1.5 CPUs:
+  absolute tok/s is depressed, ratios are the evidence; two runs):
+
+  | Config (100% T2) | Decode ms | Prefill ms |
+  |---|---:|---:|
+  | scalar fused int8 | 11393 | 100323 |
+  | LUT int8 | 2813 | 22893 |
+  | tied LUT int8 | 2757 | 22245 |
+  | SIMD fp32 (Stage 5) | 2892 | 16284 |
+  | scalar Q4_K | 14907 | 75625 |
+
+  LUT decode **matches AVX2 SIMD decode** (1.02–1.03× across two
+  runs) while reading trit-packed weights instead of unpacked int8
+  code arrays (~1/5 the weight traffic) — the bandwidth-relevant
+  result. LUT decode is 3.1–4.1× scalar int8 and 4.2–5.3× scalar
+  Q4_K. Prefill is compute-bound and SIMD still wins it (LUT/SIMD
+  0.56–0.71×); LUT prefill is 3.1–4.4× scalar int8, 2.2–3.3×
+  scalar Q4_K. Q4_K baseline is scalar, NOT llama.cpp SIMD Q4_K_M.
+  No production speed claim; Phone 2a numbers still missing.
+- **Public builder** — `utils/sdt_build_model.py`: HF checkpoint
+  (config.json + safetensors, sharded ok, numpy only) -> SDT GGUF:
+  all linears full-coverage T2, embedding/lm_head vocab6, norms F32,
+  tokenizer converted from tokenizer.json (byte-level BPE, qwen2
+  pre-tokenizer). Quantization is plain PTQ (row-mean bias, MSE grid
+  over alpha1/ratio with joint 9-level snapping, least-squares alpha
+  refinement) — a baseline so anyone can build a runnable file;
+  trained-scale/GPTQ banks from the research pipeline go through
+  `sdt_export.py`, and quality numbers belong to that pipeline.
+  Qwen3 only so far. Proven end to end on a synthetic checkpoint
+  (`utils/test_build_model.py`, untied + tied): built model forward
+  matches the float64 reference within 4.6e-07, and llama-server
+  `/completion` answers on the built file (real tokenizer).
+- **Tests** — `test_sdt.cpp` **507 checks, 0 failures** (vocab6
+  codec/kernel, LUT exactness, NEON fallback exactness);
+  `test_sdt_export.py` ALL PASS (vocab6 round-trip + rejection);
+  `test_e2e.py` ALL PASS both fixtures (default max err 2.8e-07,
+  vocab6 max err 4.4e-07); `test_llama_load.py` ALL PASS;
+  `test_server_vocab.py` ALL PASS; `test_build_model.py` ALL PASS.
+  Patch regenerated cumulatively (1715 lines, 21 files) and
+  verified to apply cleanly to the pinned submodule commit.
+
+
 ## Kernel co-design requirement (2026-12-17, decided with Nikan)
 
 Source: `workspace/projects/sdt/kernel-codesign-2026-12-17.md` (SDT
@@ -366,12 +455,13 @@ bottleneck conclusion stands: float accumulation buys ~4.5% (free) /
 ## What is next
 
 0. **Kernel co-design (2026-12-17 requirement, see section above):**
-   LUT add/subtract kernel prototype with int8 activations + NEON +
-   fusion/cache tiling, and a bandwidth-saturation measurement on
-   the Phone 2a. **Freeze gate:** the packed layout (group size,
+   LUT kernel prototype landed in Stage 6 (x86 measured, NEON
+   compile-only). Still missing: bandwidth-saturation measurement
+   on the Phone 2a. **Freeze gate:** the packed layout (group size,
    T1/T2 interleaving, row_bias placement, scale granularity) is
-   frozen only with those prototype numbers, before any public
-   format release. Same-machine speed claims vs Q4_K_M only.
+   frozen only with those prototype numbers AND KLD under 0.3,
+   before any public format release. Same-machine speed claims vs
+   Q4_K_M only.
 1. SIMD in the ggml `vec_dot` (the llama.cpp decode path still uses
    the scalar vec_dot; the Stage-5 SIMD kernel is the standalone
    one). Needs its own trit-unpack vectorization on canonical

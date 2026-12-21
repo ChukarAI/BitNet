@@ -69,6 +69,10 @@ def dequant(bank):
     only) + build_sdt_mm bias term. Adding beta here as well would
     double-count it (fixed 2026-12-10: the original version returned
     w + beta[:, None] and sdt_linear added it a second time)."""
+    if "v6code" in bank:
+        c = bank["v6code"].astype(np.float64)
+        sc = bank["v6scale"].astype(np.float64)
+        return c * np.repeat(sc, 128, axis=1)[:, :c.shape[1]]
     c1 = bank["code1"].astype(np.float64)
     a1 = bank["alpha1"].astype(np.float64)
     O, I = c1.shape
@@ -126,12 +130,19 @@ class TinyRef:
                 name, field = key.rsplit(".", 1)
                 self.banks.setdefault(name, {})[field] = z[key]
         self.W = {n: dequant(b) for n, b in self.banks.items()}
-        self.beta = {n: b["row_bias"].astype(np.float64)
+        self.beta = {n: (b["row_bias"].astype(np.float64)
+                         if "row_bias" in b
+                         else np.zeros(self.W[n].shape[0]))
                      for n, b in self.banks.items()}
+        # Embedding: F32 tensor normally, vocab6 bank in the Stage-6
+        # fixture (dequantized exactly as ggml get_rows does).
+        self.embd = (self.W["token_embd.weight"]
+                     if "token_embd.weight" in self.W
+                     else self.f32["token_embd.weight"])
 
     def logits(self, tokens):
         N = len(tokens)
-        x = self.f32["token_embd.weight"][tokens]  # [N, E]
+        x = self.embd[tokens]  # [N, E]
         for il in range(self.n_layer):
             p = f"blk.{il}."
             h = rmsnorm(x, self.f32[p + "attn_norm.weight"])
@@ -177,13 +188,6 @@ class TinyRef:
 
 def main():
     tmp = tempfile.mkdtemp(prefix="sdt_e2e_")
-    model = os.path.join(tmp, "tiny-qwen3-sdt.gguf")
-    npz_path = os.path.join(tmp, "tiny-qwen3-sdt.npz")
-    r = run([sys.executable, MAKER, "--output", model, "--npz", npz_path],
-            expect=0)
-    check(r.returncode == 0, "tiny Qwen3 SDT model builds")
-    if r.returncode != 0:
-        return 1
 
     libs = []
     for pat in ("libllama.so", "libggml.so", "libggml-cpu.so", "libggml-base.so",
@@ -210,37 +214,48 @@ def main():
     if r.returncode != 0:
         return 1
 
-    out_json = os.path.join(tmp, "logits.json")
-    prompt_s = ",".join(str(t) for t in PROMPT)
-    r = run([test_bin, "--model", model, "--prompt", prompt_s,
-             "--steps", str(STEPS), "--out", out_json], expect=0)
-    check(r.returncode == 0, "llama.cpp full forward + generation runs")
-    if r.returncode != 0:
-        return 1
-    got = json.load(open(out_json))
-    ref = TinyRef(npz_path)
-    check(got["vocab"] == ref.n_vocab,
-          f"vocab is {ref.n_vocab} (got {got['vocab']})")
-    check(len(got["steps"]) == STEPS + 1,
-          f"{STEPS + 1} logit steps returned")
-
-    for i, step in enumerate(got["steps"]):
-        tokens = step["tokens"]
-        ref_logits = ref.logits(tokens)[-1]
-        got_logits = np.array(step["logits"], dtype=np.float64)
-        err = float(np.abs(ref_logits - got_logits).max())
-        check(err < 1e-6,
-              f"step {i} (tokens {tokens}): llama.cpp vs reference "
-              f"max err {err:.2e}")
-        if err >= 1e-6:
-            print(f"  ref argmax {int(ref_logits.argmax())} "
-                  f"vs llama argmax {int(got_logits.argmax())}")
-        if i < len(got["steps"]) - 1:
-            nxt = got["steps"][i + 1]["tokens"][-1]
-            check(nxt == int(got_logits.argmax()),
-                  f"step {i}: greedy token {nxt} is argmax")
-            check(nxt == int(ref_logits.argmax()),
-                  f"step {i}: greedy token matches reference argmax")
+    # Two fixtures: default (F32 embedding, SDT head) and vocab6
+    # (embedding + head as vocab6, Stage 6 operating point).
+    for tag, maker_args in (("default", []), ("vocab6", ["--vocab6"])):
+        model = os.path.join(tmp, f"tiny-qwen3-sdt-{tag}.gguf")
+        npz_path = os.path.join(tmp, f"tiny-qwen3-sdt-{tag}.npz")
+        r = run([sys.executable, MAKER, "--output", model,
+                 "--npz", npz_path] + maker_args, expect=0)
+        check(r.returncode == 0, f"[{tag}] tiny Qwen3 SDT model builds")
+        if r.returncode != 0:
+            return 1
+        out_json = os.path.join(tmp, f"logits-{tag}.json")
+        prompt_s = ",".join(str(t) for t in PROMPT)
+        r = run([test_bin, "--model", model, "--prompt", prompt_s,
+                 "--steps", str(STEPS), "--out", out_json], expect=0)
+        check(r.returncode == 0,
+              f"[{tag}] llama.cpp full forward + generation runs")
+        if r.returncode != 0:
+            return 1
+        got = json.load(open(out_json))
+        ref = TinyRef(npz_path)
+        check(got["vocab"] == ref.n_vocab,
+              f"[{tag}] vocab is {ref.n_vocab} (got {got['vocab']})")
+        check(len(got["steps"]) == STEPS + 1,
+              f"[{tag}] {STEPS + 1} logit steps returned")
+        for i, step in enumerate(got["steps"]):
+            tokens = step["tokens"]
+            ref_logits = ref.logits(tokens)[-1]
+            got_logits = np.array(step["logits"], dtype=np.float64)
+            err = float(np.abs(ref_logits - got_logits).max())
+            check(err < 1e-6,
+                  f"[{tag}] step {i} (tokens {tokens}): llama.cpp vs "
+                  f"reference max err {err:.2e}")
+            if err >= 1e-6:
+                print(f"  ref argmax {int(ref_logits.argmax())} "
+                      f"vs llama argmax {int(got_logits.argmax())}")
+            if i < len(got["steps"]) - 1:
+                nxt = got["steps"][i + 1]["tokens"][-1]
+                check(nxt == int(got_logits.argmax()),
+                      f"[{tag}] step {i}: greedy token {nxt} is argmax")
+                check(nxt == int(ref_logits.argmax()),
+                      f"[{tag}] step {i}: greedy token matches reference "
+                      "argmax")
 
     print()
     if FAILURES:

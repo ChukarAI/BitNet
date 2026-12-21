@@ -1,4 +1,4 @@
-// SDT Stage-1/2 kernel + format constants.
+// SDT Stage-1/2 kernel + format constants (Stage 6 adds vocab6).
 // Plain C++17, standard library only. No ggml dependency: the ggml type
 // registration is Stage 3/4 work; Stage 1/2 prove the math and the file
 // format (see SDT_FORMAT.md).
@@ -12,9 +12,11 @@ namespace sdt {
 
 inline constexpr uint32_t kFormatVersion = 2;  // v2: trit packing (v1: 2-bit)
 inline constexpr uint32_t kFormatVersionV1 = 1;
+inline constexpr uint32_t kFormatVersionV3 = 3;  // v3: v2 + vocab6 type
 inline constexpr uint32_t kGroupSize = 128;
 inline constexpr uint32_t kTypeT1 = 1000;  // experimental, private range
 inline constexpr uint32_t kTypeT2 = 1001;  // experimental, private range
+inline constexpr uint32_t kTypeV6 = 1002;  // vocab6 (Stage 6)
 inline constexpr float kRatioMin = 0.25f;
 inline constexpr float kRatioMax = 0.44f;
 // A group is "tied" (uniform 9-level) when its stored ratio is this
@@ -33,9 +35,14 @@ inline bool group_is_tied(float a1, float a2) {
 
 // One linear layer, unpacked in memory. Codes are int8 in {-1, 0, 1};
 // scales/bias are fp32 converted from the fp16 values stored on disk.
+// Vocab6 tensors (Stage 6, embedding / lm_head): is_v6, code1 holds
+// symmetric 6-bit codes in [-31, 31], alpha1 holds the per-group
+// scales, code2/alpha2/row_bias are empty. Math per group:
+// w[o,i] = alpha1[o,g] * code[o,i]  (no row bias).
 struct Tensor {
     std::string name;
     bool is_t2 = false;
+    bool is_v6 = false;
     int64_t rows = 0;         // O: output features
     int64_t cols = 0;         // I: input features (unpadded)
     int64_t cols_padded = 0;  // I rounded up to a multiple of 128
@@ -83,6 +90,19 @@ inline bool unpack_codes(const uint8_t* packed, size_t n, int8_t* out,
                          std::string& error) {
     return unpack_codes_bit2(packed, n, out, error);
 }
+
+// Vocab6 packing (format v3): symmetric 6-bit codes in [-31, 31],
+// stored as 6-bit two's complement, LSB-first continuous bit stream.
+// 128 codes -> 96 bytes exactly, so group boundaries stay byte-aligned.
+// Code -32 (bit pattern 0b100000) is invalid; the loader rejects it.
+// Quantizer contract (research pipeline, fake_quant_vocab):
+//   scale[o,g] = absmax(w[o,g]) / 31
+//   code = clamp(round(w / scale), -31, 31),  w_hat = code * scale.
+inline constexpr size_t kV6BytesPerGroup = 96;
+inline constexpr int32_t kV6Levels = 31;
+void pack_codes_v6(const int8_t* codes, size_t n, uint8_t* out);
+bool unpack_codes_v6(const uint8_t* packed, size_t n, int8_t* out,
+                     std::string& error);
 
 // --- kernel: single-pass (Stage 2, default) -------------------------------
 // One traversal of x per (row, group); per-group dispatch:

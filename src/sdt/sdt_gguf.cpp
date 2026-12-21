@@ -191,7 +191,9 @@ bool load_gguf(const std::string& path, Model& out, std::string& error) {
     }
     if (!have_format_version) return fail("missing sdt.format_version");
     if (!have_group_size) return fail("missing sdt.group_size");
-    if (format_version != kFormatVersion && format_version != kFormatVersionV1) {
+    if (format_version != kFormatVersion &&
+        format_version != kFormatVersionV1 &&
+        format_version != kFormatVersionV3) {
         return fail("unsupported sdt.format_version");
     }
     if (group_size != kGroupSize) {
@@ -232,8 +234,12 @@ bool load_gguf(const std::string& path, Model& out, std::string& error) {
     for (size_t ti = 0; ti < infos.size(); ++ti) {
         const auto& info = infos[ti];
         const bool is_t2 = info.type == kTypeT2;
-        if (info.type != kTypeT1 && info.type != kTypeT2) {
+        const bool is_v6 = info.type == kTypeV6;
+        if (info.type != kTypeT1 && info.type != kTypeT2 && !is_v6) {
             return fail("unknown tensor type for " + info.name);
+        }
+        if (is_v6 && format_version != kFormatVersionV3) {
+            return fail("vocab6 tensor in pre-v3 file for " + info.name);
         }
         if (info.ne0 == 0 || info.ne1 == 0 || info.ne0 % kGroupSize != 0) {
             return fail("bad tensor shape for " + info.name);
@@ -241,6 +247,7 @@ bool load_gguf(const std::string& path, Model& out, std::string& error) {
         Tensor t;
         t.name = info.name;
         t.is_t2 = is_t2;
+        t.is_v6 = is_v6;
         t.cols_padded = static_cast<int64_t>(info.ne0);
         t.rows = static_cast<int64_t>(info.ne1);
         t.groups = t.cols_padded / static_cast<int64_t>(kGroupSize);
@@ -265,9 +272,11 @@ bool load_gguf(const std::string& path, Model& out, std::string& error) {
         const uint64_t n_codes =
             static_cast<uint64_t>(t.rows) * static_cast<uint64_t>(t.cols_padded);
         // Code section size depends on the packing: v1 = 2 bits/code,
-        // v2 = trit packing, 26 bytes per 128 codes.
+        // v2 = trit packing, 26 bytes per 128 codes; vocab6 = 6-bit
+        // codes, 96 bytes per 128 codes, no row_bias section.
         const uint64_t code_bytes =
-            format_version == kFormatVersionV1
+            is_v6 ? (n_codes / kGroupSize) * kV6BytesPerGroup
+            : format_version == kFormatVersionV1
                 ? n_codes / 4
                 : (n_codes / kGroupSize) * kTritBytesPerGroup;
         uint64_t expect = code_bytes;                    // code1
@@ -278,7 +287,9 @@ bool load_gguf(const std::string& path, Model& out, std::string& error) {
             expect += static_cast<uint64_t>(t.rows) *
                       static_cast<uint64_t>(t.groups) * 2;  // alpha2
         }
-        expect += static_cast<uint64_t>(t.rows) * 2;  // row_bias
+        if (!is_v6) {
+            expect += static_cast<uint64_t>(t.rows) * 2;  // row_bias
+        }
         const uint64_t file_off = data_start + info.offset;
         if (info.offset % alignment != 0) {
             return fail("unaligned tensor offset for " + info.name);
@@ -297,7 +308,10 @@ bool load_gguf(const std::string& path, Model& out, std::string& error) {
         {
             std::string err;
             const bool ok =
-                format_version == kFormatVersionV1
+                is_v6 ? unpack_codes_v6(blob.data() + p,
+                                        static_cast<size_t>(n_codes),
+                                        t.code1.data(), err)
+                : format_version == kFormatVersionV1
                     ? unpack_codes_bit2(blob.data() + p,
                                         static_cast<size_t>(n_codes),
                                         t.code1.data(), err)
@@ -338,7 +352,9 @@ bool load_gguf(const std::string& path, Model& out, std::string& error) {
         if (is_t2) {
             read_fp16(t.alpha2, static_cast<size_t>(t.rows * t.groups));
         }
-        read_fp16(t.row_bias, static_cast<size_t>(t.rows));
+        if (!is_v6) {
+            read_fp16(t.row_bias, static_cast<size_t>(t.rows));
+        }
 
         // Validate scales and ratios (fail-closed).
         for (int64_t o = 0; o < t.rows; ++o) {
@@ -365,7 +381,8 @@ bool load_gguf(const std::string& path, Model& out, std::string& error) {
                     }
                 }
             }
-            if (!std::isfinite(t.row_bias[static_cast<size_t>(o)])) {
+            if (!is_v6 &&
+                !std::isfinite(t.row_bias[static_cast<size_t>(o)])) {
                 return fail("bad row_bias for " + info.name);
             }
         }

@@ -92,6 +92,50 @@ bool unpack_codes_trit(const uint8_t* packed, size_t n, int8_t* out,
     return true;
 }
 
+void pack_codes_v6(const int8_t* codes, size_t n, uint8_t* out) {
+    // 6-bit two's complement, LSB-first continuous stream.
+    // 128 codes -> 96 bytes exactly (group boundaries byte-aligned).
+    uint32_t acc = 0;
+    int bits = 0;
+    size_t o = 0;
+    for (size_t i = 0; i < n; ++i) {
+        acc |= (static_cast<uint32_t>(codes[i]) & 0x3fu) << bits;
+        bits += 6;
+        while (bits >= 8) {
+            out[o++] = static_cast<uint8_t>(acc & 0xffu);
+            acc >>= 8;
+            bits -= 8;
+        }
+    }
+    if (bits > 0) {
+        out[o++] = static_cast<uint8_t>(acc & 0xffu);
+    }
+}
+
+bool unpack_codes_v6(const uint8_t* packed, size_t n, int8_t* out,
+                     std::string& error) {
+    uint32_t acc = 0;
+    int bits = 0;
+    size_t in = 0;
+    for (size_t i = 0; i < n; ++i) {
+        while (bits < 6) {
+            acc |= static_cast<uint32_t>(packed[in++]) << bits;
+            bits += 8;
+        }
+        const uint32_t v = acc & 0x3fu;
+        acc >>= 6;
+        bits -= 6;
+        if (v == 0x20u) {  // -32: outside the symmetric [-31, 31] range
+            error = "invalid vocab6 code -32";
+            return false;
+        }
+        out[i] = static_cast<int8_t>(v >= 0x20u
+                                         ? static_cast<int32_t>(v) - 64
+                                         : static_cast<int32_t>(v));
+    }
+    return true;
+}
+
 namespace {
 
 // --- Stage-1 two-pass reference (kept for tests) -------------------------
@@ -332,11 +376,70 @@ void pass2_rows(const Tensor& t, const T* x, int64_t n_tokens,
     }
 }
 
+// --- Vocab6 (Stage 6): single symmetric 6-bit plane, per-group scale,
+// no row bias. y[o] = sum_g alpha1[o,g] * sum_{i in g} x[i]*code[o,i].
+template <typename T>
+void fused_v6(const Tensor& t, const T* x, double* y_acc) {
+    const int64_t rows = t.rows;
+    const int64_t cols = t.cols;
+    const int64_t groups = t.groups;
+    for (int64_t o = 0; o < rows; ++o) {
+        double acc = 0.0;
+        const int8_t* c = t.code1.data() + o * t.cols_padded;
+        const float* a = t.alpha1.data() + o * groups;
+        for (int64_t g = 0; g < groups; ++g) {
+            const int64_t base = g * kGroupSize;
+            const int64_t len = base + kGroupSize <= cols
+                                    ? kGroupSize
+                                    : cols - base;
+            double s = 0.0;
+            for (int64_t j = 0; j < len; ++j) {
+                s += static_cast<double>(x[base + j]) *
+                     static_cast<double>(c[base + j]);
+            }
+            acc += static_cast<double>(a[g]) * s;
+        }
+        y_acc[o] = acc;
+    }
+}
+
+template <typename T>
+void fused_rows_v6(const Tensor& t, const T* x, int64_t n_tokens,
+                   double* y_acc) {
+    const int64_t rows = t.rows;
+    const int64_t cols = t.cols;
+    const int64_t groups = t.groups;
+    for (int64_t o = 0; o < rows; ++o) {
+        const int8_t* c = t.code1.data() + o * t.cols_padded;
+        const float* a = t.alpha1.data() + o * groups;
+        for (int64_t g = 0; g < groups; ++g) {
+            const int64_t base = g * kGroupSize;
+            const int64_t len = base + kGroupSize <= cols
+                                    ? kGroupSize
+                                    : cols - base;
+            for (int64_t tok = 0; tok < n_tokens; ++tok) {
+                const T* xt = x + tok * cols + base;
+                double s = 0.0;
+                for (int64_t j = 0; j < len; ++j) {
+                    s += static_cast<double>(xt[j]) *
+                         static_cast<double>(c[base + j]);
+                }
+                y_acc[static_cast<size_t>(tok * rows + o)] +=
+                    static_cast<double>(a[g]) * s;
+            }
+        }
+    }
+}
+
 }  // namespace
 
 void matvec_fp32(const Tensor& t, const float* x, float* y) {
     std::vector<double> acc(static_cast<size_t>(t.rows), 0.0);
-    fused(t, x, acc.data());
+    if (t.is_v6) {
+        fused_v6(t, x, acc.data());
+    } else {
+        fused(t, x, acc.data());
+    }
     for (int64_t o = 0; o < t.rows; ++o) {
         y[o] = static_cast<float>(acc[static_cast<size_t>(o)]);
     }
@@ -344,9 +447,13 @@ void matvec_fp32(const Tensor& t, const float* x, float* y) {
 
 void matvec_fp32_twopass(const Tensor& t, const float* x, float* y) {
     std::vector<double> acc(static_cast<size_t>(t.rows), 0.0);
-    pass1(t, x, acc.data());
-    if (t.is_t2) {
-        pass2(t, x, acc.data());
+    if (t.is_v6) {
+        fused_v6(t, x, acc.data());  // single plane: two-pass == fused
+    } else {
+        pass1(t, x, acc.data());
+        if (t.is_t2) {
+            pass2(t, x, acc.data());
+        }
     }
     for (int64_t o = 0; o < t.rows; ++o) {
         y[o] = static_cast<float>(acc[static_cast<size_t>(o)]);
@@ -373,7 +480,11 @@ void matmat_fp32_twopass(const Tensor& t, const float* x, int64_t n_tokens,
 void matmat_fp32_rows(const Tensor& t, const float* x, int64_t n_tokens,
                       float* y) {
     std::vector<double> acc(static_cast<size_t>(n_tokens * t.rows), 0.0);
-    fused_rows(t, x, n_tokens, acc.data());
+    if (t.is_v6) {
+        fused_rows_v6(t, x, n_tokens, acc.data());
+    } else {
+        fused_rows(t, x, n_tokens, acc.data());
+    }
     for (int64_t i = 0; i < n_tokens * t.rows; ++i) {
         y[i] = static_cast<float>(acc[static_cast<size_t>(i)]);
     }
@@ -382,9 +493,13 @@ void matmat_fp32_rows(const Tensor& t, const float* x, int64_t n_tokens,
 void matmat_fp32_twopass_rows(const Tensor& t, const float* x,
                               int64_t n_tokens, float* y) {
     std::vector<double> acc(static_cast<size_t>(n_tokens * t.rows), 0.0);
-    pass1_rows(t, x, n_tokens, acc.data());
-    if (t.is_t2) {
-        pass2_rows(t, x, n_tokens, acc.data());
+    if (t.is_v6) {
+        fused_rows_v6(t, x, n_tokens, acc.data());
+    } else {
+        pass1_rows(t, x, n_tokens, acc.data());
+        if (t.is_t2) {
+            pass2_rows(t, x, n_tokens, acc.data());
+        }
     }
     for (int64_t i = 0; i < n_tokens * t.rows; ++i) {
         y[i] = static_cast<float>(acc[static_cast<size_t>(i)]);
@@ -413,7 +528,11 @@ void matmat_int8(const Tensor& t, const int8_t* q, const float* scales,
     std::vector<double> acc(static_cast<size_t>(t.rows), 0.0);
     for (int64_t tok = 0; tok < n_tokens; ++tok) {
         const int8_t* qt = q + tok * t.cols;
-        fused(t, qt, acc.data());
+        if (t.is_v6) {
+            fused_v6(t, qt, acc.data());
+        } else {
+            fused(t, qt, acc.data());
+        }
         const double scale = static_cast<double>(scales[tok]);
         for (int64_t o = 0; o < t.rows; ++o) {
             y[tok * t.rows + o] =
@@ -427,9 +546,13 @@ void matmat_int8_twopass(const Tensor& t, const int8_t* q, const float* scales,
     std::vector<double> acc(static_cast<size_t>(t.rows), 0.0);
     for (int64_t tok = 0; tok < n_tokens; ++tok) {
         const int8_t* qt = q + tok * t.cols;
-        pass1(t, qt, acc.data());
-        if (t.is_t2) {
-            pass2(t, qt, acc.data());
+        if (t.is_v6) {
+            fused_v6(t, qt, acc.data());
+        } else {
+            pass1(t, qt, acc.data());
+            if (t.is_t2) {
+                pass2(t, qt, acc.data());
+            }
         }
         const double scale = static_cast<double>(scales[tok]);
         for (int64_t o = 0; o < t.rows; ++o) {
@@ -442,7 +565,11 @@ void matmat_int8_twopass(const Tensor& t, const int8_t* q, const float* scales,
 void matmat_int8_rows(const Tensor& t, const int8_t* q, const float* scales,
                       int64_t n_tokens, float* y) {
     std::vector<double> acc(static_cast<size_t>(n_tokens * t.rows), 0.0);
-    fused_rows(t, q, n_tokens, acc.data());
+    if (t.is_v6) {
+        fused_rows_v6(t, q, n_tokens, acc.data());
+    } else {
+        fused_rows(t, q, n_tokens, acc.data());
+    }
     for (int64_t tok = 0; tok < n_tokens; ++tok) {
         const double scale = static_cast<double>(scales[tok]);
         for (int64_t o = 0; o < t.rows; ++o) {
@@ -456,9 +583,13 @@ void matmat_int8_twopass_rows(const Tensor& t, const int8_t* q,
                               const float* scales, int64_t n_tokens,
                               float* y) {
     std::vector<double> acc(static_cast<size_t>(n_tokens * t.rows), 0.0);
-    pass1_rows(t, q, n_tokens, acc.data());
-    if (t.is_t2) {
-        pass2_rows(t, q, n_tokens, acc.data());
+    if (t.is_v6) {
+        fused_rows_v6(t, q, n_tokens, acc.data());
+    } else {
+        pass1_rows(t, q, n_tokens, acc.data());
+        if (t.is_t2) {
+            pass2_rows(t, q, n_tokens, acc.data());
+        }
     }
     for (int64_t tok = 0; tok < n_tokens; ++tok) {
         const double scale = static_cast<double>(scales[tok]);
@@ -477,7 +608,8 @@ void dequantize(const Tensor& t, std::vector<float>& w_out) {
             const float a2 =
                 t.is_t2 ? t.alpha2[static_cast<size_t>(o * t.groups + g)]
                         : 0.0f;
-            const float beta = t.row_bias[static_cast<size_t>(o)];
+            const float beta =
+                t.is_v6 ? 0.0f : t.row_bias[static_cast<size_t>(o)];
             for (int64_t j = 0; j < kGroupSize; ++j) {
                 const int64_t i = g * kGroupSize + j;
                 const size_t idx =

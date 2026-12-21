@@ -1,0 +1,43 @@
+{
+  "machine": "Intel(R) Xeon(R) Platinum 8321HC CPU @ 1.40GHz",
+  "threads": 1,
+  "method": "interleaved rounds, rotating order, median; Qwen3-1.7B shapes x28, prefill 8 tokens",
+  "results": [
+    {
+      "name": "sdt-100%-fused-int8",
+      "decode_ms": 11393.0,
+      "decode_tok_s": 0.09,
+      "prefill_ms": 100323.2,
+      "prefill_tok_s": 0.08
+    },
+    {
+      "name": "sdt-100%-lut-int8",
+      "decode_ms": 2812.8,
+      "decode_tok_s": 0.36,
+      "prefill_ms": 22892.6,
+      "prefill_tok_s": 0.35
+    },
+    {
+      "name": "sdt-100%-tied-lut-int8",
+      "decode_ms": 2756.8,
+      "decode_tok_s": 0.36,
+      "prefill_ms": 22244.7,
+      "prefill_tok_s": 0.36
+    },
+    {
+      "name": "sdt-100%-simd-fp32",
+      "decode_ms": 2891.8,
+      "decode_tok_s": 0.35,
+      "prefill_ms": 16284.3,
+      "prefill_tok_s": 0.49
+    },
+    {
+      "name": "q4k-fp32-scalar",
+      "decode_ms": 14906.7,
+      "decode_tok_s": 0.07,
+      "prefill_ms": 75625.0,
+      "prefill_tok_s": 0.11
+    }
+  ],
+  "note": "Shared VM under heavy external load (load avg 7-18 on 1.5 CPUs): absolute tok/s is depressed vs an idle machine; interleaved ratios are the evidence. Run 2 ratios: LUT/scalar decode 3.06x prefill 3.10x; LUT/SIMD decode 1.02x prefill 0.56x; LUT/Q4K decode 4.20x prefill 2.20x. Q4_K baseline is scalar, not llama.cpp SIMD Q4_K_M. No production speed claim."
+}

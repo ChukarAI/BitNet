@@ -12,6 +12,8 @@
 
 #include "sdt_kernel.h"
 #include "sdt_kernel_simd.h"
+#include "sdt_kernel_lut.h"
+#include "sdt_kernel_lut_neon.h"
 
 using namespace sdt;
 
@@ -626,6 +628,153 @@ static void test_simd() {
     }
 }
 
+static Tensor make_v6_tensor(int64_t rows, int64_t cols) {
+    Tensor t;
+    t.name = "test-v6";
+    t.is_v6 = true;
+    t.rows = rows;
+    t.cols = cols;
+    t.groups = (cols + 127) / 128;
+    t.cols_padded = t.groups * 128;
+    const size_t n = static_cast<size_t>(rows * t.cols_padded);
+    t.code1.assign(n, 0);
+    std::uniform_int_distribution<int> code(-31, 31);
+    for (int64_t o = 0; o < rows; ++o) {
+        for (int64_t i = 0; i < cols; ++i) {
+            t.code1[static_cast<size_t>(o * t.cols_padded + i)] =
+                static_cast<int8_t>(code(g_rng));
+        }
+    }
+    t.alpha1.assign(static_cast<size_t>(rows * t.groups), 0.0f);
+    for (auto& a : t.alpha1) a = urand(0.0005f, 0.005f);
+    return t;
+}
+
+static void test_vocab6() {
+    // Codec round-trip incl. extremes; -32 pattern rejected.
+    {
+        std::vector<int8_t> codes(384);
+        std::uniform_int_distribution<int> d(-31, 31);
+        for (auto& c : codes) c = static_cast<int8_t>(d(g_rng));
+        codes[0] = -31;
+        codes[1] = 31;
+        codes[2] = 0;
+        std::vector<uint8_t> packed(3 * kV6BytesPerGroup);
+        pack_codes_v6(codes.data(), codes.size(), packed.data());
+        std::vector<int8_t> back(codes.size());
+        std::string err;
+        CHECK(unpack_codes_v6(packed.data(), codes.size(), back.data(), err),
+              "v6 unpack failed: %s", err.c_str());
+        CHECK(back == codes, "v6 pack/unpack round-trip mismatch");
+        // Force first code to the invalid -32 pattern (0b100000).
+        std::vector<uint8_t> bad = packed;
+        bad[0] = static_cast<uint8_t>((bad[0] & 0xC0) | 0x20);
+        CHECK(!unpack_codes_v6(bad.data(), codes.size(), back.data(), err),
+              "v6 unpack accepted -32 code");
+    }
+    // Kernel vs dequantized reference (fp32 + int8 + rows).
+    for (auto [rows, cols] : {std::pair<int64_t, int64_t>{37, 100},
+                              {64, 128}, {128, 384}, {257, 256}}) {
+        Tensor t = make_v6_tensor(rows, cols);
+        auto x = rand_x(cols);
+        std::vector<float> y(static_cast<size_t>(rows));
+        std::vector<float> ref(static_cast<size_t>(rows));
+        matvec_fp32(t, x.data(), y.data());
+        ref_matvec(t, x.data(), ref.data());
+        const double err = max_abs_err(y, ref);
+        CHECK(err < 1e-4, "v6 matvec %lldx%lld err %.3g",
+              (long long)rows, (long long)cols, err);
+        // int8 path vs fp32 path on quantized activations.
+        std::vector<int8_t> q(static_cast<size_t>(cols));
+        const float scale = quant_act_int8_per_token(x.data(), cols, q.data());
+        std::vector<float> y8(static_cast<size_t>(rows));
+        matmat_int8(t, q.data(), &scale, 1, y8.data());
+        std::vector<float> xq(static_cast<size_t>(cols));
+        for (int64_t i = 0; i < cols; ++i) {
+            xq[static_cast<size_t>(i)] =
+                scale * static_cast<float>(q[static_cast<size_t>(i)]);
+        }
+        std::vector<float> yq(static_cast<size_t>(rows));
+        matvec_fp32(t, xq.data(), yq.data());
+        const double err8 = max_abs_err(y8, yq);
+        CHECK(err8 < 1e-4, "v6 int8 %lldx%lld err %.3g",
+              (long long)rows, (long long)cols, err8);
+        // Rows-outer vs token-outer.
+        const int64_t ntok = 3;
+        std::vector<float> xs(static_cast<size_t>(ntok * cols));
+        for (auto& v : xs) v = urand(-2.0f, 2.0f);
+        std::vector<float> yr(static_cast<size_t>(ntok * rows));
+        std::vector<float> yt(static_cast<size_t>(ntok * rows));
+        matmat_fp32_rows(t, xs.data(), ntok, yr.data());
+        matmat_fp32(t, xs.data(), ntok, yt.data());
+        const double errr = max_abs_err(yr, yt);
+        CHECK(errr < 1e-5, "v6 rows %lldx%lld err %.3g",
+              (long long)rows, (long long)cols, errr);
+    }
+}
+
+static void test_lut() {
+    // LUT kernel vs scalar int8 fused: group sums are exact integers
+    // and accumulation order matches, so results must be bit-identical.
+    struct Shape { int64_t rows, cols; bool t2; float ratio; };
+    const Shape shapes[] = {
+        {37, 100, true, 0.38f},   // partial group
+        {64, 128, false, 0.0f},   // T1
+        {128, 384, true, 1.0f / 3.0f},  // tied
+        {48, 300, true, 0.40f},   // partial + free
+        {256, 2048, true, 0.33f}, // decode-like width
+    };
+    for (const auto& sh : shapes) {
+        Tensor t = make_tensor(sh.rows, sh.cols, sh.t2, sh.ratio);
+        PackedTensor pt;
+        CHECK(pack_for_lut(t, pt), "pack_for_lut failed");
+        auto x = rand_x(sh.cols);
+        std::vector<int8_t> q(static_cast<size_t>(sh.cols));
+        const float scale =
+            quant_act_int8_per_token(x.data(), sh.cols, q.data());
+        std::vector<float> y_ref(static_cast<size_t>(sh.rows));
+        std::vector<float> y_lut(static_cast<size_t>(sh.rows));
+        matmat_int8(t, q.data(), &scale, 1, y_ref.data());
+        for (int64_t tile : {128, 256, 512, 4096}) {
+            matvec_int8_lut(pt, q.data(), scale, y_lut.data(), tile);
+            const double err = max_abs_err(y_lut, y_ref);
+            CHECK(err == 0.0,
+                  "lut decode %lldx%lld tile %lld err %.3g (want exact)",
+                  (long long)sh.rows, (long long)sh.cols,
+                  (long long)tile, err);
+        }
+        // Prefill rows-outer, 8 tokens.
+        const int64_t ntok = 8;
+        std::vector<int8_t> qs(static_cast<size_t>(ntok * sh.cols));
+        std::vector<float> scales(static_cast<size_t>(ntok));
+        for (int64_t tok = 0; tok < ntok; ++tok) {
+            auto xt = rand_x(sh.cols);
+            scales[static_cast<size_t>(tok)] = quant_act_int8_per_token(
+                xt.data(), sh.cols, qs.data() + tok * sh.cols);
+        }
+        std::vector<float> yr_ref(static_cast<size_t>(ntok * sh.rows));
+        std::vector<float> yr_lut(static_cast<size_t>(ntok * sh.rows));
+        matmat_int8_rows(t, qs.data(), scales.data(), ntok, yr_ref.data());
+        matmat_int8_rows_lut(pt, qs.data(), scales.data(), ntok,
+                             yr_lut.data());
+        const double err = max_abs_err(yr_lut, yr_ref);
+        CHECK(err == 0.0, "lut prefill %lldx%lld err %.3g (want exact)",
+              (long long)sh.rows, (long long)sh.cols, err);
+        // NEON add/subtract (scalar fallback off-ARM): exact too.
+        std::vector<float> y_neon(static_cast<size_t>(sh.rows));
+        matvec_int8_neon_addsub(t, q.data(), scale, y_neon.data());
+        const double errn = max_abs_err(y_neon, y_ref);
+        CHECK(errn == 0.0, "neon addsub %lldx%lld err %.3g (want exact)",
+              (long long)sh.rows, (long long)sh.cols, errn);
+    }
+    // pack_for_lut rejects vocab6.
+    Tensor v6 = make_v6_tensor(16, 128);
+    PackedTensor pt;
+    CHECK(!pack_for_lut(v6, pt), "pack_for_lut accepted vocab6");
+    std::printf("  neon_addsub_available: %d\n",
+                neon_addsub_available() ? 1 : 0);
+}
+
 int main() {
     test_pack_unpack();
     std::printf("  pack/unpack ok\n");
@@ -655,6 +804,10 @@ int main() {
     std::printf("  matmat+int8 ok\n");
     test_simd();
     std::printf("  simd ok\n");
+    test_vocab6();
+    std::printf("  vocab6 ok\n");
+    test_lut();
+    std::printf("  lut ok\n");
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

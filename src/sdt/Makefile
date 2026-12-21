@@ -5,7 +5,8 @@ CXX ?= g++
 CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra
 
 BUILD := build
-SRCS := sdt_kernel.cpp sdt_gguf.cpp sdt_kernel_simd.cpp sdt_kernel_neon.cpp
+SRCS := sdt_kernel.cpp sdt_gguf.cpp sdt_kernel_simd.cpp sdt_kernel_neon.cpp \
+	sdt_kernel_lut.cpp sdt_kernel_lut_neon.cpp
 # The AVX2 file is compiled separately with -mavx2 -mfma; the scalar
 # files are compiled WITHOUT it, so the scalar baseline in the
 # benchmark is a true scalar baseline, not auto-vectorized code.
@@ -14,7 +15,7 @@ OBJS := $(addprefix $(BUILD)/,$(SRCS:.cpp=.o)) $(BUILD)/sdt_kernel_avx2.o
 
 all: $(BUILD)/test_sdt $(BUILD)/sdt_check $(BUILD)/bench_sdt
 
-$(BUILD)/%.o: %.cpp sdt_kernel.h sdt_gguf.h sdt_kernel_simd.h q4k_baseline.h
+$(BUILD)/%.o: %.cpp sdt_kernel.h sdt_gguf.h sdt_kernel_simd.h sdt_kernel_lut.h q4k_baseline.h
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 

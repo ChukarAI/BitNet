@@ -1,10 +1,17 @@
-# SDT GGUF Format v2 (Stage 2 — current)
+# SDT GGUF Format v3 (Stage 6 — current)
 
-Status: **v2 is current** (2026-12-10). The loader reads **v1 and v2**;
-the exporter writes **v2 by default** (`--packing trit`) and v1 on
-request (`--packing bit2`). v1 (Stage 1, 2026-12-09) differs only in
-the code packing (§3): 2 bits/code instead of trit packing. Everything
-else in this file applies to both versions unless stated.
+Status: **v3 is current** (2026-12-21). The loader reads **v1, v2 and
+v3**; the exporter writes **v2 by default** (`--packing trit`), v1 on
+request (`--packing bit2`), and **v3 when the banks contain vocab6
+layers**. v1 (Stage 1, 2026-12-09) differs only in the code packing
+(§3): 2 bits/code instead of trit packing. v3 (Stage 6) adds the
+vocab6 tensor type (§9) and changes nothing else. Everything else in
+this file applies to all versions unless stated.
+
+Layout freeze status: the packed layout is **not frozen**. Per the
+2026-12-17 kernel co-design requirement it freezes only with
+LUT/NEON kernel-prototype bandwidth-saturation numbers on the
+Nothing Phone 2a, before any public format release.
 
 This is the on-disk format the Python exporter writes and the C++
 loader in `src/sdt/` reads. It is a **superset-compatible,
@@ -23,11 +30,13 @@ listed under "Known divergences" below.
 |---|---|---|
 | `SDT_T1` | 1000 | T1-only layer: one ternary plane |
 | `SDT_T2` | 1001 | Dual-ternary layer: two ternary planes |
+| `SDT_V6` | 1002 | Vocab6 layer: symmetric 6-bit (embedding / lm_head) |
 
-These ids are **not** in the `ggml_type` enum (the fork's `llama.cpp`
-has `GGML_TYPE_COUNT = 43`). They live far above any current ggml id on
-purpose, so a future upstream allocation cannot silently collide with
-them. Upstream allocation (a real ggml type number) is Stage 4 work.
+These ids are **not** in the `ggml_type` enum. They live far above any
+current ggml id on purpose, so a future upstream allocation cannot
+silently collide with them. Inside the fork's llama.cpp they map to
+local ggml ids 43/44/45 via the loader converter
+(`src/sdt/llama-patch/`); only 1000/1001/1002 ever go in a file.
 
 ## 2. Math (exact)
 
@@ -252,3 +261,36 @@ truncated file, or a tensor offset outside the file.
   measured against llama.cpp's SIMD Q4_K_M.
 - Not elastic at runtime yet (Stage 3): a file holds both planes, but
   there is no light/heavy runtime switch — the loader loads everything.
+
+## 9. Vocab6 (format v3, Stage 6)
+
+The current operating point (2026-12-21) is full second-plane
+coverage plus **vocab6**: embedding and lm_head quantized symmetric
+6-bit, per-group scales, group = 128. Quantizer contract (research
+pipeline `fake_quant_vocab`):
+
+```
+scale[o,g] = absmax(w[o,g]) / 31
+code[o,i]  = clamp(round(w[o,i] / scale[o,g]), -31, 31)
+w_hat[o,i] = code[o,i] * scale[o,g]        (no row bias)
+```
+
+Tensor blob layout (one blob per tensor, little-endian):
+
+1. Packed codes: 6-bit two's complement, LSB-first continuous bit
+   stream, row-major. 128 codes = 96 bytes exactly, so group
+   boundaries stay byte-aligned. Code -32 (bit pattern `0b100000`)
+   is invalid; loaders reject it.
+2. fp16 scales `[O, G]`, row-major.
+
+Blob size = `O * G * 96 + O * G * 2` bytes = 6.125 bits/weight
+including scales. Dims are `[I_padded, O]` like T1/T2; unpadded `I`
+rides in `sdt.cols`. In ggml the canonical block is 128 weights =
+96 code bytes + fp16 scale (98 bytes, local type `GGML_TYPE_SDT_V6`);
+embedding lookup dequantizes via the type traits, lm_head uses the
+scalar vec_dot. There is no `.row_bias` tensor for vocab6.
+
+Exporter input: `<name>.v6code` (int8 in [-31, 31]) and
+`<name>.v6scale` (float32 [O, G]) in the banks .npz. A file with any
+vocab6 tensor is format v3; a vocab6 tensor in a pre-v3 file is
+rejected by both loaders.

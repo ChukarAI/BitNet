@@ -1,4 +1,4 @@
-# llama.cpp patch for SDT (Stages 3–4)
+# llama.cpp patch for SDT (Stages 3–4, 6)
 
 This directory holds the patch that wires SDT into the vendored
 `llama.cpp` fork (`3rdparty/llama.cpp`, pinned at
@@ -9,9 +9,11 @@ is the committable artifact; apply it to reproduce the build.
 
 Stage 3 registered the ggml types and the loader. Stage 4 adds
 in-memory conversion (no cache file), passthrough for non-SDT
-tensors, and full-model Qwen3 wiring (row-bias in the graph). The
-patch file is cumulative: one file, `0001-...patch`, covers Stages
-3–4.
+tensors, and full-model Qwen3 wiring (row-bias in the graph). Stage 6
+adds vocab6 (file type 1002, local ggml id 45): symmetric 6-bit
+embedding/lm_head, converter support, `get_rows` for the SDT types.
+The patch file is cumulative: one file, `0001-...patch`, covers
+Stages 3–4 and 6 (1715 lines, 21 files).
 
 ## Apply
 
@@ -39,11 +41,12 @@ python3 utils/test_e2e.py
 ## Design (why it looks this way)
 
 **File type ids are NOT ggml type ids.** The SDT file format
-(`src/sdt/SDT_FORMAT.md`) uses type ids 1000 (T1) / 1001 (T2). ggml
-type ids must be a dense 0..COUNT range (they index the traits
-tables), so the loader maps 1000/1001 to local ggml ids 43/44
-(`GGML_TYPE_SDT_T1/T2`). Upstream allocation later changes the local
-ids, never the file ids. Only 1000/1001 ever go in a file.
+(`src/sdt/SDT_FORMAT.md`) uses type ids 1000 (T1) / 1001 (T2) / 1002
+(vocab6). ggml type ids must be a dense 0..COUNT range (they index
+the traits tables), so the loader maps them to local ggml ids
+43/44/45 (`GGML_TYPE_SDT_T1/T2/V6`). Upstream allocation later
+changes the local ids, never the file ids. Only 1000/1001/1002 ever
+go in a file.
 
 **The file layout is not the ggml layout.** An SDT file stores one
 blob per tensor (all code1, then code2, scales, bias). ggml expects
@@ -59,7 +62,9 @@ Non-SDT tensors pass through unchanged (plain scalar types only),
 so F32 embeddings/norms can live in the same file as SDT linears.
 
 **Canonical block (in memory only):** 128 weights, trit-packed codes
-(26 bytes) + fp16 scales: T1 = 28 bytes, T2 = 56 bytes.
+(26 bytes) + fp16 scales: T1 = 28 bytes, T2 = 56 bytes. Vocab6:
+128 symmetric 6-bit codes (96 bytes) + fp16 scale = 98 bytes, no
+row bias; embedding lookup goes through `get_rows` dequantize.
 
 **row_bias is a separate tensor.** The block holds codes + scales
 only; the loader creates `<name>.row_bias` (F32, `[O]`) per layer.
@@ -126,14 +131,16 @@ codes left in the *current 128-code block*. Same fix applied to
 
 ## What the patch touches (and what it does not)
 
-- `ggml/include/ggml.h`: enum 43/44, COUNT 45.
+- `ggml/include/ggml.h`: enum 43/44/45, COUNT 46.
 - `ggml/src/ggml-common.h`: block structs + constants.
 - `ggml/src/ggml-quants.{h,c}`: trit unpack, dequantize, row validation.
 - `ggml/src/ggml.c`: base traits (block size, type size, dequantize).
 - `ggml/src/ggml-cpu/quants.{h,c}`: scalar `vec_dot` (double accumulation).
 - `ggml/src/ggml-cpu/ggml-cpu.c`: CPU traits (`vec_dot`, `vec_dot_type=F32`).
+- `ggml/src/ggml-cpu/ops.cpp` (Stage 6): `get_rows` accepts the SDT
+  types (quantized dequantize path; embedding lookup).
 - `include/llama.h`, `src/llama-model-loader.{cpp,h}`: `LLAMA_FTYPE`
-  44/45, name mapping, loader hook (detect + convert in memory),
+  44/45/46, name mapping, loader hook (detect + convert in memory),
   `sdt_converted_buf` owned by the loader.
 - `src/llama-mmap.{h,cpp}`: memory-backed `llama_file` (caller-owned
   buffer, mmap disabled for it).
@@ -148,7 +155,7 @@ It does NOT touch the sampler, the server, or any existing
 quantizer. No upstream PR is intended for this patch: the type ids
 are a local experimental allocation, and the file format is
 ChukarAI's own. If upstream allocation is ever granted, only the
-local ids (43/44) change.
+local ids (43/44/45) change.
 
 ## Known limits
 

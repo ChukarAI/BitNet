@@ -30,8 +30,9 @@ import numpy as np
 
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
 from sdt_export import (
-    ALIGNMENT, GROUP_SIZE, SDT_T1, SDT_T2, _arr_u64, _f32, _gguf_metadata,
-    _gguf_string, _pack_codes_trit, _pad_columns, _s, _u32,
+    ALIGNMENT, GROUP_SIZE, SDT_T1, SDT_T2, SDT_V6, V6_LEVELS, _arr_u64,
+    _f32, _gguf_metadata, _gguf_string, _pack_codes_trit, _pack_codes_v6,
+    _pad_columns, _s, _u32,
     MT_ARRAY, MT_FLOAT32, MT_STRING, MT_UINT32,
 )
 
@@ -106,6 +107,36 @@ def sdt_blob(bank):
     return blob, SDT_T2 if kind_t2 else SDT_T1
 
 
+def quantize_v6(W):
+    """W: float32 [O, I] (I multiple of 128) -> vocab6 bank dict.
+
+    Research contract (fake_quant_vocab): per (row, group)
+    scale = absmax/31, code = clamp(round(W/scale), -31, 31).
+    """
+    W = W.astype(np.float32)
+    O, I = W.shape
+    assert I % GROUP_SIZE == 0
+    G = I // GROUP_SIZE
+    g = W.reshape(O, G, GROUP_SIZE)
+    scale = np.abs(g).max(axis=2) / np.float32(V6_LEVELS)
+    scale = np.maximum(scale, np.float32(1e-12)).astype(np.float32)
+    code = np.clip(np.round(g / scale[:, :, None]),
+                   -V6_LEVELS, V6_LEVELS).astype(np.int8).reshape(O, I)
+    return {"v6code": code, "v6scale": scale}
+
+
+def v6_blob(bank):
+    code = _pad_columns(bank["v6code"], bank["v6scale"].shape[1])
+    blob = _pack_codes_v6(code)
+    blob += bank["v6scale"].astype(np.float16).astype("<f2").tobytes(order="C")
+    return blob, SDT_V6
+
+
+def stored_v6_bank(bank):
+    return {"v6code": bank["v6code"],
+            "v6scale": bank["v6scale"].astype(np.float16).astype(np.float32)}
+
+
 def stored_bank(bank):
     """The exact values the file stores (fp16-cast scales)."""
     out = {"code1": bank["code1"]}
@@ -167,7 +198,7 @@ def _bool(v):
 VOCAB_EOS_ID = 256  # "<|endoftext|>"
 
 
-def build(seed=1234, vocab=False):
+def build(seed=1234, vocab=False, vocab6=False):
     # With --vocab the model gets a minimal real BPE vocab (GPT-2 byte
     # tokens + one <|endoftext|>) so the server can tokenize text
     # prompts; without it the model keeps tokenizer "no_vocab" (the
@@ -185,6 +216,13 @@ def build(seed=1234, vocab=False):
         tensors.append((name, tid, [I, O], blob))
         banks[name] = stored_bank(bank)
 
+    def add_v6(name, W):
+        bank = quantize_v6(W)
+        blob, tid = v6_blob(bank)
+        O, I = W.shape
+        tensors.append((name, tid, [I, O], blob))
+        banks[name] = stored_v6_bank(bank)
+
     def add_f32(name, arr):
         arr = np.ascontiguousarray(arr, dtype=np.float32)
         # GGUF dims are [ne0, ne1, ...] (ne0 fastest); a numpy (R, C)
@@ -193,14 +231,20 @@ def build(seed=1234, vocab=False):
                         arr.tobytes(order="C")))
         f32t[name] = arr
 
-    # Embeddings + output (F32 embd, SDT lm_head).
-    add_f32("token_embd.weight",
-            rng.normal(0, 0.05, size=(n_vocab, N_EMBD)).astype(np.float32))
+    # Embeddings + output. Default: F32 embd, SDT lm_head. With
+    # vocab6 (Stage 6 operating point): both are vocab6 tensors.
+    embd_w = rng.normal(0, 0.05, size=(n_vocab, N_EMBD)).astype(np.float32)
+    if vocab6:
+        add_v6("token_embd.weight", embd_w)
+    else:
+        add_f32("token_embd.weight", embd_w)
     add_f32("output_norm.weight",
             (1.0 + rng.normal(0, 0.02, size=N_EMBD)).astype(np.float32))
-    add_sdt("output.weight",
-            rng.normal(0, 0.05, size=(n_vocab, N_EMBD)).astype(np.float32),
-            t2=True, ratio=1.0 / 3.0)
+    head_w = rng.normal(0, 0.05, size=(n_vocab, N_EMBD)).astype(np.float32)
+    if vocab6:
+        add_v6("output.weight", head_w)
+    else:
+        add_sdt("output.weight", head_w, t2=True, ratio=1.0 / 3.0)
 
     for il in range(N_LAYER):
         p = f"blk.{il}."
@@ -254,7 +298,7 @@ def build(seed=1234, vocab=False):
         ("qwen3.vocab_size", MT_UINT32, _u32(n_vocab)),
         ("tokenizer.ggml.model", MT_STRING,
          _s("gpt2" if vocab else "no_vocab")),
-        ("sdt.format_version", MT_UINT32, _u32(2)),
+        ("sdt.format_version", MT_UINT32, _u32(3 if vocab6 else 2)),
         ("sdt.group_size", MT_UINT32, _u32(GROUP_SIZE)),
         ("sdt.packing", MT_STRING, _s("trit")),
         ("sdt.cols", MT_ARRAY, _arr_u64(cols_list)),
@@ -325,8 +369,12 @@ def main(argv=None):
     ap.add_argument("--vocab", action="store_true",
                     help="minimal real BPE vocab (GPT-2 byte tokens) "
                     "instead of no_vocab, for the server test")
+    ap.add_argument("--vocab6", action="store_true",
+                    help="embedding + lm_head as vocab6 tensors "
+                    "(format v3, Stage 6 operating point)")
     args = ap.parse_args(argv)
-    tensors, metadata, banks, f32t = build(seed=args.seed, vocab=args.vocab)
+    tensors, metadata, banks, f32t = build(seed=args.seed, vocab=args.vocab,
+                                           vocab6=args.vocab6)
     n_bytes = write_gguf(tensors, metadata, args.output)
     save = {}
     for name, bank in banks.items():
@@ -338,7 +386,7 @@ def main(argv=None):
     save["__config__"] = np.array([N_EMBD, N_LAYER, N_HEAD, N_HEAD_KV,
                                    N_FF, n_vocab, HEAD_DIM], dtype=np.int64)
     np.savez(args.npz, **save)
-    n_sdt = sum(1 for t in tensors if t[1] in (SDT_T1, SDT_T2))
+    n_sdt = sum(1 for t in tensors if t[1] in (SDT_T1, SDT_T2, SDT_V6))
     print(json.dumps({"tensors": len(tensors), "sdt_tensors": n_sdt,
                       "f32_tensors": len(tensors) - n_sdt,
                       "file_bytes": n_bytes}, indent=2))
