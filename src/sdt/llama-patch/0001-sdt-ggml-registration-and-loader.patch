@@ -22,10 +22,10 @@ index b02fd48..d8ba9e8 100644
  
      // precision
 diff --git a/ggml/src/ggml-common.h b/ggml/src/ggml-common.h
-index a51b37d..0e4e52e 100644
+index a51b37d..d5c530b 100644
 --- a/ggml/src/ggml-common.h
 +++ b/ggml/src/ggml-common.h
-@@ -298,6 +298,42 @@ typedef struct {
+@@ -298,6 +298,46 @@ typedef struct {
  } block_q2_K;
  static_assert(sizeof(block_q2_K) == 2*sizeof(ggml_half) + QK_K/16 + QK_K/4, "wrong q2_K block size/padding");
  
@@ -55,21 +55,25 @@ index a51b37d..0e4e52e 100644
 +} block_sdt_t2;
 +static_assert(sizeof(block_sdt_t2) == 2*SDT_TRIT_BYTES_PER_BLOCK + 2*sizeof(ggml_half), "wrong sdt_t2 block size/padding");
 +
-+// Vocab6 block (Stage 6): 128 symmetric 6-bit codes in [-31, 31]
-+// (6-bit two's complement, LSB-first stream, 96 bytes) + fp16 scale.
-+// w = scale * code; no row bias. Used for embedding / lm_head.
++// Vocab6 block (Stage 6): 128 symmetric 6-bit codes in [-31, 31] +
++// fp16 scale. w = scale * code; no row bias. Used for embedding /
++// lm_head. The FILE stores codes 6-bit packed (96 bytes/block, see
++// SDT_FORMAT.md); the canonical in-memory block stores int8 codes
++// directly (128 bytes) so vec_dot is a plain int8 dot product with
++// no unpack in the lm_head hot path. Internal layout only, not
++// frozen; the converter repacks.
 +#define SDT_V6_BYTES_PER_BLOCK 96
 +typedef struct {
-+    uint8_t qs[SDT_V6_BYTES_PER_BLOCK]; // 128 6-bit codes
-+    ggml_half d;                        // per-group scale
++    int8_t qs[SDT_BLCK_SIZE]; // 128 codes in [-31, 31]
++    ggml_half d;              // per-group scale
 +} block_sdt_v6;
-+static_assert(sizeof(block_sdt_v6) == SDT_V6_BYTES_PER_BLOCK + sizeof(ggml_half), "wrong sdt_v6 block size/padding");
++static_assert(sizeof(block_sdt_v6) == SDT_BLCK_SIZE + sizeof(ggml_half), "wrong sdt_v6 block size/padding");
 +
  // 3-bit quantization
  // weight is represented as x = a * q
  // 16 blocks of 16 elements each
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index ec88ef2..760c2e9 100644
+index ec88ef2..4888350 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -417,6 +417,24 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
@@ -79,19 +83,19 @@ index ec88ef2..760c2e9 100644
 +    [GGML_TYPE_SDT_T1] = {
 +        .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_fp32,
 +        .vec_dot                  = ggml_vec_dot_sdt_t1,
-+        .vec_dot_type             = GGML_TYPE_F32,
++        .vec_dot_type             = GGML_TYPE_Q8_0,
 +        .nrows                    = 1,
 +    },
 +    [GGML_TYPE_SDT_T2] = {
 +        .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_fp32,
 +        .vec_dot                  = ggml_vec_dot_sdt_t2,
-+        .vec_dot_type             = GGML_TYPE_F32,
++        .vec_dot_type             = GGML_TYPE_Q8_0,
 +        .nrows                    = 1,
 +    },
 +    [GGML_TYPE_SDT_V6] = {
 +        .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_fp32,
 +        .vec_dot                  = ggml_vec_dot_sdt_v6,
-+        .vec_dot_type             = GGML_TYPE_F32,
++        .vec_dot_type             = GGML_TYPE_Q8_0,
 +        .nrows                    = 1,
 +    },
  };
@@ -112,41 +116,193 @@ index a7d6ecb..bbbdd64 100644
                  ggml_compute_forward_get_rows_q(params, dst);
              } break;
 diff --git a/ggml/src/ggml-cpu/quants.c b/ggml/src/ggml-cpu/quants.c
-index 603f51c..1bdc077 100644
+index 603f51c..278142f 100644
 --- a/ggml/src/ggml-cpu/quants.c
 +++ b/ggml/src/ggml-cpu/quants.c
-@@ -207,7 +207,110 @@ void ggml_vec_dot_q4_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
+@@ -207,7 +207,239 @@ void ggml_vec_dot_q4_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
      *s = sumf;
  }
  
-+// SDT vec_dot: vx is one row of SDT blocks, vy is float activations.
+-// TODO: add WASM SIMD
++// SDT vec_dot (Stage 6 phone-test kernel): vx is one row of SDT
++// blocks, vy is Q8_0 activations (vec_dot_type = GGML_TYPE_Q8_0, so
++// ggml quantizes activations once per mul_mat: per-32 absmax/127).
 +// Scale part only (no row_bias; the caller adds beta*sum(x) from the
-+// separate .row_bias tensor). Tied groups use the 9-level form, same
-+// rule as the Stage-2 kernel. Double accumulation, float output.
++// separate .row_bias tensor, with the original F32 sum).
++//
++// T1/T2: trit codes are unpacked via byte tables into int8 scratch,
++// then dotted with the int8 activations (NEON sdot where available,
++// scalar integer dot otherwise). Integer sums are exact; the only
++// approximation vs the F32-activation kernel is Q8_0 activation
++// quantization itself. No tie dispatch: stored a2 already encodes
++// a1/3 for tied groups, and both planes cost the same here.
++// Trit digit order matches pack_trit/sdt_trit_unpack: the first
++// code of a subgroup is the most significant base-3 digit.
++// Blocks are assumed validated (the loader/converter reject invalid
++// trit bytes fail-closed); invalid bytes unpack to zero codes.
++// V6 canonical blocks hold int8 codes directly (see ggml-common.h),
++// so the head is a plain int8 dot product.
++static const uint64_t sdt_trit_tbl5[256] = {
++    0x000000ffffffffff, 0x00000000ffffffff, 0x00000001ffffffff, 0x000000ff00ffffff,
++    0x0000000000ffffff, 0x0000000100ffffff, 0x000000ff01ffffff, 0x0000000001ffffff,
++    0x0000000101ffffff, 0x000000ffff00ffff, 0x00000000ff00ffff, 0x00000001ff00ffff,
++    0x000000ff0000ffff, 0x000000000000ffff, 0x000000010000ffff, 0x000000ff0100ffff,
++    0x000000000100ffff, 0x000000010100ffff, 0x000000ffff01ffff, 0x00000000ff01ffff,
++    0x00000001ff01ffff, 0x000000ff0001ffff, 0x000000000001ffff, 0x000000010001ffff,
++    0x000000ff0101ffff, 0x000000000101ffff, 0x000000010101ffff, 0x000000ffffff00ff,
++    0x00000000ffff00ff, 0x00000001ffff00ff, 0x000000ff00ff00ff, 0x0000000000ff00ff,
++    0x0000000100ff00ff, 0x000000ff01ff00ff, 0x0000000001ff00ff, 0x0000000101ff00ff,
++    0x000000ffff0000ff, 0x00000000ff0000ff, 0x00000001ff0000ff, 0x000000ff000000ff,
++    0x00000000000000ff, 0x00000001000000ff, 0x000000ff010000ff, 0x00000000010000ff,
++    0x00000001010000ff, 0x000000ffff0100ff, 0x00000000ff0100ff, 0x00000001ff0100ff,
++    0x000000ff000100ff, 0x00000000000100ff, 0x00000001000100ff, 0x000000ff010100ff,
++    0x00000000010100ff, 0x00000001010100ff, 0x000000ffffff01ff, 0x00000000ffff01ff,
++    0x00000001ffff01ff, 0x000000ff00ff01ff, 0x0000000000ff01ff, 0x0000000100ff01ff,
++    0x000000ff01ff01ff, 0x0000000001ff01ff, 0x0000000101ff01ff, 0x000000ffff0001ff,
++    0x00000000ff0001ff, 0x00000001ff0001ff, 0x000000ff000001ff, 0x00000000000001ff,
++    0x00000001000001ff, 0x000000ff010001ff, 0x00000000010001ff, 0x00000001010001ff,
++    0x000000ffff0101ff, 0x00000000ff0101ff, 0x00000001ff0101ff, 0x000000ff000101ff,
++    0x00000000000101ff, 0x00000001000101ff, 0x000000ff010101ff, 0x00000000010101ff,
++    0x00000001010101ff, 0x000000ffffffff00, 0x00000000ffffff00, 0x00000001ffffff00,
++    0x000000ff00ffff00, 0x0000000000ffff00, 0x0000000100ffff00, 0x000000ff01ffff00,
++    0x0000000001ffff00, 0x0000000101ffff00, 0x000000ffff00ff00, 0x00000000ff00ff00,
++    0x00000001ff00ff00, 0x000000ff0000ff00, 0x000000000000ff00, 0x000000010000ff00,
++    0x000000ff0100ff00, 0x000000000100ff00, 0x000000010100ff00, 0x000000ffff01ff00,
++    0x00000000ff01ff00, 0x00000001ff01ff00, 0x000000ff0001ff00, 0x000000000001ff00,
++    0x000000010001ff00, 0x000000ff0101ff00, 0x000000000101ff00, 0x000000010101ff00,
++    0x000000ffffff0000, 0x00000000ffff0000, 0x00000001ffff0000, 0x000000ff00ff0000,
++    0x0000000000ff0000, 0x0000000100ff0000, 0x000000ff01ff0000, 0x0000000001ff0000,
++    0x0000000101ff0000, 0x000000ffff000000, 0x00000000ff000000, 0x00000001ff000000,
++    0x000000ff00000000, 0x0000000000000000, 0x0000000100000000, 0x000000ff01000000,
++    0x0000000001000000, 0x0000000101000000, 0x000000ffff010000, 0x00000000ff010000,
++    0x00000001ff010000, 0x000000ff00010000, 0x0000000000010000, 0x0000000100010000,
++    0x000000ff01010000, 0x0000000001010000, 0x0000000101010000, 0x000000ffffff0100,
++    0x00000000ffff0100, 0x00000001ffff0100, 0x000000ff00ff0100, 0x0000000000ff0100,
++    0x0000000100ff0100, 0x000000ff01ff0100, 0x0000000001ff0100, 0x0000000101ff0100,
++    0x000000ffff000100, 0x00000000ff000100, 0x00000001ff000100, 0x000000ff00000100,
++    0x0000000000000100, 0x0000000100000100, 0x000000ff01000100, 0x0000000001000100,
++    0x0000000101000100, 0x000000ffff010100, 0x00000000ff010100, 0x00000001ff010100,
++    0x000000ff00010100, 0x0000000000010100, 0x0000000100010100, 0x000000ff01010100,
++    0x0000000001010100, 0x0000000101010100, 0x000000ffffffff01, 0x00000000ffffff01,
++    0x00000001ffffff01, 0x000000ff00ffff01, 0x0000000000ffff01, 0x0000000100ffff01,
++    0x000000ff01ffff01, 0x0000000001ffff01, 0x0000000101ffff01, 0x000000ffff00ff01,
++    0x00000000ff00ff01, 0x00000001ff00ff01, 0x000000ff0000ff01, 0x000000000000ff01,
++    0x000000010000ff01, 0x000000ff0100ff01, 0x000000000100ff01, 0x000000010100ff01,
++    0x000000ffff01ff01, 0x00000000ff01ff01, 0x00000001ff01ff01, 0x000000ff0001ff01,
++    0x000000000001ff01, 0x000000010001ff01, 0x000000ff0101ff01, 0x000000000101ff01,
++    0x000000010101ff01, 0x000000ffffff0001, 0x00000000ffff0001, 0x00000001ffff0001,
++    0x000000ff00ff0001, 0x0000000000ff0001, 0x0000000100ff0001, 0x000000ff01ff0001,
++    0x0000000001ff0001, 0x0000000101ff0001, 0x000000ffff000001, 0x00000000ff000001,
++    0x00000001ff000001, 0x000000ff00000001, 0x0000000000000001, 0x0000000100000001,
++    0x000000ff01000001, 0x0000000001000001, 0x0000000101000001, 0x000000ffff010001,
++    0x00000000ff010001, 0x00000001ff010001, 0x000000ff00010001, 0x0000000000010001,
++    0x0000000100010001, 0x000000ff01010001, 0x0000000001010001, 0x0000000101010001,
++    0x000000ffffff0101, 0x00000000ffff0101, 0x00000001ffff0101, 0x000000ff00ff0101,
++    0x0000000000ff0101, 0x0000000100ff0101, 0x000000ff01ff0101, 0x0000000001ff0101,
++    0x0000000101ff0101, 0x000000ffff000101, 0x00000000ff000101, 0x00000001ff000101,
++    0x000000ff00000101, 0x0000000000000101, 0x0000000100000101, 0x000000ff01000101,
++    0x0000000001000101, 0x0000000101000101, 0x000000ffff010101, 0x00000000ff010101,
++    0x00000001ff010101, 0x000000ff00010101, 0x0000000000010101, 0x0000000100010101,
++    0x000000ff01010101, 0x0000000001010101, 0x0000000101010101, 0x0000000000000000,
++    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
++    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
++    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
++};
++static const uint32_t sdt_trit_tbl3[256] = {
++    0x00ffffff, 0x0000ffff, 0x0001ffff, 0x00ff00ff, 0x000000ff, 0x000100ff,
++    0x00ff01ff, 0x000001ff, 0x000101ff, 0x00ffff00, 0x0000ff00, 0x0001ff00,
++    0x00ff0000, 0x00000000, 0x00010000, 0x00ff0100, 0x00000100, 0x00010100,
++    0x00ffff01, 0x0000ff01, 0x0001ff01, 0x00ff0001, 0x00000001, 0x00010001,
++    0x00ff0101, 0x00000101, 0x00010101, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000,
++};
++
++static inline void sdt_trit_unpack_fast(const uint8_t * GGML_RESTRICT in,
++                                        int8_t * GGML_RESTRICT out) {
++    // out must have room for 128 + 8 bytes (8-byte stores overrun
++    // into the next subgroup and are overwritten in order).
++    for (int g = 0; g < 25; ++g) {
++        const uint64_t v = sdt_trit_tbl5[in[g]];
++        memcpy(out + g*5, &v, sizeof(v));
++    }
++    const uint32_t v = sdt_trit_tbl3[in[25]];
++    memcpy(out + 125, &v, sizeof(v));
++}
++
++static inline int32_t sdt_dot_i8_32(const int8_t * GGML_RESTRICT c,
++                                    const int8_t * GGML_RESTRICT q) {
++#if defined(__ARM_NEON)
++    int32x4_t acc = vdupq_n_s32(0);
++    acc = ggml_vdotq_s32(acc, vld1q_s8(c),      vld1q_s8(q));
++    acc = ggml_vdotq_s32(acc, vld1q_s8(c + 16), vld1q_s8(q + 16));
++    return vaddvq_s32(acc);
++#else
++    int32_t sum = 0;
++    for (int j = 0; j < 32; ++j) {
++        sum += (int32_t) c[j] * (int32_t) q[j];
++    }
++    return sum;
++#endif
++}
++
 +void ggml_vec_dot_sdt_t1(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
 +    const int nb = n / SDT_BLCK_SIZE;
 +    assert(n % SDT_BLCK_SIZE == 0);
 +
 +    const block_sdt_t1 * GGML_RESTRICT x = vx;
-+    const float * GGML_RESTRICT y = vy;
++    const block_q8_0 * GGML_RESTRICT y = vy;
 +
 +    for (int row = 0; row < nrc; ++row) {
 +        const block_sdt_t1 * xr = (const block_sdt_t1 *) ((const char *) x + row*bx);
-+        const float * yr = (const float *) ((const char *) y + row*by);
-+        double sum = 0.0;
++        const block_q8_0 * yr = (const block_q8_0 *) ((const char *) y + row*by);
++        float sum = 0.0f;
++        int8_t codes[SDT_BLCK_SIZE + 8];
 +        for (int ib = 0; ib < nb; ++ib) {
 +            const float a1 = GGML_CPU_FP16_TO_FP32(xr[ib].a1);
-+            int8_t codes[SDT_BLCK_SIZE];
-+            if (!sdt_trit_unpack(xr[ib].qs, codes)) {
-+                memset(codes, 0, sizeof(codes));
++            sdt_trit_unpack_fast(xr[ib].qs, codes);
++            for (int k = 0; k < 4; ++k) {
++                const float d = GGML_CPU_FP16_TO_FP32(yr[ib*4 + k].d);
++                sum += d * a1 * (float) sdt_dot_i8_32(codes + k*32, yr[ib*4 + k].qs);
 +            }
-+            double s1 = 0.0;
-+            for (int j = 0; j < SDT_BLCK_SIZE; ++j) {
-+                s1 += (double) yr[ib*SDT_BLCK_SIZE + j] * (double) codes[j];
-+            }
-+            sum += (double) a1 * s1;
 +        }
-+        s[row*bs] = (float) sum;
++        s[row*bs] = sum;
 +    }
 +}
 +
@@ -155,71 +311,49 @@ index 603f51c..1bdc077 100644
 +    assert(n % SDT_BLCK_SIZE == 0);
 +
 +    const block_sdt_t2 * GGML_RESTRICT x = vx;
-+    const float * GGML_RESTRICT y = vy;
++    const block_q8_0 * GGML_RESTRICT y = vy;
 +
 +    for (int row = 0; row < nrc; ++row) {
 +        const block_sdt_t2 * xr = (const block_sdt_t2 *) ((const char *) x + row*bx);
-+        const float * yr = (const float *) ((const char *) y + row*by);
-+        double sum = 0.0;
++        const block_q8_0 * yr = (const block_q8_0 *) ((const char *) y + row*by);
++        float sum = 0.0f;
++        int8_t c1[SDT_BLCK_SIZE + 8];
++        int8_t c2[SDT_BLCK_SIZE + 8];
 +        for (int ib = 0; ib < nb; ++ib) {
 +            const float a1 = GGML_CPU_FP16_TO_FP32(xr[ib].a1);
 +            const float a2 = GGML_CPU_FP16_TO_FP32(xr[ib].a2);
-+            int8_t c1[SDT_BLCK_SIZE];
-+            int8_t c2[SDT_BLCK_SIZE];
-+            if (!sdt_trit_unpack(xr[ib].qs1, c1) || !sdt_trit_unpack(xr[ib].qs2, c2)) {
-+                memset(c1, 0, sizeof(c1));
-+                memset(c2, 0, sizeof(c2));
++            sdt_trit_unpack_fast(xr[ib].qs1, c1);
++            sdt_trit_unpack_fast(xr[ib].qs2, c2);
++            for (int k = 0; k < 4; ++k) {
++                const float d = GGML_CPU_FP16_TO_FP32(yr[ib*4 + k].d);
++                const int32_t s1 = sdt_dot_i8_32(c1 + k*32, yr[ib*4 + k].qs);
++                const int32_t s2 = sdt_dot_i8_32(c2 + k*32, yr[ib*4 + k].qs);
++                sum += d * (a1 * (float) s1 + a2 * (float) s2);
 +            }
-+            if (a1 != 0.0f) {
-+                const float r = a2 / a1 - (1.0f / 3.0f);
-+                if (r > -0.0015f && r < 0.0015f) {
-+                    double sL = 0.0;
-+                    for (int j = 0; j < SDT_BLCK_SIZE; ++j) {
-+                        sL += (double) yr[ib*SDT_BLCK_SIZE + j] * (double) (3*c1[j] + c2[j]);
-+                    }
-+                    sum += (double) a1 / 3.0 * sL;
-+                    continue;
-+                }
-+            }
-+            double s1 = 0.0;
-+            double s2 = 0.0;
-+            for (int j = 0; j < SDT_BLCK_SIZE; ++j) {
-+                const double xv = (double) yr[ib*SDT_BLCK_SIZE + j];
-+                s1 += xv * (double) c1[j];
-+                s2 += xv * (double) c2[j];
-+            }
-+            sum += (double) a1 * s1 + (double) a2 * s2;
 +        }
-+        s[row*bs] = (float) sum;
++        s[row*bs] = sum;
 +    }
 +}
-+
- // TODO: add WASM SIMD
 +
 +void ggml_vec_dot_sdt_v6(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
 +    const int nb = n / SDT_BLCK_SIZE;
 +    assert(n % SDT_BLCK_SIZE == 0);
 +
 +    const block_sdt_v6 * GGML_RESTRICT x = vx;
-+    const float * GGML_RESTRICT y = vy;
++    const block_q8_0 * GGML_RESTRICT y = vy;
 +
 +    for (int row = 0; row < nrc; ++row) {
 +        const block_sdt_v6 * xr = (const block_sdt_v6 *) ((const char *) x + row*bx);
-+        const float * yr = (const float *) ((const char *) y + row*by);
-+        double sum = 0.0;
++        const block_q8_0 * yr = (const block_q8_0 *) ((const char *) y + row*by);
++        float sum = 0.0f;
 +        for (int ib = 0; ib < nb; ++ib) {
 +            const float d = GGML_CPU_FP16_TO_FP32(xr[ib].d);
-+            int8_t codes[SDT_BLCK_SIZE];
-+            if (!sdt_v6_unpack(xr[ib].qs, codes)) {
-+                memset(codes, 0, sizeof(codes));
++            for (int k = 0; k < 4; ++k) {
++                const float dy = GGML_CPU_FP16_TO_FP32(yr[ib*4 + k].d);
++                sum += dy * d * (float) sdt_dot_i8_32(xr[ib].qs + k*32, yr[ib*4 + k].qs);
 +            }
-+            double s1 = 0.0;
-+            for (int j = 0; j < SDT_BLCK_SIZE; ++j) {
-+                s1 += (double) yr[ib*SDT_BLCK_SIZE + j] * (double) codes[j];
-+            }
-+            sum += (double) d * s1;
 +        }
-+        s[row*bs] = (float) sum;
++        s[row*bs] = sum;
 +    }
 +}
 +
@@ -244,10 +378,10 @@ index d4bc87a..78eddb0 100644
  void ggml_vec_dot_q5_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  void ggml_vec_dot_q5_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 diff --git a/ggml/src/ggml-quants.c b/ggml/src/ggml-quants.c
-index 08dd367..bcabbac 100644
+index 08dd367..cb33288 100644
 --- a/ggml/src/ggml-quants.c
 +++ b/ggml/src/ggml-quants.c
-@@ -2411,6 +2411,110 @@ void dequantize_row_tq2_0(const block_tq2_0 * GGML_RESTRICT x, float * GGML_REST
+@@ -2411,6 +2411,106 @@ void dequantize_row_tq2_0(const block_tq2_0 * GGML_RESTRICT x, float * GGML_REST
      }
  }
  
@@ -345,12 +479,8 @@ index 08dd367..bcabbac 100644
 +    const int64_t nb = k / SDT_BLCK_SIZE;
 +    for (int64_t i = 0; i < nb; ++i) {
 +        const float d = GGML_FP16_TO_FP32(x[i].d);
-+        int8_t codes[SDT_BLCK_SIZE];
-+        if (!sdt_v6_unpack(x[i].qs, codes)) {
-+            memset(codes, 0, sizeof(codes));
-+        }
 +        for (int j = 0; j < SDT_BLCK_SIZE; ++j) {
-+            y[i*SDT_BLCK_SIZE + j] = d * (float) codes[j];
++            y[i*SDT_BLCK_SIZE + j] = d * (float) x[i].qs[j];
 +        }
 +    }
 +}
@@ -358,7 +488,7 @@ index 08dd367..bcabbac 100644
  // ====================== "True" 2-bit (de)-quantization
  
  void dequantize_row_iq2_xxs(const block_iq2_xxs * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
-@@ -5574,6 +5678,48 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
+@@ -5574,6 +5674,49 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
                  VALIDATE_ROW_DATA_D_F16_IMPL(block_iq4_nl, data, nb);
              } break;
  
@@ -397,10 +527,11 @@ index 08dd367..bcabbac 100644
 +                    if (!validate_fp16(q[i].d, i)) {
 +                        return false;
 +                    }
-+                    int8_t codes[SDT_BLCK_SIZE];
-+                    if (!sdt_v6_unpack(q[i].qs, codes)) {
-+                        fprintf(stderr, "%s: invalid vocab6 code at block %zu\n", __func__, i);
-+                        return false;
++                    for (int j = 0; j < SDT_BLCK_SIZE; ++j) {
++                        if (q[i].qs[j] < -31 || q[i].qs[j] > 31) {
++                            fprintf(stderr, "%s: invalid vocab6 code at block %zu\n", __func__, i);
++                            return false;
++                        }
 +                    }
 +                }
 +            } break;
@@ -997,10 +1128,10 @@ index d271b55..2286a5c 100644
      res->t_logits = cur;
 diff --git a/src/sdt-convert.cpp b/src/sdt-convert.cpp
 new file mode 100644
-index 0000000..e18f533
+index 0000000..77a2ce6
 --- /dev/null
 +++ b/src/sdt-convert.cpp
-@@ -0,0 +1,676 @@
+@@ -0,0 +1,678 @@
 +// SDT GGUF conversion: experimental SDT files (type ids 1000/1001/1002,
 +// sectioned blobs) -> ggml-native GGUF (types 43/44/45, per-block
 +// layout, separate .row_bias tensors for T1/T2; vocab6 has none).
@@ -1218,10 +1349,10 @@ index 0000000..e18f533
 +    }
 +}
 +
-+// Validate one vocab6 group (96 bytes, 128 symmetric 6-bit codes in
-+// [-31, 31], LSB-first stream). The packed bytes copy verbatim into
-+// the canonical block, so this only checks the -32 pattern is absent.
-+bool validate_v6_group(const uint8_t * in) {
++// Unpack one vocab6 group (96 bytes, 128 symmetric 6-bit codes in
++// [-31, 31], LSB-first stream) into int8 codes for the canonical
++// block. Returns false on the invalid -32 pattern.
++bool unpack_v6_group(const uint8_t * in, int8_t * out) {
 +    uint32_t acc = 0;
 +    int bits = 0;
 +    int pos = 0;
@@ -1230,7 +1361,9 @@ index 0000000..e18f533
 +            acc |= (uint32_t) in[pos++] << bits;
 +            bits += 8;
 +        }
-+        if ((acc & 0x3fu) == 0x20u) return false;
++        const uint32_t v = acc & 0x3fu;
++        if (v == 0x20u) return false;
++        out[j] = (int8_t) ((int32_t) (v << 26) >> 26);
 +        acc >>= 6;
 +        bits -= 6;
 +    }
@@ -1460,7 +1593,8 @@ index 0000000..e18f533
 +        if (info.type == kFileV6) {
 +            // Vocab6 (Stage 6): blob = 96 code bytes per (row, group)
 +            // for the whole tensor, then fp16 scales [rows, groups].
-+            // Canonical block = 96 code bytes + fp16 scale; no bias.
++            // Canonical block = 128 int8 codes + fp16 scale; no bias.
++            // (File stores 96 packed bytes; converter unpacks.)
 +            if (p.format_version != 3) {
 +                fail("vocab6 tensor in pre-v3 file for " + info.name);
 +            }
@@ -1488,7 +1622,7 @@ index 0000000..e18f533
 +            const uint16_t * scales =
 +                (const uint16_t *) (blob + code_bytes);
 +            Converted c;
-+            const size_t block_size = kV6BytesPerGroup + 2;
++            const size_t block_size = kGroupSize + 2;
 +            c.blocks.resize((size_t) (rows * groups * block_size));
 +            for (uint64_t o = 0; o < rows; ++o) {
 +                for (uint64_t g = 0; g < groups; ++g) {
@@ -1499,12 +1633,11 @@ index 0000000..e18f533
 +                    }
 +                    const uint8_t * src =
 +                        blob + idx * kV6BytesPerGroup;
-+                    if (!validate_v6_group(src)) {
++                    uint8_t * blk = c.blocks.data() + idx * block_size;
++                    if (!unpack_v6_group(src, (int8_t *) blk)) {
 +                        fail("invalid vocab6 code for " + info.name);
 +                    }
-+                    uint8_t * blk = c.blocks.data() + idx * block_size;
-+                    std::memcpy(blk, src, kV6BytesPerGroup);
-+                    std::memcpy(blk + kV6BytesPerGroup, &scales[idx], 2);
++                    std::memcpy(blk + kGroupSize, &scales[idx], 2);
 +                }
 +            }
 +            owned.push_back(std::move(c));

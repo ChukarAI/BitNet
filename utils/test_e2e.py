@@ -83,12 +83,9 @@ def dequant(bank):
         c2 = bank["code2"].astype(np.float64)
         a2 = bank["alpha2"].astype(np.float64)
         a2e = np.repeat(a2, 128, axis=1)[:, :I]
-        # Tie dispatch, same rule as the Stage-2 kernel / ggml vec_dot.
-        tied = np.abs(a2 / np.where(a1 == 0, 1.0, a1) - 1.0 / 3.0) <= TIE_TOL
-        tied_e = np.repeat(tied, 128, axis=1)[:, :I]
-        w_free = c1 * a1e + c2 * a2e
-        w_tied = (c1 * 3.0 + c2) * (a1e / 3.0)
-        w = np.where(tied_e, w_tied, w_free)
+        # ggml vec_dot uses the stored a2 directly (no tie dispatch);
+        # tied groups store a2 = fp16(a1/3), so this matches.
+        w = c1 * a1e + c2 * a2e
     return w
 
 
@@ -96,9 +93,26 @@ def rmsnorm(x, w, eps=EPS):
     return x / np.sqrt((x * x).mean(axis=-1, keepdims=True) + eps) * w
 
 
+def q8_0_roundtrip(x):
+    """Mirror ggml Q8_0 activation quantization (vec_dot_type):
+    per-32 absmax/127, d stored fp16, qs = round-half-away(x/d)."""
+    x32 = x.astype(np.float32)
+    N, I = x32.shape
+    g = x32.reshape(N, I // 32, 32)
+    amax = np.abs(g).max(axis=2, keepdims=True)
+    d = amax / np.float32(127.0)
+    id_ = np.where(d != 0, np.float32(1.0) / np.where(d == 0, 1, d), 0)
+    qs = np.floor(np.abs(g * id_) + np.float32(0.5)) * np.sign(g * id_)
+    qs = np.clip(qs, -127, 127)
+    d16 = d.astype(np.float16).astype(np.float64)
+    return (qs.astype(np.float64) * d16).reshape(N, I)
+
+
 def sdt_linear(x, W, beta):
-    # y[o] = sum_i W[o,i] x[i] + beta[o] * sum_i x[i]
-    return x @ W.T + beta * x.sum(axis=1, keepdims=True)
+    # y[o] = sum_i W[o,i] x_q8[i] + beta[o] * sum_i x[i]
+    # (scale part sees Q8_0-quantized activations; the bias term in
+    # build_sdt_mm uses the original F32 sum)
+    return q8_0_roundtrip(x) @ W.T + beta * x.sum(axis=1, keepdims=True)
 
 
 def rope_neox(x, theta=10000.0):

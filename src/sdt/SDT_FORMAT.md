@@ -286,9 +286,13 @@ Tensor blob layout (one blob per tensor, little-endian):
 Blob size = `O * G * 96 + O * G * 2` bytes = 6.125 bits/weight
 including scales. Dims are `[I_padded, O]` like T1/T2; unpadded `I`
 rides in `sdt.cols`. In ggml the canonical block is 128 weights =
-96 code bytes + fp16 scale (98 bytes, local type `GGML_TYPE_SDT_V6`);
-embedding lookup dequantizes via the type traits, lm_head uses the
-scalar vec_dot. There is no `.row_bias` tensor for vocab6.
+128 int8 codes + fp16 scale (130 bytes, local type
+`GGML_TYPE_SDT_V6`); the converter unpacks the file's 96 packed
+bytes so lm_head vec_dot is a plain int8 dot product with no unpack
+in the hot path (internal layout only, not frozen). Embedding
+lookup dequantizes via the type traits. There is no `.row_bias`
+tensor for vocab6. All SDT vec_dot types take Q8_0 activations
+(per-32 absmax/127, quantized once per mul_mat by ggml).
 
 Exporter input: `<name>.v6code` (int8 in [-31, 31]) and
 `<name>.v6scale` (float32 [O, G]) in the banks .npz. A file with any

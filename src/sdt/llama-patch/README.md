@@ -13,7 +13,7 @@ tensors, and full-model Qwen3 wiring (row-bias in the graph). Stage 6
 adds vocab6 (file type 1002, local ggml id 45): symmetric 6-bit
 embedding/lm_head, converter support, `get_rows` for the SDT types.
 The patch file is cumulative: one file, `0001-...patch`, covers
-Stages 3–4 and 6 (1715 lines, 21 files).
+Stages 3-4 and 6 plus the 2026-12-22 phone-test kernel (1848 lines, 21 files).
 
 ## Apply
 
@@ -63,8 +63,9 @@ so F32 embeddings/norms can live in the same file as SDT linears.
 
 **Canonical block (in memory only):** 128 weights, trit-packed codes
 (26 bytes) + fp16 scales: T1 = 28 bytes, T2 = 56 bytes. Vocab6:
-128 symmetric 6-bit codes (96 bytes) + fp16 scale = 98 bytes, no
-row bias; embedding lookup goes through `get_rows` dequantize.
+128 int8 codes + fp16 scale = 130 bytes (converter unpacks the
+file's 96 packed bytes), no row bias; embedding lookup goes
+through `get_rows` dequantize.
 
 **row_bias is a separate tensor.** The block holds codes + scales
 only; the loader creates `<name>.row_bias` (F32, `[O]`) per layer.
@@ -72,11 +73,12 @@ only; the loader creates `<name>.row_bias` (F32, `[O]`) per layer.
 (`a1*T1 + a2*T2`); the caller adds `beta * sum(x)`. This matches the
 Stage-2 kernel, which computes the bias term separately.
 
-**Tie dispatch is part of the type semantics.** A group with
-`a2/a1 == 1/3` (within 0.0015) is a 9-level code
-(`L = 3*T1 + T2`, scale `a1/3`). `vec_dot` and `dequantize` apply the
-same rule as the Stage-2 kernel, so the ggml forward matches the
-kernel within 1e-6 (verified by `test_llama_load.cpp`).
+**Tie dispatch:** `dequantize` applies the 9-level rule (group with
+`a2/a1 == 1/3` within 0.0015 uses scale `a1/3` on `3*T1 + T2`).
+`vec_dot` uses the stored a2 directly (tied groups store
+`a2 = fp16(a1/3)`), so the two differ only by that fp16 rounding.
+`vec_dot` takes Q8_0 activations; test references mirror the
+quantization and match within ~1e-7.
 
 **Validation is fail-closed twice.** The converter validates the SDT
 file with the same rules as the Stage-2 loader (magic, version,
@@ -135,8 +137,8 @@ codes left in the *current 128-code block*. Same fix applied to
 - `ggml/src/ggml-common.h`: block structs + constants.
 - `ggml/src/ggml-quants.{h,c}`: trit unpack, dequantize, row validation.
 - `ggml/src/ggml.c`: base traits (block size, type size, dequantize).
-- `ggml/src/ggml-cpu/quants.{h,c}`: scalar `vec_dot` (double accumulation).
-- `ggml/src/ggml-cpu/ggml-cpu.c`: CPU traits (`vec_dot`, `vec_dot_type=F32`).
+- `ggml/src/ggml-cpu/quants.{h,c}`: `vec_dot` on Q8_0 activations (trit table unpack + int8 dot, NEON sdot where available).
+- `ggml/src/ggml-cpu/ggml-cpu.c`: CPU traits (`vec_dot`, `vec_dot_type=Q8_0`).
 - `ggml/src/ggml-cpu/ops.cpp` (Stage 6): `get_rows` accepts the SDT
   types (quantized dequantize path; embedding lookup).
 - `include/llama.h`, `src/llama-model-loader.{cpp,h}`: `LLAMA_FTYPE`

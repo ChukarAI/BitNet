@@ -11,6 +11,7 @@
 //   - a corrupt SDT file must make the loader throw (exit code 2).
 // Exit code 0 = all tensors match, 1 = mismatch, 2 = load failed.
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -25,6 +26,61 @@
 #include "sdt_kernel.h"
 
 namespace {
+
+// fp32 -> fp16 -> fp32 round trip (round-to-nearest-even), mirroring
+// ggml's Q8_0 scale storage.
+float fp16_roundtrip(float v) {
+    uint32_t x;
+    std::memcpy(&x, &v, sizeof(x));
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    int exp = (int) ((x >> 23) & 0xffu) - 112;
+    uint32_t frac = x & 0x7fffffu;
+    uint16_t h;
+    if (exp >= 31) {
+        h = (uint16_t) (sign | 0x7c00u);
+    } else if (exp <= 0) {
+        if (exp < -10) {
+            h = (uint16_t) sign;
+        } else {
+            frac |= 0x800000u;
+            const int shift = 14 - exp;
+            uint32_t m = frac >> shift;
+            const uint32_t rem = frac & ((1u << shift) - 1u);
+            const uint32_t half = 1u << (shift - 1);
+            if (rem > half || (rem == half && (m & 1u))) ++m;
+            h = (uint16_t) (sign | m);
+        }
+    } else {
+        uint32_t m = frac >> 13;
+        const uint32_t rem = frac & 0x1fffu;
+        if (rem > 0x1000u || (rem == 0x1000u && (m & 1u))) {
+            ++m;
+            if (m == 0x400u) { m = 0; ++exp; }
+        }
+        h = (uint16_t) (sign | ((uint32_t) exp << 10) | m);
+    }
+    const uint32_t s2 = (uint32_t) (h & 0x8000u) << 16;
+    int e2 = (int) ((h >> 10) & 0x1fu);
+    uint32_t f2 = h & 0x3ffu;
+    uint32_t out;
+    if (e2 == 0) {
+        if (f2 == 0) {
+            out = s2;
+        } else {
+            e2 = 1;
+            while (!(f2 & 0x400u)) { f2 <<= 1; --e2; }
+            f2 &= 0x3ffu;
+            out = s2 | ((uint32_t) (e2 + 112) << 23) | (f2 << 13);
+        }
+    } else if (e2 == 31) {
+        out = s2 | 0x7f800000u | (f2 << 13);
+    } else {
+        out = s2 | ((uint32_t) (e2 + 112) << 23) | (f2 << 13);
+    }
+    float r;
+    std::memcpy(&r, &out, sizeof(r));
+    return r;
+}
 
 double max_abs_err(const std::vector<float> & a, const std::vector<float> & b) {
     double m = 0.0;
@@ -133,9 +189,49 @@ int main(int argc, char ** argv) {
         std::vector<float> x((size_t) t.cols_padded, 0.0f);
         for (int64_t i = 0; i < t.cols; ++i) x[(size_t) i] = dist(rng);
 
-        // Reference forward (Stage-2 kernel, includes the bias term).
+        // Reference forward: Stage-2 kernel on Q8_0-roundtripped
+        // activations (ggml vec_dot_type is Q8_0 now), with the bias
+        // term corrected back to the original F32 sum (build_sdt_mm
+        // adds beta * sum(x) on the unquantized input).
+        std::vector<float> x_q8 = x;
+        for (int64_t base = 0; base + 32 <= t.cols_padded; base += 32) {
+            float amax = 0.0f;
+            for (int j = 0; j < 32; ++j) {
+                amax = std::max(amax, std::fabs(x[(size_t) base + j]));
+            }
+            const float d = amax / 127.0f;
+            const float id = d ? 1.0f / d : 0.0f;
+            const float d16 = fp16_roundtrip(d);
+            for (int j = 0; j < 32; ++j) {
+                const float qs = std::round(x[(size_t) base + j] * id);
+                x_q8[(size_t) base + j] = qs * d16;
+            }
+        }
+        // Scale part with stored alphas directly (ggml vec_dot has
+        // no tie dispatch; the standalone kernel's 9-level form
+        // would differ by the fp16 rounding of stored a2).
         std::vector<float> y_ref((size_t) t.rows, 0.0f);
-        sdt::matvec_fp32(t, x.data(), y_ref.data());
+        {
+            double xsum = 0.0;
+            for (float v : x) xsum += (double) v;
+            for (int64_t o = 0; o < t.rows; ++o) {
+                double acc = (double) t.row_bias[(size_t) o] * xsum;
+                for (int64_t g = 0; g < t.groups; ++g) {
+                    const double a1 = t.alpha1[(size_t) (o * t.groups + g)];
+                    const double a2 = t.is_t2
+                        ? t.alpha2[(size_t) (o * t.groups + g)] : 0.0;
+                    double s1 = 0.0, s2 = 0.0;
+                    for (int j = 0; j < 128; ++j) {
+                        const int64_t idx = o * t.cols_padded + g * 128 + j;
+                        const double xv = x_q8[(size_t) (g * 128 + j)];
+                        s1 += xv * (double) t.code1[(size_t) idx];
+                        if (t.is_t2) s2 += xv * (double) t.code2[(size_t) idx];
+                    }
+                    acc += a1 * s1 + a2 * s2;
+                }
+                y_ref[(size_t) o] = (float) acc;
+            }
+        }
 
         // llama.cpp forward: ggml_mul_mat (scale part) + bias term.
         struct ggml_init_params params = {

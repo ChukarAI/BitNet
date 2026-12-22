@@ -230,10 +230,10 @@ supports all three; the packed layout is still **not frozen**
   `fake_quant_vocab`). Exporter banks: `<name>.v6code` +
   `<name>.v6scale`; any vocab6 layer makes the file format v3.
   Standalone loader/kernel dispatch on `is_v6`; ggml local id 45
-  (`GGML_TYPE_SDT_V6`, 98-byte block), converter repacks, embedding
+  (`GGML_TYPE_SDT_V6`), converter repacks, embedding
   lookup via `get_rows` dequantize (SDT types added to the quantized
-  get_rows case — without it the server aborts on vocab6 embedding),
-  lm_head via scalar vec_dot with no bias tensor. Tied embeddings
+  get_rows case, without it the server aborts on vocab6 embedding),
+  lm_head via vec_dot with no bias tensor. Tied embeddings
   work (head duplicates the vocab6 embedding).
 - **LUT kernel** — `sdt_kernel_lut.h/.cpp`: weights stay trit-packed
   (5 codes/byte, 0.203 bytes/weight), activations int8. Per 5-column
@@ -296,6 +296,22 @@ supports all three; the packed layout is still **not frozen**
   `test_server_vocab.py` ALL PASS; `test_build_model.py` ALL PASS.
   Patch regenerated cumulatively (1715 lines, 21 files) and
   verified to apply cleanly to the pinned submodule commit.
+
+
+- **Phone-test kernel (2026-12-22)** — ggml `vec_dot` for all SDT
+  types now takes Q8_0 activations (per-32 absmax/127, quantized
+  once per mul_mat): trit codes unpack via byte tables (digit order:
+  first code is the most significant base-3 digit) into int8
+  scratch, then integer dot with the activations (NEON `sdot` where
+  available, scalar integer dot otherwise; x86 auto-vectorizes).
+  Integer sums are exact; the only approximation vs the old
+  F32-activation vec_dot is Q8_0 activation quantization. No tie
+  dispatch (stored a2 encodes a1/3). Vocab6 canonical block changed
+  to int8 codes (130 bytes; file format unchanged, converter
+  unpacks) so lm_head has no unpack. E2E/llama-load references
+  mirror Q8_0 quantization and stay at ~1e-7. NEON path is
+  compile-verified (NDK arm64 build); Phone 2a measurement is the
+  pending test this was built for.
 
 
 ## Kernel co-design requirement (2026-12-17, decided with Nikan)
@@ -462,17 +478,17 @@ bottleneck conclusion stands: float accumulation buys ~4.5% (free) /
    frozen only with those prototype numbers AND KLD under 0.3,
    before any public format release. Same-machine speed claims vs
    Q4_K_M only.
-1. SIMD in the ggml `vec_dot` (the llama.cpp decode path still uses
-   the scalar vec_dot; the Stage-5 SIMD kernel is the standalone
-   one). Needs its own trit-unpack vectorization on canonical
-   blocks, a different data layout from the int8 code arrays here.
+1. Phone 2a measurement of the ggml NEON vec_dot (landed
+   2026-12-22, see Stage 6 phone-test kernel) vs Q4_K_M in the same
+   llama.cpp binary; then decide if trit unpack or the vocab6
+   int8 canonical layout is the bottleneck.
 2. Run the SIMD tests on real ARM64 hardware (phone) before trusting
    the NEON path in a release build; measure NEON tok/s there.
 3. Elastic runtime switch (light/heavy from one file).
 4. Real-model export + 8 generation probes once SDT+ lands.
-5. INT8-activation SIMD (int8×int8 dot products are exact in int32
-   and map well to AVX2/NEON integer ops); the INT8 configs are
-   still scalar.
+5. INT8-activation SIMD in the standalone kernel (the ggml vec_dot
+   already dots int8 codes with Q8_0 activations; standalone INT8
+   configs are still scalar apart from the LUT kernel).
 6. Multithreading (the bench is single-threaded; a real engine
    needs thread-parallel rows) — measured against llama.cpp's SIMD
    Q4_K_M on the same machine before any production speed claim.
