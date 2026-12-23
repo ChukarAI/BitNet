@@ -36,6 +36,7 @@ import json
 import os
 import struct
 import sys
+import tempfile
 
 import numpy as np
 
@@ -95,8 +96,92 @@ def _read_safetensors_file(path):
     return out
 
 
+class LazyWeights:
+    """Dict-like lazy safetensors access: headers parsed up front,
+    each tensor read from disk (and converted to float32) only when
+    accessed, nothing cached. Keeps peak memory at one tensor, so
+    multi-GB checkpoints build on small machines."""
+
+    def __init__(self, model_dir, shard_files):
+        self._entries = {}  # name -> (path, base, dtype, shape, start, end)
+        for shard in shard_files:
+            path = os.path.join(model_dir, shard)
+            with open(path, "rb") as f:
+                head = f.read(8)
+                if len(head) < 8:
+                    raise BuildError(f"{path}: too small for safetensors")
+                (hlen,) = struct.unpack("<Q", head)
+                header = json.loads(f.read(hlen).decode("utf-8"))
+            base = 8 + hlen
+            for name, info in header.items():
+                if name == "__metadata__":
+                    continue
+                start, end = info["data_offsets"]
+                self._entries[name] = (path, base, info["dtype"],
+                                       info["shape"], start, end)
+
+    def __contains__(self, name):
+        return name in self._entries
+
+    def shape(self, name):
+        return self._entries[name][3]
+
+    def row_blocks(self, name, max_elems=1 << 19):
+        """Yield (start_row, float32 block) for a 2-D tensor, reading
+        and converting one row block at a time (bounded memory)."""
+        path, base, dtype, shape, start, end = self._entries[name]
+        if len(shape) != 2:
+            raise BuildError(f"{name}: row_blocks needs 2-D, got {shape}")
+        rows, cols = shape
+        itemsize = 2 if dtype in ("BF16", "F16") else _DTYPES[dtype][1]
+        block_rows = max(1, max_elems // max(1, cols))
+        with open(path, "rb") as f:
+            for r0 in range(0, rows, block_rows):
+                r1 = min(rows, r0 + block_rows)
+                f.seek(base + start + r0 * cols * itemsize)
+                raw = f.read((r1 - r0) * cols * itemsize)
+                n = (r1 - r0) * cols
+                if dtype == "F32":
+                    block = np.frombuffer(raw, dtype=np.float32).copy()
+                elif dtype == "BF16":
+                    bits = np.frombuffer(raw, dtype="<u2")
+                    block = (bits.astype(np.uint32) << 16).view(np.float32)
+                elif dtype in _DTYPES:
+                    block = np.frombuffer(
+                        raw, dtype=_DTYPES[dtype][0]).astype(np.float32)
+                else:
+                    raise BuildError(
+                        f"{path}: unsupported dtype {dtype} for {name}")
+                yield r0, np.ascontiguousarray(
+                    block.reshape(r1 - r0, cols), dtype=np.float32)
+
+    def __getitem__(self, name):
+        path, base, dtype, shape, start, end = self._entries[name]
+        with open(path, "rb") as f:
+            f.seek(base + start)
+            raw = f.read(end - start)
+        n = int(np.prod(shape)) if shape else 1
+        if dtype == "F32":
+            return np.frombuffer(raw, dtype=np.float32).reshape(shape).copy()
+        if dtype != "BF16" and dtype not in _DTYPES:
+            raise BuildError(f"{path}: unsupported dtype {dtype} for {name}")
+        out = np.empty(n, dtype=np.float32)
+        step = 1 << 20
+        for i in range(0, n, step):
+            j = min(n, i + step)
+            if dtype == "BF16":
+                bits = np.frombuffer(raw, dtype="<u2", count=j - i,
+                                     offset=2 * i)
+                out[i:j] = (bits.astype(np.uint32) << 16).view(np.float32)
+            else:
+                np_dtype, itemsize = _DTYPES[dtype]
+                out[i:j] = np.frombuffer(raw, dtype=np_dtype, count=j - i,
+                                         offset=itemsize * i)
+        return out.reshape(shape)
+
+
 def load_checkpoint(model_dir):
-    """Return (config dict, {tensor_name: float32 ndarray})."""
+    """Return (config dict, LazyWeights)."""
     cfg_path = os.path.join(model_dir, "config.json")
     if not os.path.exists(cfg_path):
         raise BuildError(f"no config.json in {model_dir}")
@@ -104,23 +189,20 @@ def load_checkpoint(model_dir):
         config = json.load(f)
     index = os.path.join(model_dir, "model.safetensors.index.json")
     single = os.path.join(model_dir, "model.safetensors")
-    tensors = {}
     if os.path.exists(index):
         with open(index) as f:
             weight_map = json.load(f)["weight_map"]
-        for shard in sorted(set(weight_map.values())):
-            tensors.update(_read_safetensors_file(
-                os.path.join(model_dir, shard)))
+        shards = sorted(set(weight_map.values()))
     elif os.path.exists(single):
-        tensors = _read_safetensors_file(single)
+        shards = ["model.safetensors"]
     else:
         raise BuildError(f"no safetensors weights in {model_dir}")
-    return config, tensors
+    return config, LazyWeights(model_dir, shards)
 
 
 # --- PTQ quantizers --------------------------------------------------------
 
-def quantize_t2(W):
+def _quantize_t2_rows(W):
     """W float32 [O, I] -> dual-ternary bank (full coverage).
 
     beta = row mean; per (row, group) grid search over alpha1 scale
@@ -140,8 +222,16 @@ def quantize_t2(W):
     absmax = np.abs(X).max(axis=2)
     # Candidate alpha1 multipliers on absmean (ternary levels are
     # denser than absmax suggests); include absmax/2 as a candidate.
-    mults = np.array([0.6, 0.8, 1.0, 1.2, 1.5, 1.9, 2.4], dtype=np.float32)
-    ratios = np.array([0.25, 0.30, 1.0 / 3.0, 0.38, 0.44], dtype=np.float32)
+    if os.environ.get("SDT_FAST_GRID"):
+        # Reduced grid for speed tests: fewer (mult, ratio) combos,
+        # same snapping/LS refinement. PTQ quality slightly lower.
+        mults = np.array([0.8, 1.2, 1.9], dtype=np.float32)
+        ratios = np.array([0.25, 1.0 / 3.0, 0.44], dtype=np.float32)
+    else:
+        mults = np.array([0.6, 0.8, 1.0, 1.2, 1.5, 1.9, 2.4],
+                         dtype=np.float32)
+        ratios = np.array([0.25, 0.30, 1.0 / 3.0, 0.38, 0.44],
+                          dtype=np.float32)
     pairs = np.array([(a, b) for a in (-1, 0, 1) for b in (-1, 0, 1)],
                      dtype=np.float32)            # [9, 2]
     best_err = np.full((O, G), np.inf, dtype=np.float32)
@@ -150,14 +240,19 @@ def quantize_t2(W):
     best_idx = np.zeros((O, G, GROUP_SIZE), dtype=np.int8)
     for m in mults:
         a1 = np.maximum(absmean * m, 1e-12)
+        Xn = X / a1[:, :, None]
         for r in ratios:
-            levels = a1[:, :, None] * (pairs[:, 0] + r * pairs[:, 1])  # [O,G,9]
-            # nearest level per element: [O, G, 128] via broadcasting
-            d = np.abs(X[:, :, :, None] - levels[:, :, None, :])
-            idx = np.argmin(d, axis=3).astype(np.int8)
-            err = np.take_along_axis(
-                d, idx[:, :, :, None], axis=3)[:, :, :, 0]
-            err = (err * err).sum(axis=2)
+            # Unit levels pairs[:,0] + r*pairs[:,1] are ascending for
+            # r < 0.5, so nearest-level snapping is a threshold search
+            # on X/a1 (same grid/objective as the broadcast argmin,
+            # ~10x less memory traffic). Exact midpoint ties resolve
+            # to the lower level, matching argmin first-min.
+            unit = pairs[:, 0] + r * pairs[:, 1]          # [9] ascending
+            mids = (unit[:-1] + unit[1:]) * np.float32(0.5)
+            idx = np.searchsorted(mids, Xn.ravel()).astype(
+                np.int8).reshape(X.shape)
+            resid = X - a1[:, :, None] * unit[idx]
+            err = (resid * resid).sum(axis=2)
             better = err < best_err
             if better.any():
                 best_err = np.where(better, err, best_err)
@@ -200,7 +295,7 @@ def quantize_t2(W):
             "alpha1": alpha1, "alpha2": alpha2, "row_bias": beta}
 
 
-def quantize_v6(W):
+def _quantize_v6_rows(W):
     """Vocab6 bank: scale = absmax(group)/31, codes in [-31, 31]."""
     W = W.astype(np.float32)
     O, I = W.shape
@@ -216,10 +311,40 @@ def quantize_v6(W):
     return {"v6code": code[:, :I], "v6scale": scale}
 
 
+def _chunk_rows(W, max_elems=1 << 19):
+    """Yield row blocks of W with at most ~max_elems elements each."""
+    rows = max(1, max_elems // max(1, W.shape[1]))
+    for i in range(0, W.shape[0], rows):
+        yield W[i:i + rows]
+
+
+def quantize_t2(W):
+    """quantize_t2 over row chunks (identical math, bounded memory)."""
+    parts = [_quantize_t2_rows(b) for b in _chunk_rows(W)]
+    if len(parts) == 1:
+        return parts[0]
+    return {k: np.concatenate([p[k] for p in parts], axis=0)
+            for k in parts[0]}
+
+
+def quantize_v6(W):
+    """quantize_v6 over row chunks (identical math, bounded memory)."""
+    parts = [_quantize_v6_rows(b) for b in _chunk_rows(W)]
+    if len(parts) == 1:
+        return parts[0]
+    return {k: np.concatenate([p[k] for p in parts], axis=0)
+            for k in parts[0]}
+
+
+def _pack_chunked(pack_fn, codes, G):
+    padded = _pad_columns(codes, G)
+    return b"".join(pack_fn(block) for block in _chunk_rows(padded))
+
+
 def t2_blob(bank):
     G = bank["alpha1"].shape[1]
-    blob = _pack_codes_trit(_pad_columns(bank["code1"], G))
-    blob += _pack_codes_trit(_pad_columns(bank["code2"], G))
+    blob = _pack_chunked(_pack_codes_trit, bank["code1"], G)
+    blob += _pack_chunked(_pack_codes_trit, bank["code2"], G)
     blob += bank["alpha1"].astype(np.float16).astype("<f2").tobytes(order="C")
     blob += bank["alpha2"].astype(np.float16).astype("<f2").tobytes(order="C")
     blob += bank["row_bias"].astype(np.float16).astype("<f2").tobytes(order="C")
@@ -228,7 +353,7 @@ def t2_blob(bank):
 
 def v6_blob(bank):
     G = bank["v6scale"].shape[1]
-    blob = _pack_codes_v6(_pad_columns(bank["v6code"], G))
+    blob = _pack_chunked(_pack_codes_v6, bank["v6code"], G)
     blob += bank["v6scale"].astype(np.float16).astype("<f2").tobytes(order="C")
     return blob
 
@@ -314,7 +439,8 @@ def tokenizer_metadata(model_dir, config):
 
 # --- Qwen3 mapping ---------------------------------------------------------
 
-def build_qwen3(config, weights, model_dir, model_name):
+def build_qwen3(config, weights, model_dir, model_name,
+                keep_banks=True, spool_dir=None):
     n_embd = config["hidden_size"]
     n_layer = config["num_hidden_layers"]
     n_head = config["num_attention_heads"]
@@ -337,23 +463,117 @@ def build_qwen3(config, weights, model_dir, model_name):
             raise BuildError(f"checkpoint is missing {name}")
         return weights[name]
 
-    def add_t2(name, W):
-        bank = quantize_t2(W)
-        blob = t2_blob(bank)
-        O, I = W.shape
-        tensors.append((name, SDT_T2, [((I + 127) // 128) * 128, O], blob))
-        banks[name] = stored_t2(bank)
-        stats["body_params"] += O * I
-        stats["body_bits"] += len(blob) * 8
+    def spool_path(key):
+        safe = "".join(c if c.isalnum() or c in "._-" else "_"
+                       for c in key)
+        return os.path.join(spool_dir, ".sdt-spool-" + safe)
 
-    def add_v6(name, W):
-        bank = quantize_v6(W)
-        blob = v6_blob(bank)
-        O, I = W.shape
+    def spool(blob, key):
+        """Write blob to a deterministic spool file (tmp + rename so
+        a killed build never leaves a partial blob under the final
+        name); return ('file', path, size). Keeps accumulated tensor
+        blobs out of RAM on big models, and lets a restarted build
+        reuse finished tensors via spool_resume()."""
+        if spool_dir is None:
+            return blob
+        path = spool_path(key)
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(blob)
+        os.replace(tmp, path)
+        return ("file", path, len(blob))
+
+    def spool_resume(key, expect_size):
+        """Finished spool blob from an earlier interrupted build."""
+        if spool_dir is None or keep_banks:
+            return None
+        path = spool_path(key)
+        if os.path.isfile(path) and os.path.getsize(path) == expect_size:
+            return ("file", path, expect_size)
+        return None
+
+    def blob_len(blob):
+        return blob[2] if isinstance(blob, tuple) else len(blob)
+
+    def add_t2(name, src):
+        if src not in weights:
+            raise BuildError(f"checkpoint is missing {src}")
+        O_r, I_r = (weights.shape(src) if hasattr(weights, "shape")
+                    else need(src).shape)
+        G_r = (I_r + GROUP_SIZE - 1) // GROUP_SIZE
+        resumed = spool_resume(name, O_r * G_r * 56 + O_r * 2)
+        if resumed is not None:
+            tensors.append((name, SDT_T2,
+                            [((I_r + 127) // 128) * 128, O_r], resumed))
+            stats["body_params"] += O_r * I_r
+            stats["body_bits"] += blob_len(resumed) * 8
+            return
+        if keep_banks or not hasattr(weights, "row_blocks"):
+            W = need(src)
+            bank = quantize_t2(W)
+            blob = spool(t2_blob(bank), name)
+            O, I = W.shape
+            if keep_banks:
+                banks[name] = stored_t2(bank)
+        else:
+            if src not in weights:
+                raise BuildError(f"checkpoint is missing {src}")
+            O, I = weights.shape(src)
+            G = (I + GROUP_SIZE - 1) // GROUP_SIZE
+            sec1, sec2, seca1, seca2, secb = [], [], [], [], []
+            for _, block in weights.row_blocks(src):
+                bank = _quantize_t2_rows(block)
+                sec1.append(_pack_chunked(_pack_codes_trit,
+                                          bank["code1"], G))
+                sec2.append(_pack_chunked(_pack_codes_trit,
+                                          bank["code2"], G))
+                seca1.append(bank["alpha1"].astype(np.float16)
+                             .astype("<f2").tobytes(order="C"))
+                seca2.append(bank["alpha2"].astype(np.float16)
+                             .astype("<f2").tobytes(order="C"))
+                secb.append(bank["row_bias"].astype(np.float16)
+                            .astype("<f2").tobytes(order="C"))
+            blob = spool(b"".join(sec1 + sec2 + seca1 + seca2 + secb), name)
+        tensors.append((name, SDT_T2, [((I + 127) // 128) * 128, O], blob))
+        stats["body_params"] += O * I
+        stats["body_bits"] += blob_len(blob) * 8
+
+    def add_v6(name, src):
+        if src not in weights:
+            raise BuildError(f"checkpoint is missing {src}")
+        O_r, I_r = (weights.shape(src) if hasattr(weights, "shape")
+                    else need(src).shape)
+        G_r = (I_r + GROUP_SIZE - 1) // GROUP_SIZE
+        resumed = spool_resume(name, O_r * G_r * 98)
+        if resumed is not None:
+            tensors.append((name, SDT_V6,
+                            [((I_r + 127) // 128) * 128, O_r], resumed))
+            stats["vocab_params"] += O_r * I_r
+            stats["vocab_bits"] += blob_len(resumed) * 8
+            return
+        if keep_banks or not hasattr(weights, "row_blocks"):
+            W = need(src)
+            bank = quantize_v6(W)
+            blob = spool(v6_blob(bank), name)
+            O, I = W.shape
+            if keep_banks:
+                banks[name] = stored_v6(bank)
+        else:
+            if src not in weights:
+                raise BuildError(f"checkpoint is missing {src}")
+            O, I = weights.shape(src)
+            G = (I + GROUP_SIZE - 1) // GROUP_SIZE
+            secc, secs = [], []
+            for _, block in weights.row_blocks(src):
+                bank = _quantize_v6_rows(block)
+                secc.append(_pack_chunked(_pack_codes_v6,
+                                          bank["v6code"], G))
+                secs.append(bank["v6scale"].astype(np.float16)
+                            .astype("<f2").tobytes(order="C"))
+            blob = spool(b"".join(secc + secs), name)
         tensors.append((name, SDT_V6, [((I + 127) // 128) * 128, O], blob))
-        banks[name] = stored_v6(bank)
         stats["vocab_params"] += O * I
-        stats["vocab_bits"] += len(blob) * 8
+        stats["vocab_bits"] += blob_len(blob) * 8
 
     def add_f32(name, arr):
         arr = np.ascontiguousarray(arr, dtype=np.float32)
@@ -361,12 +581,15 @@ def build_qwen3(config, weights, model_dir, model_name):
                         arr.tobytes(order="C")))
         f32t[name] = arr
 
-    embd = need("model.embed_tokens.weight")
-    n_vocab = embd.shape[0]
-    add_v6("token_embd.weight", embd)
+    if "model.embed_tokens.weight" not in weights:
+        raise BuildError("checkpoint is missing model.embed_tokens.weight")
+    n_vocab = (weights.shape("model.embed_tokens.weight")[0]
+               if hasattr(weights, "shape")
+               else need("model.embed_tokens.weight").shape[0])
+    add_v6("token_embd.weight", "model.embed_tokens.weight")
     add_f32("output_norm.weight", need("model.norm.weight"))
     if not tied and "lm_head.weight" in weights:
-        add_v6("output.weight", weights["lm_head.weight"])
+        add_v6("output.weight", "lm_head.weight")
     # Tied: no output.weight; llama.cpp duplicates token_embd (vocab6
     # vec_dot serves the head). output_sdt_b stays absent.
 
@@ -381,13 +604,13 @@ def build_qwen3(config, weights, model_dir, model_name):
                     weights[p + "self_attn.k_norm.weight"])
         add_f32(q + "ffn_norm.weight",
                 need(p + "post_attention_layernorm.weight"))
-        add_t2(q + "attn_q.weight", need(p + "self_attn.q_proj.weight"))
-        add_t2(q + "attn_k.weight", need(p + "self_attn.k_proj.weight"))
-        add_t2(q + "attn_v.weight", need(p + "self_attn.v_proj.weight"))
-        add_t2(q + "attn_output.weight", need(p + "self_attn.o_proj.weight"))
-        add_t2(q + "ffn_gate.weight", need(p + "mlp.gate_proj.weight"))
-        add_t2(q + "ffn_up.weight", need(p + "mlp.up_proj.weight"))
-        add_t2(q + "ffn_down.weight", need(p + "mlp.down_proj.weight"))
+        add_t2(q + "attn_q.weight", p + "self_attn.q_proj.weight")
+        add_t2(q + "attn_k.weight", p + "self_attn.k_proj.weight")
+        add_t2(q + "attn_v.weight", p + "self_attn.v_proj.weight")
+        add_t2(q + "attn_output.weight", p + "self_attn.o_proj.weight")
+        add_t2(q + "ffn_gate.weight", p + "mlp.gate_proj.weight")
+        add_t2(q + "ffn_up.weight", p + "mlp.up_proj.weight")
+        add_t2(q + "ffn_down.weight", p + "mlp.down_proj.weight")
 
     cols_list = [t[2][0] for t in tensors]
     metadata = [
@@ -442,22 +665,39 @@ def write_gguf(tensors, metadata, output_path):
     infos_len = sum(len(b) for b in info_blobs)
     data_start = len(header) + len(meta_bytes) + infos_len
     data_start = (data_start + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
+    def _blen(blob):
+        return blob[2] if isinstance(blob, tuple) else len(blob)
+
+    offsets = []
     offset = 0
-    infos = b""
-    data = b""
-    for (_, _, _, blob), info in zip(tensors, info_blobs):
+    for (_, _, _, blob) in tensors:
         offset = (offset + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
-        infos += info[:-8] + struct.pack("<Q", offset)
-        data += b"\x00" * (offset - len(data))
-        data += blob
-        offset += len(blob)
+        offsets.append(offset)
+        offset += _blen(blob)
+    infos = b"".join(info[:-8] + struct.pack("<Q", off)
+                     for info, off in zip(info_blobs, offsets))
     with open(output_path, "wb") as f:
         f.write(header)
         f.write(meta_bytes)
         f.write(infos)
         f.write(b"\x00" * (data_start - f.tell()))
-        f.write(data)
-    return data_start + len(data)
+        written = 0
+        for (_, _, _, blob), off in zip(tensors, offsets):
+            if off > written:
+                f.write(b"\x00" * (off - written))
+                written = off
+            if isinstance(blob, tuple):
+                with open(blob[1], "rb") as sf:
+                    while True:
+                        chunk = sf.read(1 << 20)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                os.unlink(blob[1])
+            else:
+                f.write(blob)
+            written += _blen(blob)
+    return data_start + offset
 
 
 def main(argv=None):
@@ -478,7 +718,10 @@ def main(argv=None):
     name = args.name or os.path.basename(
         os.path.abspath(args.model_dir)) + "-sdt"
     tensors, metadata, banks, f32t, cfg, stats = build_qwen3(
-        config, weights, args.model_dir, name)
+        config, weights, args.model_dir, name,
+        keep_banks=bool(args.npz),
+        spool_dir=(None if os.environ.get("SDT_NO_SPOOL")
+                   else os.path.dirname(os.path.abspath(args.output))))
     n_bytes = write_gguf(tensors, metadata, args.output)
     if args.npz:
         save = {}
