@@ -13,7 +13,7 @@ tensors, and full-model Qwen3 wiring (row-bias in the graph). Stage 6
 adds vocab6 (file type 1002, local ggml id 45): symmetric 6-bit
 embedding/lm_head, converter support, `get_rows` for the SDT types.
 The patch file is cumulative: one file, `0001-...patch`, covers
-Stages 3-4 and 6 plus the 2026-12-22 phone-test kernel and the 2026-12-24 2x2-tile vec_dot plus LUT mul_mat path (2081 lines, 21 files).
+Stages 3-4 and 6 plus the 2026-12-22 phone-test kernel and the 2026-12-24 2x2-tile vec_dot plus LUT mul_mat path (tiled, 21 files).
 
 ## Apply
 
