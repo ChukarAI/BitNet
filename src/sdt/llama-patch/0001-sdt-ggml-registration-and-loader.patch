@@ -73,7 +73,7 @@ index a51b37d..d5c530b 100644
  // weight is represented as x = a * q
  // 16 blocks of 16 elements each
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index ec88ef2..4888350 100644
+index ec88ef2..94efef0 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -417,6 +417,24 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
@@ -84,19 +84,19 @@ index ec88ef2..4888350 100644
 +        .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_fp32,
 +        .vec_dot                  = ggml_vec_dot_sdt_t1,
 +        .vec_dot_type             = GGML_TYPE_Q8_0,
-+        .nrows                    = 1,
++        .nrows                    = 2,
 +    },
 +    [GGML_TYPE_SDT_T2] = {
 +        .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_fp32,
 +        .vec_dot                  = ggml_vec_dot_sdt_t2,
 +        .vec_dot_type             = GGML_TYPE_Q8_0,
-+        .nrows                    = 1,
++        .nrows                    = 2,
 +    },
 +    [GGML_TYPE_SDT_V6] = {
 +        .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_fp32,
 +        .vec_dot                  = ggml_vec_dot_sdt_v6,
 +        .vec_dot_type             = GGML_TYPE_Q8_0,
-+        .nrows                    = 1,
++        .nrows                    = 2,
 +    },
  };
  
@@ -116,10 +116,10 @@ index a7d6ecb..bbbdd64 100644
                  ggml_compute_forward_get_rows_q(params, dst);
              } break;
 diff --git a/ggml/src/ggml-cpu/quants.c b/ggml/src/ggml-cpu/quants.c
-index 603f51c..278142f 100644
+index 603f51c..c1b8931 100644
 --- a/ggml/src/ggml-cpu/quants.c
 +++ b/ggml/src/ggml-cpu/quants.c
-@@ -207,7 +207,239 @@ void ggml_vec_dot_q4_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
+@@ -207,7 +207,313 @@ void ggml_vec_dot_q4_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
      *s = sumf;
  }
  
@@ -266,95 +266,169 @@ index 603f51c..278142f 100644
 +    memcpy(out + 125, &v, sizeof(v));
 +}
 +
-+static inline int32_t sdt_dot_i8_32(const int8_t * GGML_RESTRICT c,
-+                                    const int8_t * GGML_RESTRICT q) {
++// Dot 32 int8 codes with 32 int8 activations. On NEON the result
++// stays a 4-lane partial sum so the caller scale-accumulates in
++// float and pays one horizontal reduction per output, not per 32
++// elements. The scalar path returns the exact integer sum.
 +#if defined(__ARM_NEON)
++typedef int32x4_t sdt_dot_t;
++static inline sdt_dot_t sdt_dot_i8_32(const int8_t * GGML_RESTRICT c,
++                                      const int8_t * GGML_RESTRICT q) {
 +    int32x4_t acc = vdupq_n_s32(0);
 +    acc = ggml_vdotq_s32(acc, vld1q_s8(c),      vld1q_s8(q));
 +    acc = ggml_vdotq_s32(acc, vld1q_s8(c + 16), vld1q_s8(q + 16));
-+    return vaddvq_s32(acc);
++    return acc;
++}
 +#else
++typedef int32_t sdt_dot_t;
++static inline sdt_dot_t sdt_dot_i8_32(const int8_t * GGML_RESTRICT c,
++                                      const int8_t * GGML_RESTRICT q) {
 +    int32_t sum = 0;
 +    for (int j = 0; j < 32; ++j) {
 +        sum += (int32_t) c[j] * (int32_t) q[j];
 +    }
 +    return sum;
-+#endif
 +}
++#endif
++
++// Tile accumulator: nrc is the number of weight rows AND activation
++// rows (ggml mmla convention, traits nrows = 2). Lanes are outputs
++// (row0,tok0) (row0,tok1) (row1,tok0) (row1,tok1); stored to s[0],
++// s[1], s[bs], s[bs+1]. nrc = 1 (decode, odd dims) writes s[0] only.
++// Unpacking each weight row once per group and dotting it against
++// both tokens halves unpack cost per output in prefill.
++#if defined(__ARM_NEON)
++typedef struct { float32x4_t v[4]; } sdt_acc_t;
++static inline sdt_acc_t sdt_acc_zero(void) {
++    sdt_acc_t a;
++    a.v[0] = a.v[1] = a.v[2] = a.v[3] = vdupq_n_f32(0.0f);
++    return a;
++}
++static inline void sdt_acc_add(sdt_acc_t * acc, int lane, float scale, sdt_dot_t dot) {
++    acc->v[lane] = vfmaq_n_f32(acc->v[lane], vcvtq_f32_s32(dot), scale);
++}
++static inline void sdt_acc_store(const sdt_acc_t * acc, float * s, size_t bs, int nrc) {
++    s[0] = vaddvq_f32(acc->v[0]);
++    if (nrc == 2) {
++        s[1]      = vaddvq_f32(acc->v[1]);
++        s[bs]     = vaddvq_f32(acc->v[2]);
++        s[bs + 1] = vaddvq_f32(acc->v[3]);
++    }
++}
++#else
++typedef struct { float v[4]; } sdt_acc_t;
++static inline sdt_acc_t sdt_acc_zero(void) { sdt_acc_t a = {{0, 0, 0, 0}}; return a; }
++static inline void sdt_acc_add(sdt_acc_t * acc, int lane, float scale, sdt_dot_t dot) {
++    acc->v[lane] += scale * (float) dot;
++}
++static inline void sdt_acc_store(const sdt_acc_t * acc, float * s, size_t bs, int nrc) {
++    s[0] = acc->v[0];
++    if (nrc == 2) {
++        s[1]      = acc->v[1];
++        s[bs]     = acc->v[2];
++        s[bs + 1] = acc->v[3];
++    }
++}
++#endif
 +
 +void ggml_vec_dot_sdt_t1(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
 +    const int nb = n / SDT_BLCK_SIZE;
 +    assert(n % SDT_BLCK_SIZE == 0);
++    assert(nrc == 1 || nrc == 2);
 +
-+    const block_sdt_t1 * GGML_RESTRICT x = vx;
-+    const block_q8_0 * GGML_RESTRICT y = vy;
++    const block_sdt_t1 * GGML_RESTRICT x0 = vx;
++    const block_sdt_t1 * GGML_RESTRICT x1 = (const block_sdt_t1 *) ((const char *) vx + bx);
++    const block_q8_0 * GGML_RESTRICT y0 = vy;
++    const block_q8_0 * GGML_RESTRICT y1 = (const block_q8_0 *) ((const char *) vy + by);
 +
-+    for (int row = 0; row < nrc; ++row) {
-+        const block_sdt_t1 * xr = (const block_sdt_t1 *) ((const char *) x + row*bx);
-+        const block_q8_0 * yr = (const block_q8_0 *) ((const char *) y + row*by);
-+        float sum = 0.0f;
-+        int8_t codes[SDT_BLCK_SIZE + 8];
-+        for (int ib = 0; ib < nb; ++ib) {
-+            const float a1 = GGML_CPU_FP16_TO_FP32(xr[ib].a1);
-+            sdt_trit_unpack_fast(xr[ib].qs, codes);
-+            for (int k = 0; k < 4; ++k) {
-+                const float d = GGML_CPU_FP16_TO_FP32(yr[ib*4 + k].d);
-+                sum += d * a1 * (float) sdt_dot_i8_32(codes + k*32, yr[ib*4 + k].qs);
++    sdt_acc_t acc = sdt_acc_zero();
++    int8_t codes[SDT_BLCK_SIZE + 8];
++    for (int ib = 0; ib < nb; ++ib) {
++        const float a1 = GGML_CPU_FP16_TO_FP32(x0[ib].a1);
++        sdt_trit_unpack_fast(x0[ib].qs, codes);
++        for (int k = 0; k < 4; ++k) {
++            const float d0 = GGML_CPU_FP16_TO_FP32(y0[ib*4 + k].d);
++            sdt_acc_add(&acc, 0, d0 * a1, sdt_dot_i8_32(codes + k*32, y0[ib*4 + k].qs));
++            if (nrc == 2) {
++                const float d1 = GGML_CPU_FP16_TO_FP32(y1[ib*4 + k].d);
++                sdt_acc_add(&acc, 1, d1 * a1, sdt_dot_i8_32(codes + k*32, y1[ib*4 + k].qs));
 +            }
 +        }
-+        s[row*bs] = sum;
++        if (nrc == 2) {
++            const float a1r = GGML_CPU_FP16_TO_FP32(x1[ib].a1);
++            sdt_trit_unpack_fast(x1[ib].qs, codes);
++            for (int k = 0; k < 4; ++k) {
++                const float d0 = GGML_CPU_FP16_TO_FP32(y0[ib*4 + k].d);
++                const float d1 = GGML_CPU_FP16_TO_FP32(y1[ib*4 + k].d);
++                sdt_acc_add(&acc, 2, d0 * a1r, sdt_dot_i8_32(codes + k*32, y0[ib*4 + k].qs));
++                sdt_acc_add(&acc, 3, d1 * a1r, sdt_dot_i8_32(codes + k*32, y1[ib*4 + k].qs));
++            }
++        }
 +    }
++    sdt_acc_store(&acc, s, bs, nrc);
 +}
 +
 +void ggml_vec_dot_sdt_t2(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
 +    const int nb = n / SDT_BLCK_SIZE;
 +    assert(n % SDT_BLCK_SIZE == 0);
++    assert(nrc == 1 || nrc == 2);
 +
-+    const block_sdt_t2 * GGML_RESTRICT x = vx;
-+    const block_q8_0 * GGML_RESTRICT y = vy;
++    const block_sdt_t2 * GGML_RESTRICT x0 = vx;
++    const block_sdt_t2 * GGML_RESTRICT x1 = (const block_sdt_t2 *) ((const char *) vx + bx);
++    const block_q8_0 * GGML_RESTRICT y0 = vy;
++    const block_q8_0 * GGML_RESTRICT y1 = (const block_q8_0 *) ((const char *) vy + by);
 +
-+    for (int row = 0; row < nrc; ++row) {
-+        const block_sdt_t2 * xr = (const block_sdt_t2 *) ((const char *) x + row*bx);
-+        const block_q8_0 * yr = (const block_q8_0 *) ((const char *) y + row*by);
-+        float sum = 0.0f;
-+        int8_t c1[SDT_BLCK_SIZE + 8];
-+        int8_t c2[SDT_BLCK_SIZE + 8];
-+        for (int ib = 0; ib < nb; ++ib) {
++    sdt_acc_t acc = sdt_acc_zero();
++    int8_t c1[SDT_BLCK_SIZE + 8];
++    int8_t c2[SDT_BLCK_SIZE + 8];
++    for (int ib = 0; ib < nb; ++ib) {
++        for (int row = 0; row < nrc; ++row) {
++            const block_sdt_t2 * xr = row == 0 ? x0 : x1;
 +            const float a1 = GGML_CPU_FP16_TO_FP32(xr[ib].a1);
 +            const float a2 = GGML_CPU_FP16_TO_FP32(xr[ib].a2);
 +            sdt_trit_unpack_fast(xr[ib].qs1, c1);
 +            sdt_trit_unpack_fast(xr[ib].qs2, c2);
 +            for (int k = 0; k < 4; ++k) {
-+                const float d = GGML_CPU_FP16_TO_FP32(yr[ib*4 + k].d);
-+                const int32_t s1 = sdt_dot_i8_32(c1 + k*32, yr[ib*4 + k].qs);
-+                const int32_t s2 = sdt_dot_i8_32(c2 + k*32, yr[ib*4 + k].qs);
-+                sum += d * (a1 * (float) s1 + a2 * (float) s2);
++                const float d0 = GGML_CPU_FP16_TO_FP32(y0[ib*4 + k].d);
++                sdt_acc_add(&acc, row*2,     d0 * a1, sdt_dot_i8_32(c1 + k*32, y0[ib*4 + k].qs));
++                sdt_acc_add(&acc, row*2,     d0 * a2, sdt_dot_i8_32(c2 + k*32, y0[ib*4 + k].qs));
++                if (nrc == 2) {
++                    const float d1 = GGML_CPU_FP16_TO_FP32(y1[ib*4 + k].d);
++                    sdt_acc_add(&acc, row*2 + 1, d1 * a1, sdt_dot_i8_32(c1 + k*32, y1[ib*4 + k].qs));
++                    sdt_acc_add(&acc, row*2 + 1, d1 * a2, sdt_dot_i8_32(c2 + k*32, y1[ib*4 + k].qs));
++                }
 +            }
 +        }
-+        s[row*bs] = sum;
 +    }
++    sdt_acc_store(&acc, s, bs, nrc);
 +}
 +
 +void ggml_vec_dot_sdt_v6(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
 +    const int nb = n / SDT_BLCK_SIZE;
 +    assert(n % SDT_BLCK_SIZE == 0);
++    assert(nrc == 1 || nrc == 2);
 +
-+    const block_sdt_v6 * GGML_RESTRICT x = vx;
-+    const block_q8_0 * GGML_RESTRICT y = vy;
++    const block_sdt_v6 * GGML_RESTRICT x0 = vx;
++    const block_sdt_v6 * GGML_RESTRICT x1 = (const block_sdt_v6 *) ((const char *) vx + bx);
++    const block_q8_0 * GGML_RESTRICT y0 = vy;
++    const block_q8_0 * GGML_RESTRICT y1 = (const block_q8_0 *) ((const char *) vy + by);
 +
-+    for (int row = 0; row < nrc; ++row) {
-+        const block_sdt_v6 * xr = (const block_sdt_v6 *) ((const char *) x + row*bx);
-+        const block_q8_0 * yr = (const block_q8_0 *) ((const char *) y + row*by);
-+        float sum = 0.0f;
-+        for (int ib = 0; ib < nb; ++ib) {
++    sdt_acc_t acc = sdt_acc_zero();
++    for (int ib = 0; ib < nb; ++ib) {
++        for (int row = 0; row < nrc; ++row) {
++            const block_sdt_v6 * xr = row == 0 ? x0 : x1;
 +            const float d = GGML_CPU_FP16_TO_FP32(xr[ib].d);
 +            for (int k = 0; k < 4; ++k) {
-+                const float dy = GGML_CPU_FP16_TO_FP32(yr[ib*4 + k].d);
-+                sum += dy * d * (float) sdt_dot_i8_32(xr[ib].qs + k*32, yr[ib*4 + k].qs);
++                const float dy0 = GGML_CPU_FP16_TO_FP32(y0[ib*4 + k].d);
++                sdt_acc_add(&acc, row*2, dy0 * d, sdt_dot_i8_32(xr[ib].qs + k*32, y0[ib*4 + k].qs));
++                if (nrc == 2) {
++                    const float dy1 = GGML_CPU_FP16_TO_FP32(y1[ib*4 + k].d);
++                    sdt_acc_add(&acc, row*2 + 1, dy1 * d, sdt_dot_i8_32(xr[ib].qs + k*32, y1[ib*4 + k].qs));
++                }
 +            }
 +        }
-+        s[row*bs] = sum;
 +    }
++    sdt_acc_store(&acc, s, bs, nrc);
 +}
 +
  void ggml_vec_dot_q4_1_q8_1_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
