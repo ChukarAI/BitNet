@@ -73,7 +73,7 @@ index a51b37d..d5c530b 100644
  // weight is represented as x = a * q
  // 16 blocks of 16 elements each
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index ec88ef2..94efef0 100644
+index ec88ef2..ba5f00a 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -417,6 +417,24 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
@@ -101,6 +101,165 @@ index ec88ef2..94efef0 100644
  };
  
  const struct ggml_type_traits_cpu * ggml_get_type_traits_cpu(enum ggml_type type) {
+@@ -1260,6 +1278,158 @@ static void ggml_compute_forward_mul_mat_one_chunk(
+         return;
+     }
+ 
++    // SDT LUT path (2026-12-24): decode on Phone 2a measured
++    // 3.6 tok/s vs Q3_K_S 8.2 at near-equal file size, so the
++    // unpack+sdot vec_dot is compute-bound, not bandwidth-bound.
++    // Here each token builds a lookup table per 5-code subgroup
++    // (243 int16 signed sums of the Q8_0 activations, the trit
++    // byte is the index), then every weight row is one table load
++    // and integer add per packed byte per plane: 5 weights per
++    // lookup instead of unpacking 5 codes and dotting them.
++    // Math is identical to vec_dot (exact integer sums, same
++    // Q8_0 per-32 scales); subgroups crossing a 32-element Q8_0
++    // boundary (3 per 128 group) take a scalar split path.
++    // V6 keeps the generic vec_dot (int8 codes, no unpack).
++    if ((type == GGML_TYPE_SDT_T1 || type == GGML_TYPE_SDT_T2) && ne00 % SDT_BLCK_SIZE == 0) {
++        const int64_t nb = ne00 / SDT_BLCK_SIZE;
++        const int64_t nsg = nb * 26;
++        int16_t * lut = (int16_t *) malloc((size_t) nsg * 243 * sizeof(int16_t));
++        int8_t * qv = (int8_t *) malloc((size_t) ne00);
++        if (lut == NULL || qv == NULL) {
++            free(lut); free(qv);
++            // fall through to the generic path below
++        } else {
++            for (int64_t ir1 = ir1_start; ir1 < ir1_end; ++ir1) {
++                const int64_t i13 = (ir1 / (ne12 * ne1));
++                const int64_t i12 = (ir1 - i13 * ne12 * ne1) / ne1;
++                const int64_t i11 = (ir1 - i13 * ne12 * ne1 - i12 * ne1);
++                const int64_t i03 = i13 / r3;
++                const int64_t i02 = i12 / r2;
++                const char * src0_row = (const char *) src0->data + (i02 * nb02 + i03 * nb03);
++                const block_q8_0 * y = (const block_q8_0 *) ((const char *) wdata +
++                    (src1_cont || src1->type != vec_dot_type
++                        ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
++                        : (i11 * nb11 + i12 * nb12 + i13 * nb13)));
++                float * dst_col = (float *) ((char *) dst->data + (i11 * nb1 + i12 * nb2 + i13 * nb3));
++
++                for (int64_t ib = 0; ib < nb; ++ib) {
++                    for (int k = 0; k < 4; ++k) {
++                        memcpy(qv + ib*128 + k*32, y[ib*4 + k].qs, 32);
++                    }
++                }
++                // build LUTs: digit order matches trit packing,
++                // first code is the most significant base-3 digit
++                for (int64_t ib = 0; ib < nb; ++ib) {
++                    for (int g = 0; g < 26; ++g) {
++                        const int64_t start = ib*128 + (g < 25 ? g*5 : 125);
++                        const int len = g < 25 ? 5 : 3;
++                        int16_t * tab = lut + (ib*26 + g) * 243;
++                        int idx = 0;
++                        if (len == 5) {
++                            const int q0 = qv[start], q1 = qv[start+1], q2 = qv[start+2], q3 = qv[start+3], q4 = qv[start+4];
++                            for (int c0 = -1; c0 <= 1; ++c0)
++                            for (int c1 = -1; c1 <= 1; ++c1)
++                            for (int c2 = -1; c2 <= 1; ++c2)
++                            for (int c3 = -1; c3 <= 1; ++c3) {
++                                const int base = c0*q0 + c1*q1 + c2*q2 + c3*q3;
++                                tab[idx++] = (int16_t) (base - q4);
++                                tab[idx++] = (int16_t) (base);
++                                tab[idx++] = (int16_t) (base + q4);
++                            }
++                        } else {
++                            const int q0 = qv[start], q1 = qv[start+1], q2 = qv[start+2];
++                            for (int c0 = -1; c0 <= 1; ++c0)
++                            for (int c1 = -1; c1 <= 1; ++c1) {
++                                const int base = c0*q0 + c1*q1;
++                                tab[idx++] = (int16_t) (base - q2);
++                                tab[idx++] = (int16_t) (base);
++                                tab[idx++] = (int16_t) (base + q2);
++                            }
++                        }
++                    }
++                }
++
++                for (int64_t ir0 = ir0_start; ir0 < ir0_end; ++ir0) {
++                    float sum = 0.0f;
++                    if (type == GGML_TYPE_SDT_T2) {
++                        const block_sdt_t2 * xr = (const block_sdt_t2 *) (src0_row + ir0 * nb01);
++                        for (int64_t ib = 0; ib < nb; ++ib) {
++                            const float a1 = GGML_CPU_FP16_TO_FP32(xr[ib].a1);
++                            const float a2 = GGML_CPU_FP16_TO_FP32(xr[ib].a2);
++                            int32_t s1[4] = {0, 0, 0, 0};
++                            int32_t s2[4] = {0, 0, 0, 0};
++                            const int16_t * lutg = lut + ib*26*243;
++                            // segments inside one Q8_0 chunk; g = 6, 12, 19 cross
++                            for (int g = 0; g < 26; ++g) {
++                                const int start = g < 25 ? g*5 : 125;
++                                const int len = g < 25 ? 5 : 3;
++                                if (g != 6 && g != 12 && g != 19) {
++                                    const int k = start >> 5;
++                                    const int16_t * tab = lutg + g*243;
++                                    s1[k] += tab[xr[ib].qs1[g]];
++                                    s2[k] += tab[xr[ib].qs2[g]];
++                                } else {
++                                    // crossing a Q8_0 boundary: split scalar
++                                    for (int plane = 0; plane < 2; ++plane) {
++                                        int byte = plane == 0 ? xr[ib].qs1[g] : xr[ib].qs2[g];
++                                        const float a = plane == 0 ? a1 : a2;
++                                        int codes[5];
++                                        for (int j = len - 1; j >= 0; --j) {
++                                            codes[j] = byte % 3 - 1;
++                                            byte /= 3;
++                                        }
++                                        for (int j = 0; j < len; ++j) {
++                                            const int col = start + j;
++                                            const float d = GGML_CPU_FP16_TO_FP32(y[ib*4 + col/32].d);
++                                            sum += a * d * (float) (codes[j] * qv[ib*128 + col]);
++                                        }
++                                    }
++                                }
++                            }
++                            for (int k = 0; k < 4; ++k) {
++                                const float d = GGML_CPU_FP16_TO_FP32(y[ib*4 + k].d);
++                                sum += d * (a1 * (float) s1[k] + a2 * (float) s2[k]);
++                            }
++                        }
++                    } else {
++                        const block_sdt_t1 * xr = (const block_sdt_t1 *) (src0_row + ir0 * nb01);
++                        for (int64_t ib = 0; ib < nb; ++ib) {
++                            const float a1 = GGML_CPU_FP16_TO_FP32(xr[ib].a1);
++                            int32_t s1[4] = {0, 0, 0, 0};
++                            const int16_t * lutg = lut + ib*26*243;
++                            for (int g = 0; g < 26; ++g) {
++                                const int start = g < 25 ? g*5 : 125;
++                                const int len = g < 25 ? 5 : 3;
++                                if (g != 6 && g != 12 && g != 19) {
++                                    s1[start >> 5] += lutg[g*243 + xr[ib].qs[g]];
++                                } else {
++                                    int byte = xr[ib].qs[g];
++                                    int codes[5];
++                                    for (int j = len - 1; j >= 0; --j) {
++                                        codes[j] = byte % 3 - 1;
++                                        byte /= 3;
++                                    }
++                                    for (int j = 0; j < len; ++j) {
++                                        const int col = start + j;
++                                        const float d = GGML_CPU_FP16_TO_FP32(y[ib*4 + col/32].d);
++                                        sum += a1 * d * (float) (codes[j] * qv[ib*128 + col]);
++                                    }
++                                }
++                            }
++                            for (int k = 0; k < 4; ++k) {
++                                const float d = GGML_CPU_FP16_TO_FP32(y[ib*4 + k].d);
++                                sum += d * a1 * (float) s1[k];
++                            }
++                        }
++                    }
++                    dst_col[ir0] = sum;
++                }
++            }
++            free(lut); free(qv);
++            return;
++        }
++    }
++
+     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
+         for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
+             for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ir1 += num_rows_per_vec_dot) {
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
 index a7d6ecb..bbbdd64 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
