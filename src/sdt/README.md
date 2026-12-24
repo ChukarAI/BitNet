@@ -356,7 +356,7 @@ same-machine measurement vs Q4_K_M.
   structure; it is compile-verified only, never run on ARM). No LUT
   add/subtract kernel exists in any stage. The packed layout (file
   blob = code1 plane, code2 plane, fp16 scales, row_bias; canonical
-  ggml block 28B T1 / 56B T2; separate T1/T2 planes, no
+  ggml block 34B T1 / 68B T2 (2-bit repack, 2026-12-24); separate T1/T2 planes, no
   interleaving; row_bias a separate tensor in the ggml path;
   group=128) is unvalidated against a LUT/NEON tile shape. Decode
   matvec has no cache tiling. No bandwidth-saturation number on the

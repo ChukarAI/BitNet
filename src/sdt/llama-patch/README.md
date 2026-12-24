@@ -61,8 +61,11 @@ convert losslessly to the same canonical blocks as v2 (trit).
 Non-SDT tensors pass through unchanged (plain scalar types only),
 so F32 embeddings/norms can live in the same file as SDT linears.
 
-**Canonical block (in memory only):** 128 weights, trit-packed codes
-(26 bytes) + fp16 scales: T1 = 28 bytes, T2 = 56 bytes. Vocab6:
+**Canonical block (in memory only):** 128 weights, 2-bit packed codes
+(32 bytes per plane, converter repacks the trit-packed file) + fp16
+scales: T1 = 34 bytes, T2 = 68 bytes. Phone 2a 2026-12-24: trit
+table-unpack vec_dot 3.6 tok/s, scalar LUT mul_mat 0.4/1.3 tok/s,
+Q3_K_S 8.2 tok/s; 2-bit codes unpack in NEON registers into sdot. Vocab6:
 128 int8 codes + fp16 scale = 130 bytes (converter unpacks the
 file's 96 packed bytes), no row bias; embedding lookup goes
 through `get_rows` dequantize.
