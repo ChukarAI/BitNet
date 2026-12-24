@@ -82,7 +82,7 @@ index a51b37d..520bc54 100644
  // weight is represented as x = a * q
  // 16 blocks of 16 elements each
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index ec88ef2..94efef0 100644
+index ec88ef2..b36f9f8 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -417,6 +417,24 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
@@ -110,6 +110,33 @@ index ec88ef2..94efef0 100644
  };
  
  const struct ggml_type_traits_cpu * ggml_get_type_traits_cpu(enum ggml_type type) {
+@@ -1235,15 +1253,17 @@ static void ggml_compute_forward_mul_mat_one_chunk(
+                     const char * src1_col_de = (const char *)wdata + (i11 * nb11 / 4);
+                     float * dst_col = (float *)((char *)dst->data + (i1 * nb1 + i2 * nb2 + i3 * nb3));
+ 
+-                    if (iir0 + blck_0 - 1 < ir0_end) {
+-                        // Fast path: process 16 rows at once
+-                        vec_dot(ne00, &tmp[0], 1,
+-                            src0_row + iir0 * nb01 / 4, nb01,
+-                            src1_col_de, 0, 16);
+-                        for (int row = 0; row < 16; row++) {
+-                            tmp[row] = (tmp[row] - act_sums[i1]) / (act_scales[i1]) * (*scale);
+-                        }
+-                    } else {
++                    {
++                        // vec_dot I2_S semantics are ACT_PARALLEL
++                        // (one weight row x nrc activation rows);
++                        // the old 16-weight-rows-at-once call only
++                        // matched the AVX2 kernel. Dense 2D weights
++                        // never reach this chunk path (the GEMM
++                        // fast path returns first); keep it correct
++                        // per row for 2D shapes. (Batched 3D+
++                        // addressing in this upstream block was
++                        // already wrong before this patch; dense
++                        // BitNet weights never reach it.)
+                         // Slow path: process rows one by one
+                         for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
+                             vec_dot(ne00, &tmp[ir0 - iir0], 0,
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
 index a7d6ecb..bbbdd64 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
@@ -125,7 +152,7 @@ index a7d6ecb..bbbdd64 100644
                  ggml_compute_forward_get_rows_q(params, dst);
              } break;
 diff --git a/ggml/src/ggml-cpu/quants.c b/ggml/src/ggml-cpu/quants.c
-index 603f51c..8f4676f 100644
+index 603f51c..5106d78 100644
 --- a/ggml/src/ggml-cpu/quants.c
 +++ b/ggml/src/ggml-cpu/quants.c
 @@ -207,7 +207,198 @@ void ggml_vec_dot_q4_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
@@ -328,6 +355,133 @@ index 603f51c..8f4676f 100644
  void ggml_vec_dot_q4_1_q8_1_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
      const int qk = QK8_1;
      const int nb = n / qk;
+@@ -1486,20 +1677,118 @@ static void ggml_vec_dot_i2_i8_s_1x1(int n, float * s, size_t bs, const void * v
+         int sumi = hsum_i32_8(accu);
+         s[row] = (float)sumi;
+     }
++#elif defined(__aarch64__) && defined(__ARM_NEON)
++    // ARM NEON path (Vibe Local patch). Upstream shipped only an
++    // AVX2 kernel here; on ARM this fell through to a scalar loop
++    // that was both ~20x slower (minutes of prefill for a 2.4B
++    // model on a phone) and wrong: it read the packed weights as
++    // sequential 2-bit fields and applied the {-1,0,+1} map,
++    // while the I2_S layout is 128-value blocks interleaved into
++    // 32 bytes (byte gp holds positions gp, 32+gp, 64+gp, 96+gp;
++    // see dequantize_row_i2_s) and every caller post-processes
++    // the RAW code dot product with (sum - act_sum) * scale.
++    //
++    // Semantics are the ACT_PARALLEL ones the GEMM caller uses:
++    // one weight row (vx) against nrc activation rows (vy, stride
++    // by), results at s[col * bs]. nrc == 1 (GEMV / generic
++    // vec_dot) is the same shape with a single column.
++    const uint8_t * x = (const uint8_t *)vx;
++    const int8_t *  y = (const int8_t *)vy;
++    const uint8x16_t mask = vdupq_n_u8(0x03);
++    // The interleaved layout stores a full 32-byte block per 128
++    // values; a partial block has no valid packing (dequantize
++    // assumes the same), and every BitNet shape is a multiple.
++    GGML_ASSERT(n % 128 == 0);
++    const int nb = n / 128;
++
++    for (int col = 0; col < nrc; col += 4) {
++        const int8_t * yc[4];
++        int32x4_t acc[4];
++        for (int c = 0; c < 4; c++) {
++            yc[c]  = y + (size_t)(col + c < nrc ? col + c : col) * by;
++            acc[c] = vdupq_n_s32(0);
++        }
++        for (int b = 0; b < nb; b++) {
++            const uint8x16_t p0 = vld1q_u8(x + b * 32);
++            const uint8x16_t p1 = vld1q_u8(x + b * 32 + 16);
++#if !defined(__ARM_FEATURE_DOTPROD)
++            int16x8_t acc16[4];
++            for (int c = 0; c < 4; c++) {
++                acc16[c] = vdupq_n_s16(0);
++            }
++#endif
++            // One 32-value segment: shift picks the code field,
++            // OFF is the segment's first position in the block.
++#if defined(__ARM_FEATURE_DOTPROD)
++#define GGML_I2S_NEON_KC(SHIFT, OFF, C) do { \
++                if (col + (C) < nrc) { \
++                    const int8x16_t w0 = vreinterpretq_s8_u8(vandq_u8(vshlq_u8(p0, vdupq_n_s8(-(SHIFT))), mask)); \
++                    const int8x16_t w1 = vreinterpretq_s8_u8(vandq_u8(vshlq_u8(p1, vdupq_n_s8(-(SHIFT))), mask)); \
++                    acc[C] = vdotq_s32(acc[C], w0, vld1q_s8(yc[C] + b * 128 + OFF)); \
++                    acc[C] = vdotq_s32(acc[C], w1, vld1q_s8(yc[C] + b * 128 + OFF + 16)); \
++                } \
++            } while (0)
+ #else
+-    // Scalar fallback
++#define GGML_I2S_NEON_KC(SHIFT, OFF, C) do { \
++                if (col + (C) < nrc) { \
++                    const int8x16_t w0 = vreinterpretq_s8_u8(vandq_u8(vshlq_u8(p0, vdupq_n_s8(-(SHIFT))), mask)); \
++                    const int8x16_t w1 = vreinterpretq_s8_u8(vandq_u8(vshlq_u8(p1, vdupq_n_s8(-(SHIFT))), mask)); \
++                    const int8x16_t y0 = vld1q_s8(yc[C] + b * 128 + OFF); \
++                    const int8x16_t y1 = vld1q_s8(yc[C] + b * 128 + OFF + 16); \
++                    acc16[C] = vmlal_s8(acc16[C], vget_low_s8(w0), vget_low_s8(y0)); \
++                    acc16[C] = vmlal_high_s8(acc16[C], w0, y0); \
++                    acc16[C] = vmlal_s8(acc16[C], vget_low_s8(w1), vget_low_s8(y1)); \
++                    acc16[C] = vmlal_high_s8(acc16[C], w1, y1); \
++                } \
++            } while (0)
++#endif
++#define GGML_I2S_NEON_K(SHIFT, OFF) do { \
++                GGML_I2S_NEON_KC(SHIFT, OFF, 0); \
++                GGML_I2S_NEON_KC(SHIFT, OFF, 1); \
++                GGML_I2S_NEON_KC(SHIFT, OFF, 2); \
++                GGML_I2S_NEON_KC(SHIFT, OFF, 3); \
++            } while (0)
++            GGML_I2S_NEON_K(6, 0);
++            GGML_I2S_NEON_K(4, 32);
++            GGML_I2S_NEON_K(2, 64);
++            GGML_I2S_NEON_K(0, 96);
++#undef GGML_I2S_NEON_K
++#undef GGML_I2S_NEON_KC
++#if !defined(__ARM_FEATURE_DOTPROD)
++            // int16 lanes hold 8 products per block, each
++            // |code*y| <= 256, far from overflow; widen per block.
++            for (int c = 0; c < 4; c++) {
++                acc[c] = vaddq_s32(acc[c],
++                    vaddq_s32(vmovl_s16(vget_low_s16(acc16[c])),
++                              vmovl_high_s16(acc16[c])));
++            }
++#endif
++        }
++        for (int c = 0; c < 4 && col + c < nrc; c++) {
++            int32_t sum = vaddlvq_s32(acc[c]);
++            // No tail: n % 128 == 0 is asserted above.
++            for (int i = nb * 128; i < n; i++) {
++                const int pos = i - nb * 128;
++                const int code = (x[nb * 32 + (pos % 32)] >> (6 - 2 * (pos / 32))) & 0x03;
++                sum += code * yc[c][i];
++            }
++            s[(col + c) * bs] = (float)sum;
++        }
++    }
++#else
++    // Scalar fallback: same ACT_PARALLEL semantics and raw-code
++    // interleaved layout as the NEON path above.
+     const uint8_t * x = (const uint8_t *)vx;
+     const int8_t * y  = (const int8_t *)vy;
+-    static const int map2bit[4] = { -1, 0, 1, 0 };
+-    for (int row = 0; row < nrc; row++) {
++    for (int col = 0; col < nrc; col++) {
++        const int8_t * yc = y + (size_t)col * by;
+         int32_t sum = 0;
+         for (int i = 0; i < n; i++) {
+-            int byte_idx = i / 4;
+-            int bit_pos = 6 - 2 * (i % 4);
+-            int w = map2bit[(x[row * (n/4) + byte_idx] >> bit_pos) & 0x03];
+-            sum += w * y[i];
++            const int pos = i % 128;
++            const int code = (x[(i / 128) * 32 + (pos % 32)] >> (6 - 2 * (pos / 32))) & 0x03;
++            sum += code * yc[i];
+         }
+-        s[row] = (float)sum;
++        s[col * bs] = (float)sum;
+     }
+ #endif
+ }
 diff --git a/ggml/src/ggml-cpu/quants.h b/ggml/src/ggml-cpu/quants.h
 index d4bc87a..78eddb0 100644
 --- a/ggml/src/ggml-cpu/quants.h
@@ -997,10 +1151,23 @@ index 5a43edd..b3bfca1 100644
  
  
 diff --git a/src/models/qwen3.cpp b/src/models/qwen3.cpp
-index d271b55..2286a5c 100644
+index d271b55..952e49e 100644
 --- a/src/models/qwen3.cpp
 +++ b/src/models/qwen3.cpp
-@@ -24,6 +24,8 @@ void llama_model_qwen3::load_arch_tensors(llama_model_loader &) {
+@@ -16,6 +16,12 @@ void llama_model_qwen3::load_arch_tensors(llama_model_loader &) {
+     LLAMA_LOAD_LOCALS;
+ 
+     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
++    // SDT embedding with row_bias would silently lose beta in
++    // get_rows (and in a tied head). Fail closed instead; the
++    // builder writes vocab6 embeddings, which have no bias.
++    if (create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight.row_bias"), {n_vocab}, TENSOR_NOT_REQUIRED) != nullptr) {
++        throw std::runtime_error("SDT token_embd row_bias is not supported (use vocab6 embedding)");
++    }
+ 
+     // output
+     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+@@ -24,6 +30,8 @@ void llama_model_qwen3::load_arch_tensors(llama_model_loader &) {
      if (output == NULL) {
          output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
      }
@@ -1009,7 +1176,7 @@ index d271b55..2286a5c 100644
  
      // output rerank head
      cls_out = create_tensor(tn(LLM_TENSOR_CLS_OUT, "weight"), {n_embd, hparams.n_cls_out}, TENSOR_NOT_REQUIRED);
-@@ -36,6 +38,12 @@ void llama_model_qwen3::load_arch_tensors(llama_model_loader &) {
+@@ -36,6 +44,12 @@ void llama_model_qwen3::load_arch_tensors(llama_model_loader &) {
          create_tensor_qkv(layer, i, n_embd, n_embd_head_k * n_head, n_embd_gqa, n_embd_gqa, 0);
          layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_k * n_head, n_embd}, 0);
  
@@ -1022,7 +1189,7 @@ index d271b55..2286a5c 100644
          layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), {n_embd_head_k}, 0);
          layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {n_embd_head_k}, 0);
  
-@@ -44,6 +52,11 @@ void llama_model_qwen3::load_arch_tensors(llama_model_loader &) {
+@@ -44,6 +58,11 @@ void llama_model_qwen3::load_arch_tensors(llama_model_loader &) {
          layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, 0);
          layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);
  
@@ -1034,7 +1201,7 @@ index d271b55..2286a5c 100644
          // BitNet per-projection input norms (optional)
          layer.attn_q_norm_in   = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM_IN,   "weight", i), {n_embd}, TENSOR_NOT_REQUIRED);
          layer.attn_k_norm_in   = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM_IN,   "weight", i), {n_embd}, TENSOR_NOT_REQUIRED);
-@@ -109,15 +122,15 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
+@@ -109,15 +128,15 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
              }
  
              // compute Q and K and RoPE them
@@ -1053,7 +1220,7 @@ index d271b55..2286a5c 100644
              cb(Vcur, "Vcur_raw", il);
              Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
  
-@@ -154,6 +167,16 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
+@@ -154,6 +173,16 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
  
                  cur = build_lora_mm(model.layers[il].wo, cur);
                  cb(cur, "attn_o_out", il);
@@ -1070,7 +1237,7 @@ index d271b55..2286a5c 100644
              } else {
                  cur = build_attn(inp_attn,
                          model.layers[il].wo, model.layers[il].wo_b, model.layers[il].wo_s,
-@@ -208,6 +231,21 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
+@@ -208,6 +237,21 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
  
              cur = build_lora_mm(model.layers[il].ffn_down, cur);
              cb(cur, "ffn_down", il);
@@ -1092,7 +1259,7 @@ index d271b55..2286a5c 100644
          } else {
              cur = build_ffn(cur,
                      model.layers[il].ffn_up,   NULL, model.layers[il].ffn_up_s,
-@@ -236,7 +274,7 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
+@@ -236,7 +280,7 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
      res->t_embd = cur;
  
      // lm_head
@@ -1103,10 +1270,10 @@ index d271b55..2286a5c 100644
      res->t_logits = cur;
 diff --git a/src/sdt-convert.cpp b/src/sdt-convert.cpp
 new file mode 100644
-index 0000000..434a85d
+index 0000000..49422c8
 --- /dev/null
 +++ b/src/sdt-convert.cpp
-@@ -0,0 +1,687 @@
+@@ -0,0 +1,691 @@
 +// SDT GGUF conversion: experimental SDT files (type ids 1000/1001/1002,
 +// sectioned blobs) -> ggml-native GGUF (types 43/44/45, per-block
 +// layout, separate .row_bias tensors for T1/T2; vocab6 has none).
@@ -1201,7 +1368,8 @@ index 0000000..434a85d
 +    }
 +    // Skip one metadata value of the given GGUF type. Returns false on
 +    // unknown type or truncation.
-+    bool skip_value(uint32_t type) {
++    bool skip_value(uint32_t type, int depth = 0) {
++        if (depth > 8) return false; // crafted nested arrays
 +        uint8_t buf[8];
 +        switch (type) {
 +            case 0: case 1: case 7: return bytes(buf, 1);
@@ -1217,7 +1385,7 @@ index 0000000..434a85d
 +                uint64_t len = 0;
 +                if (!u32(elem) || !u64(len) || len > (1u << 24)) return false;
 +                for (uint64_t i = 0; i < len; ++i) {
-+                    if (!skip_value(elem)) return false;
++                    if (!skip_value(elem, depth + 1)) return false;
 +                }
 +                return true;
 +            }
@@ -1269,6 +1437,17 @@ index 0000000..434a85d
 +    throw std::runtime_error("SDT convert: " + msg);
 +}
 +
++// Checked size arithmetic (bug hunt 2026-12-25): crafted dims must
++// not wrap the bounds checks to zero.
++uint64_t mul64(uint64_t a, uint64_t b, const char * what) {
++    if (a != 0 && b > UINT64_MAX / a) fail(std::string("size overflow in ") + what);
++    return a * b;
++}
++uint64_t add64(uint64_t a, uint64_t b, const char * what) {
++    if (b > UINT64_MAX - a) fail(std::string("size overflow in ") + what);
++    return a + b;
++}
++
 +// Unpack v1 2-bit codes (4 per byte, value 3 invalid).
 +bool unpack_bit2(const uint8_t * in, size_t n_codes, int8_t * out) {
 +    for (size_t i = 0; i < n_codes; ++i) {
@@ -1307,27 +1486,6 @@ index 0000000..434a85d
 +}
 +
 +// Pack int8 codes (in {-1,0,1}) as trit bytes, 26 per 128 codes.
-+// Same block rule as unpack_trit: the last group of each 128-code
-+// block holds 3 codes.
-+void pack_trit(const int8_t * in, size_t n_codes, uint8_t * out) {
-+    size_t done = 0;
-+    size_t o = 0;
-+    while (done < n_codes) {
-+        size_t group = 128 - (done % 128);
-+        if (group > 5) group = 5;
-+        if (group > n_codes - done) group = n_codes - done;
-+        uint32_t b = 0;
-+        for (size_t j = 0; j < group; ++j) {
-+            b = b * 3 + (uint32_t) (in[done + j] + 1);
-+        }
-+        out[o++] = (uint8_t) b;
-+        done += group;
-+    }
-+}
-+
-+// Unpack one vocab6 group (96 bytes, 128 symmetric 6-bit codes in
-+// [-31, 31], LSB-first stream) into int8 codes for the canonical
-+// block. Returns false on the invalid -32 pattern.
 +// Canonical block packing: 2-bit fields, code+1, low field first.
 +void pack_bit2(const int8_t * in, size_t n_codes, uint8_t * out) {
 +    for (size_t i = 0; i < n_codes / 4; ++i) {
@@ -1399,25 +1557,36 @@ index 0000000..434a85d
 +
 +    Parsed p;
 +    bool have_version = false, have_group = false;
++    bool have_alignment = false, have_cols = false;
 +    for (uint64_t i = 0; i < kv_count; ++i) {
 +        const size_t start = r.pos;
 +        std::string key;
 +        if (!r.str(key)) fail("truncated metadata key");
 +        uint32_t type = 0;
 +        if (!r.u32(type)) fail("truncated metadata type");
-+        if (key == "sdt.format_version" && type == 4) {
++        if (key == "sdt.format_version") {
++            if (type != 4) fail("sdt.format_version must be u32");
++            if (have_version) fail("duplicate sdt.format_version");
 +            if (!r.u32(p.format_version)) fail("truncated metadata value");
 +            have_version = true;
-+        } else if (key == "sdt.group_size" && type == 4) {
++        } else if (key == "sdt.group_size") {
++            if (type != 4) fail("sdt.group_size must be u32");
++            if (have_group) fail("duplicate sdt.group_size");
 +            uint32_t g = 0;
 +            if (!r.u32(g)) fail("truncated metadata value");
 +            if (g != (uint32_t) kGroupSize) {
 +                fail("unsupported sdt.group_size (want 128)");
 +            }
 +            have_group = true;
-+        } else if (key == "general.alignment" && type == 4) {
++        } else if (key == "general.alignment") {
++            if (type != 4) fail("general.alignment must be u32");
++            if (have_alignment) fail("duplicate general.alignment");
 +            if (!r.u32(p.alignment)) fail("truncated metadata value");
-+        } else if (key == "sdt.cols" && type == 9) {
++            have_alignment = true;
++        } else if (key == "sdt.cols") {
++            if (type != 9) fail("sdt.cols must be an array");
++            if (have_cols) fail("duplicate sdt.cols");
++            have_cols = true;
 +            uint32_t elem = 0;
 +            uint64_t len = 0;
 +            if (!r.u32(elem) || !r.u64(len)) fail("truncated sdt.cols");
@@ -1445,7 +1614,7 @@ index 0000000..434a85d
 +        p.format_version != 3) {
 +        fail("unsupported sdt.format_version");
 +    }
-+    if (p.alignment == 0 || p.alignment > 4096 ||
++    if (p.alignment < 4 || p.alignment > 4096 ||
 +        (p.alignment & (p.alignment - 1)) != 0) {
 +        fail("bad general.alignment");
 +    }
@@ -1558,15 +1727,15 @@ index 0000000..434a85d
 +            std::vector<uint64_t> dims;
 +            for (uint32_t d = 0; d < info.n_dims; ++d) {
 +                if (info.ne[d] == 0) fail("bad tensor shape for " + info.name);
-+                n_elems *= info.ne[d];
++                n_elems = mul64(n_elems, info.ne[d], "passthrough tensor");
 +                dims.push_back(info.ne[d]);
 +            }
 +            if (!p.cols.empty() && p.cols[ti] != info.ne[0]) {
 +                fail("bad sdt.cols entry for passthrough tensor " + info.name);
 +            }
-+            const uint64_t file_off = p.data_start + info.offset;
-+            const uint64_t n_bytes = n_elems * elem_size;
-+            if (file_off + n_bytes > data.size()) {
++            const uint64_t file_off = add64(p.data_start, info.offset, "tensor offset");
++            const uint64_t n_bytes = mul64(n_elems, elem_size, "passthrough tensor");
++            if (file_off > data.size() || n_bytes > data.size() - file_off) {
 +                fail("tensor data outside file for " + info.name);
 +            }
 +            tensors.push_back({info.name, dims, info.type,
@@ -1589,10 +1758,11 @@ index 0000000..434a85d
 +            const uint64_t rows = info.ne1();
 +            const uint64_t cols_padded = info.ne0();
 +            const uint64_t groups = cols_padded / kGroupSize;
-+            const uint64_t code_bytes = rows * groups * kV6BytesPerGroup;
-+            const uint64_t expect = code_bytes + rows * groups * 2;
-+            const uint64_t file_off = p.data_start + info.offset;
-+            if (file_off + expect > data.size()) {
++            const uint64_t n_blocks = mul64(rows, groups, "vocab6 tensor");
++            const uint64_t code_bytes = mul64(n_blocks, kV6BytesPerGroup, "vocab6 tensor");
++            const uint64_t expect = add64(code_bytes, mul64(n_blocks, 2, "vocab6 tensor"), "vocab6 tensor");
++            const uint64_t file_off = add64(p.data_start, info.offset, "tensor offset");
++            if (file_off > data.size() || expect > data.size() - file_off) {
 +                fail("tensor data outside file for " + info.name);
 +            }
 +            if (!p.cols.empty()) {
@@ -1607,7 +1777,7 @@ index 0000000..434a85d
 +                (const uint16_t *) (blob + code_bytes);
 +            Converted c;
 +            const size_t block_size = kGroupSize + 2;
-+            c.blocks.resize((size_t) (rows * groups * block_size));
++            c.blocks.resize((size_t) mul64(n_blocks, block_size, "vocab6 tensor"));
 +            for (uint64_t o = 0; o < rows; ++o) {
 +                for (uint64_t g = 0; g < groups; ++g) {
 +                    const size_t idx = (size_t) (o * groups + g);
@@ -1640,18 +1810,19 @@ index 0000000..434a85d
 +        const uint64_t rows = info.ne1();
 +        const uint64_t cols_padded = info.ne0();
 +        const uint64_t groups = cols_padded / kGroupSize;
-+        const uint64_t n_codes = rows * cols_padded;
++        const uint64_t n_codes = mul64(rows, cols_padded, "sdt tensor");
++        const uint64_t n_blocks = mul64(rows, groups, "sdt tensor");
 +        const uint64_t code_bytes =
 +            p.format_version == 1
 +                ? n_codes / 4
-+                : (n_codes / kGroupSize) * kTritBytesPerGroup;
++                : mul64(n_blocks, kTritBytesPerGroup, "sdt tensor");
 +        uint64_t expect = code_bytes;
-+        if (is_t2) expect += code_bytes;
-+        expect += rows * groups * 2;
-+        if (is_t2) expect += rows * groups * 2;
-+        expect += rows * 2;
-+        const uint64_t file_off = p.data_start + info.offset;
-+        if (file_off + expect > data.size()) {
++        if (is_t2) expect = add64(expect, code_bytes, "sdt tensor");
++        expect = add64(expect, mul64(n_blocks, 2, "sdt tensor"), "sdt tensor");
++        if (is_t2) expect = add64(expect, mul64(n_blocks, 2, "sdt tensor"), "sdt tensor");
++        expect = add64(expect, mul64(rows, 2, "sdt tensor"), "sdt tensor");
++        const uint64_t file_off = add64(p.data_start, info.offset, "tensor offset");
++        if (file_off > data.size() || expect > data.size() - file_off) {
 +            fail("tensor data outside file for " + info.name);
 +        }
 +        if (!p.cols.empty()) {
@@ -1700,7 +1871,7 @@ index 0000000..434a85d
 +            c.row_bias[(size_t) o] = b;
 +        }
 +        const size_t block_size = is_t2 ? 68 : 34;
-+        c.blocks.resize((size_t) (rows * groups * block_size));
++        c.blocks.resize((size_t) mul64(n_blocks, block_size, "sdt tensor"));
 +        for (uint64_t o = 0; o < rows; ++o) {
 +            for (uint64_t g = 0; g < groups; ++g) {
 +                const size_t idx = (size_t) (o * groups + g);

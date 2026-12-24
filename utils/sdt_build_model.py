@@ -32,6 +32,7 @@ Usage:
         --output tiny-sdt.gguf --npz tiny-sdt.npz
 """
 import argparse
+import hashlib
 import json
 import os
 import struct
@@ -113,12 +114,23 @@ class LazyWeights:
                 (hlen,) = struct.unpack("<Q", head)
                 header = json.loads(f.read(hlen).decode("utf-8"))
             base = 8 + hlen
+            fsize = os.path.getsize(path)
             for name, info in header.items():
                 if name == "__metadata__":
                     continue
+                if name in self._entries:
+                    raise BuildError(f"duplicate tensor {name} in shards")
                 start, end = info["data_offsets"]
-                self._entries[name] = (path, base, info["dtype"],
-                                       info["shape"], start, end)
+                dtype, shape = info["dtype"], info["shape"]
+                if dtype != "BF16" and dtype not in _DTYPES:
+                    raise BuildError(f"{path}: unsupported dtype {dtype} for {name}")
+                itemsize = 2 if dtype in ("BF16", "F16") else _DTYPES[dtype][1]
+                n = 1
+                for d in shape:
+                    n *= d
+                if start < 0 or end < start or base + end > fsize or end - start != n * itemsize:
+                    raise BuildError(f"{path}: bad data_offsets for {name}")
+                self._entries[name] = (path, base, dtype, shape, start, end)
 
     def __contains__(self, name):
         return name in self._entries
@@ -193,6 +205,12 @@ def load_checkpoint(model_dir):
         with open(index) as f:
             weight_map = json.load(f)["weight_map"]
         shards = sorted(set(weight_map.values()))
+        weights = LazyWeights(model_dir, shards)
+        missing = sorted(set(weight_map) - set(weights._entries))
+        extra = sorted(set(weights._entries) - set(weight_map))
+        if missing or extra:
+            raise BuildError(f"safetensors index mismatch: missing={missing[:5]} extra={extra[:5]}")
+        return config, weights
     elif os.path.exists(single):
         shards = ["model.safetensors"]
     else:
@@ -217,7 +235,10 @@ def _quantize_t2_rows(W):
     if I_pad != I:
         W = np.pad(W, ((0, 0), (0, I_pad - I)))
     beta = W[:, :I].mean(axis=1).astype(np.float32)
-    X = (W - beta[:, None]).reshape(O, G, GROUP_SIZE)
+    X2 = W - beta[:, None]
+    if I_pad != I:
+        X2[:, I:] = 0.0  # pad columns are not data, keep residual zero
+    X = X2.reshape(O, G, GROUP_SIZE)
     absmean = np.abs(X).mean(axis=2)              # [O, G]
     absmax = np.abs(X).max(axis=2)
     # Candidate alpha1 multipliers on absmean (ternary levels are
@@ -463,10 +484,22 @@ def build_qwen3(config, weights, model_dir, model_name,
             raise BuildError(f"checkpoint is missing {name}")
         return weights[name]
 
+    # Spool fingerprint (bug hunt 2026-12-25): resume must never
+    # reuse blobs from a different checkpoint or grid setting.
+    _fp = hashlib.sha256()
+    _fp.update(os.path.abspath(model_dir).encode())
+    _fp.update(json.dumps(config, sort_keys=True).encode())
+    _fp.update(b"fast" if os.environ.get("SDT_FAST_GRID") else b"full")
+    if hasattr(weights, "_entries"):
+        for _path in sorted({e[0] for e in weights._entries.values()}):
+            _st = os.stat(_path)
+            _fp.update(f"{_path}:{_st.st_size}:{_st.st_mtime_ns}".encode())
+    spool_tag = _fp.hexdigest()[:12]
+
     def spool_path(key):
         safe = "".join(c if c.isalnum() or c in "._-" else "_"
                        for c in key)
-        return os.path.join(spool_dir, ".sdt-spool-" + safe)
+        return os.path.join(spool_dir, f".sdt-spool-{spool_tag}-" + safe)
 
     def spool(blob, key):
         """Write blob to a deterministic spool file (tmp + rename so
@@ -495,9 +528,17 @@ def build_qwen3(config, weights, model_dir, model_name,
     def blob_len(blob):
         return blob[2] if isinstance(blob, tuple) else len(blob)
 
-    def add_t2(name, src):
+    def check_shape(src, expect):
+        if expect is None:
+            return
+        got = tuple(weights.shape(src)) if hasattr(weights, "shape") else tuple(need(src).shape)
+        if got != tuple(expect):
+            raise BuildError(f"{src}: shape {got} != config {tuple(expect)}")
+
+    def add_t2(name, src, expect=None):
         if src not in weights:
             raise BuildError(f"checkpoint is missing {src}")
+        check_shape(src, expect)
         O_r, I_r = (weights.shape(src) if hasattr(weights, "shape")
                     else need(src).shape)
         G_r = (I_r + GROUP_SIZE - 1) // GROUP_SIZE
@@ -538,9 +579,10 @@ def build_qwen3(config, weights, model_dir, model_name,
         stats["body_params"] += O * I
         stats["body_bits"] += blob_len(blob) * 8
 
-    def add_v6(name, src):
+    def add_v6(name, src, expect=None):
         if src not in weights:
             raise BuildError(f"checkpoint is missing {src}")
+        check_shape(src, expect)
         O_r, I_r = (weights.shape(src) if hasattr(weights, "shape")
                     else need(src).shape)
         G_r = (I_r + GROUP_SIZE - 1) // GROUP_SIZE
@@ -575,7 +617,9 @@ def build_qwen3(config, weights, model_dir, model_name,
         stats["vocab_params"] += O * I
         stats["vocab_bits"] += blob_len(blob) * 8
 
-    def add_f32(name, arr):
+    def add_f32(name, arr, expect=None):
+        if expect is not None and tuple(arr.shape) != tuple(expect):
+            raise BuildError(f"{name}: shape {arr.shape} != config {tuple(expect)}")
         arr = np.ascontiguousarray(arr, dtype=np.float32)
         tensors.append((name, GGML_F32, list(reversed(arr.shape)),
                         arr.tobytes(order="C")))
@@ -586,31 +630,33 @@ def build_qwen3(config, weights, model_dir, model_name,
     n_vocab = (weights.shape("model.embed_tokens.weight")[0]
                if hasattr(weights, "shape")
                else need("model.embed_tokens.weight").shape[0])
-    add_v6("token_embd.weight", "model.embed_tokens.weight")
-    add_f32("output_norm.weight", need("model.norm.weight"))
-    if not tied and "lm_head.weight" in weights:
-        add_v6("output.weight", "lm_head.weight")
+    add_v6("token_embd.weight", "model.embed_tokens.weight", (n_vocab, n_embd))
+    add_f32("output_norm.weight", need("model.norm.weight"), (n_embd,))
+    if not tied:
+        if "lm_head.weight" not in weights:
+            raise BuildError("untied model is missing lm_head.weight")
+        add_v6("output.weight", "lm_head.weight", (n_vocab, n_embd))
     # Tied: no output.weight; llama.cpp duplicates token_embd (vocab6
     # vec_dot serves the head). output_sdt_b stays absent.
 
     for il in range(n_layer):
         p = f"model.layers.{il}."
         q = f"blk.{il}."
-        add_f32(q + "attn_norm.weight", need(p + "input_layernorm.weight"))
+        add_f32(q + "attn_norm.weight", need(p + "input_layernorm.weight"), (n_embd,))
         if p + "self_attn.q_norm.weight" in weights:
             add_f32(q + "attn_q_norm.weight",
-                    weights[p + "self_attn.q_norm.weight"])
+                    weights[p + "self_attn.q_norm.weight"], (head_dim,))
             add_f32(q + "attn_k_norm.weight",
-                    weights[p + "self_attn.k_norm.weight"])
+                    weights[p + "self_attn.k_norm.weight"], (head_dim,))
         add_f32(q + "ffn_norm.weight",
-                need(p + "post_attention_layernorm.weight"))
-        add_t2(q + "attn_q.weight", p + "self_attn.q_proj.weight")
-        add_t2(q + "attn_k.weight", p + "self_attn.k_proj.weight")
-        add_t2(q + "attn_v.weight", p + "self_attn.v_proj.weight")
-        add_t2(q + "attn_output.weight", p + "self_attn.o_proj.weight")
-        add_t2(q + "ffn_gate.weight", p + "mlp.gate_proj.weight")
-        add_t2(q + "ffn_up.weight", p + "mlp.up_proj.weight")
-        add_t2(q + "ffn_down.weight", p + "mlp.down_proj.weight")
+                need(p + "post_attention_layernorm.weight"), (n_embd,))
+        add_t2(q + "attn_q.weight", p + "self_attn.q_proj.weight", (n_head * head_dim, n_embd))
+        add_t2(q + "attn_k.weight", p + "self_attn.k_proj.weight", (n_head_kv * head_dim, n_embd))
+        add_t2(q + "attn_v.weight", p + "self_attn.v_proj.weight", (n_head_kv * head_dim, n_embd))
+        add_t2(q + "attn_output.weight", p + "self_attn.o_proj.weight", (n_embd, n_head * head_dim))
+        add_t2(q + "ffn_gate.weight", p + "mlp.gate_proj.weight", (n_ff, n_embd))
+        add_t2(q + "ffn_up.weight", p + "mlp.up_proj.weight", (n_ff, n_embd))
+        add_t2(q + "ffn_down.weight", p + "mlp.down_proj.weight", (n_embd, n_ff))
 
     cols_list = [t[2][0] for t in tensors]
     metadata = [

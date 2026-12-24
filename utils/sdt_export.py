@@ -36,6 +36,7 @@ reconstruction error, and verifies the written file by reading it back.
 
 import argparse
 import json
+import os
 import math
 import struct
 import sys
@@ -184,6 +185,8 @@ def _validate_layer(name, bank):
         raise ExportError(
             f"{name}: alpha1 shape {alpha1.shape} != ({out_f}, {n_groups})")
     alpha1 = alpha1.astype(np.float32)
+    if not np.isfinite(alpha1).all():
+        raise ExportError(f"{name}: alpha1 has NaN/Inf")
     if (alpha1 < 0).any():
         raise ExportError(f"{name}: alpha1 < 0")
     zero_a1 = alpha1 == 0
@@ -191,6 +194,8 @@ def _validate_layer(name, bank):
     row_bias = bank["row_bias"]
     if row_bias.shape != (out_f,):
         raise ExportError(f"{name}: row_bias shape {row_bias.shape} != ({out_f},)")
+    if not np.isfinite(row_bias.astype(np.float32)).all():
+        raise ExportError(f"{name}: row_bias has NaN/Inf")
 
     has_t2 = "code2" in bank or "alpha2" in bank
     if has_t2:
@@ -205,6 +210,8 @@ def _validate_layer(name, bank):
         if alpha2.shape != (out_f, n_groups):
             raise ExportError(
                 f"{name}: alpha2 shape {alpha2.shape} != ({out_f}, {n_groups})")
+        if not np.isfinite(alpha2).all():
+            raise ExportError(f"{name}: alpha2 has NaN/Inf")
         if (alpha2 < 0).any():
             raise ExportError(f"{name}: alpha2 < 0")
         if (zero_a1 & (alpha2 != 0)).any():
@@ -520,6 +527,10 @@ def main(argv=None):
     if report["max_fp16_recon_error"] > 1e-3:
         print(f"ERROR: fp16 recon error {report['max_fp16_recon_error']:.2e} "
               f"> 1e-3; refusing to trust this file", file=sys.stderr)
+        try:
+            os.unlink(args.output)
+        except OSError:
+            pass
         return 1
     print(json.dumps(report, indent=2))
     return 0
