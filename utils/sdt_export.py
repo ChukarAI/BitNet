@@ -403,7 +403,7 @@ MT_ARRAY = 9
 
 
 def export_banks(banks, layers, output_path, model_name, source,
-                 granularity="matrix", tied=False, packing="trit"):
+                 granularity="matrix", tied=False, packing="trit", tied9=False):
     """banks: {layer_name: dict of arrays}; layers: ordered names.
 
     tied: lock every T2 layer's alpha2 to alpha1/3 (uniform 9-level
@@ -556,6 +556,7 @@ def export_banks(banks, layers, output_path, model_name, source,
         ("sdt.format_version", MT_UINT32, _u32(format_version)),
         ("sdt.group_size", MT_UINT32, _u32(GROUP_SIZE)),
         ("sdt.packing", MT_STRING, _s(packing)),
+        ("sdt.tied9", MT_UINT32, _u32(1 if tied9 else 0)),
         ("sdt.t2_ratio", MT_FLOAT32, _f32(t2_ratio)),
         ("sdt.granularity", MT_STRING, _s(granularity)),
         ("sdt.source", MT_STRING, _s(source)),

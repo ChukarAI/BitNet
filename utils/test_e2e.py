@@ -156,7 +156,7 @@ class TinyRef:
         for key in z.files:
             if key.startswith("F32:"):
                 self.f32[key[4:]] = z[key].astype(np.float64)
-            elif key != "__config__":
+            elif key not in ("__config__", "__tied9__"):
                 name, field = key.rsplit(".", 1)
                 self.banks.setdefault(name, {})[field] = z[key]
         self.W = {n: dequant(b) for n, b in self.banks.items()}
@@ -164,6 +164,17 @@ class TinyRef:
                          if "row_bias" in b
                          else np.zeros(self.W[n].shape[0]))
                      for n, b in self.banks.items()}
+        if int(z["__tied9__"][0]) if "__tied9__" in z else False:
+            for n, b in self.banks.items():
+                if "code2" in b:
+                    a1 = b["alpha1"].astype(np.float64)
+                    a2 = b["alpha2"].astype(np.float64)
+                    r3 = np.where(a1 == 0, 0.0, 3.0 * a2 / np.where(a1 == 0, 1, a1))
+                    c = np.clip(np.round(3.0 * b["code1"] +
+                                np.repeat(r3, 128, axis=1)[:, :b["code1"].shape[1]] * b["code2"]),
+                                -4, 4)
+                    sc = (a1 / 3.0).astype(np.float16).astype(np.float64)
+                    self.W[n] = c * np.repeat(sc, 128, axis=1)[:, :c.shape[1]]
         self.corr = {}
         for n, b in self.banks.items():
             if "rco_idx" in b:
@@ -254,7 +265,7 @@ def main():
     # Two fixtures: default (F32 embedding, SDT head) and vocab6
     # (embedding + head as vocab6, Stage 6 operating point).
     for tag, maker_args in (("default", []), ("vocab6", ["--vocab6"]),
-                            ("v4", ["--v4"])):
+                            ("v4", ["--v4"]), ("tied9", ["--tied9"])):
         model = os.path.join(tmp, f"tiny-qwen3-sdt-{tag}.gguf")
         npz_path = os.path.join(tmp, f"tiny-qwen3-sdt-{tag}.npz")
         r = run([sys.executable, MAKER, "--output", model,
