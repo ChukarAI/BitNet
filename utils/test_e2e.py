@@ -156,7 +156,7 @@ class TinyRef:
         for key in z.files:
             if key.startswith("F32:"):
                 self.f32[key[4:]] = z[key].astype(np.float64)
-            elif key not in ("__config__", "__tied9__"):
+            elif key not in ("__config__", "__tied9__", "__head_i4__"):
                 name, field = key.rsplit(".", 1)
                 self.banks.setdefault(name, {})[field] = z[key]
         self.W = {n: dequant(b) for n, b in self.banks.items()}
@@ -175,6 +175,16 @@ class TinyRef:
                                 -4, 4)
                     sc = (a1 / 3.0).astype(np.float16).astype(np.float64)
                     self.W[n] = c * np.repeat(sc, 128, axis=1)[:, :c.shape[1]]
+        if int(z["__head_i4__"][0]) if "__head_i4__" in z else False:
+            b = self.banks["output.weight"]
+            d = b["v6scale"].astype(np.float64)
+            code4 = np.clip(np.floor((b["v6code"].astype(np.float64) + 31) * 15.0 / 62.0 + 0.5), 0, 15)
+            d32 = d.astype(np.float32)
+            s32 = d32 * np.float32(62.0) / np.float32(15.0)
+            scale4 = s32.astype(np.float16).astype(np.float64)
+            mn = (-np.float32(31.0) * d32 + np.float32(8.0) * s32).astype(np.float16).astype(np.float64)
+            self.W["output.weight"] = (code4 - 8) * np.repeat(scale4, 128, axis=1)[:, :code4.shape[1]] \
+                + np.repeat(mn, 128, axis=1)[:, :code4.shape[1]]
         self.corr = {}
         for n, b in self.banks.items():
             if "rco_idx" in b:
@@ -265,7 +275,8 @@ def main():
     # Two fixtures: default (F32 embedding, SDT head) and vocab6
     # (embedding + head as vocab6, Stage 6 operating point).
     for tag, maker_args in (("default", []), ("vocab6", ["--vocab6"]),
-                            ("v4", ["--v4"]), ("tied9", ["--tied9"])):
+                            ("v4", ["--v4"]), ("tied9", ["--tied9"]),
+                            ("head_i4", ["--head-i4"])):
         model = os.path.join(tmp, f"tiny-qwen3-sdt-{tag}.gguf")
         npz_path = os.path.join(tmp, f"tiny-qwen3-sdt-{tag}.npz")
         r = run([sys.executable, MAKER, "--output", model,
@@ -292,10 +303,13 @@ def main():
             ref_logits = ref.logits(tokens)[-1]
             got_logits = np.array(step["logits"], dtype=np.float64)
             err = float(np.abs(ref_logits - got_logits).max())
-            check(err < 1e-6,
+            # head_i4: INT4 min term goes through Q8_0 sums in the
+            # engine vs exact F32 sums in the reference, ~1e-3.
+            tol = 2e-3 if tag == "head_i4" else 1e-6
+            check(err < tol,
                   f"[{tag}] step {i} (tokens {tokens}): llama.cpp vs "
                   f"reference max err {err:.2e}")
-            if err >= 1e-6:
+            if err >= tol:
                 print(f"  ref argmax {int(ref_logits.argmax())} "
                       f"vs llama argmax {int(got_logits.argmax())}")
             if i < len(got["steps"]) - 1:
