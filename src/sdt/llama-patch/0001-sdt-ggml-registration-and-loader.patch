@@ -322,10 +322,10 @@ index a8e18c7..2fa2530 100644
  void ggml_compute_forward_mean(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_argmax(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cpu/quants.c b/ggml/src/ggml-cpu/quants.c
-index 603f51c..fa01abb 100644
+index 603f51c..52fff01 100644
 --- a/ggml/src/ggml-cpu/quants.c
 +++ b/ggml/src/ggml-cpu/quants.c
-@@ -207,7 +207,324 @@ void ggml_vec_dot_q4_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
+@@ -207,7 +207,320 @@ void ggml_vec_dot_q4_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
      *s = sumf;
  }
  
@@ -357,18 +357,15 @@ index 603f51c..fa01abb 100644
 +    const uint16x8_t w = vmovl_u8(vld1_u8(qs));
 +    const uint16x8_t m = vdupq_n_u16(3);
 +    const int16x8_t one = vdupq_n_s16(1);
++    // Canonical layout is pre-transposed (converter): digit
++    // vectors are already contiguous code chunks, no zip needed.
 +    int8x8_t c0 = vmovn_s16(vsubq_s16(vreinterpretq_s16_u16(vandq_u16(w, m)), one));
 +    int8x8_t c1 = vmovn_s16(vsubq_s16(vreinterpretq_s16_u16(vandq_u16(vshrq_n_u16(w, 2), m)), one));
 +    int8x8_t c2 = vmovn_s16(vsubq_s16(vreinterpretq_s16_u16(vandq_u16(vshrq_n_u16(w, 4), m)), one));
 +    int8x8_t c3 = vmovn_s16(vsubq_s16(vreinterpretq_s16_u16(vandq_u16(vshrq_n_u16(w, 6), m)), one));
-+    // transpose stride-4 digit vectors into contiguous code order
-+    int8x8x2_t x = vzip_s8(c0, c2);
-+    int8x8x2_t y = vzip_s8(c1, c3);
-+    int8x8x2_t lo = vzip_s8(x.val[0], y.val[0]);
-+    int8x8x2_t hi = vzip_s8(x.val[1], y.val[1]);
 +    int32x4_t acc = vdupq_n_s32(0);
-+    acc = ggml_vdotq_s32(acc, vcombine_s8(lo.val[0], lo.val[1]), vld1q_s8(q));
-+    acc = ggml_vdotq_s32(acc, vcombine_s8(hi.val[0], hi.val[1]), vld1q_s8(q + 16));
++    acc = ggml_vdotq_s32(acc, vcombine_s8(c0, c1), vld1q_s8(q));
++    acc = ggml_vdotq_s32(acc, vcombine_s8(c2, c3), vld1q_s8(q + 16));
 +    return acc;
 +}
 +static inline sdt_dot_t sdt_dot_i8_32(const int8_t * GGML_RESTRICT c,
@@ -401,7 +398,7 @@ index 603f51c..fa01abb 100644
 +                                         const int8_t * GGML_RESTRICT q) {
 +    int32_t sum = 0;
 +    for (int j = 0; j < 32; ++j) {
-+        const int code = (int) ((qs[j/4] >> (2*(j%4))) & 3) - 1;
++        const int code = (int) ((qs[j%8] >> (2*(j/8))) & 3) - 1;
 +        sum += code * (int32_t) q[j];
 +    }
 +    return sum;
@@ -541,10 +538,9 @@ index 603f51c..fa01abb 100644
 +    const uint8x16_t hi = vshrq_n_u8(p, 4);
 +    const int8x16_t c_lo = vsubq_s8(vreinterpretq_s8_u8(lo), vdupq_n_s8(8));
 +    const int8x16_t c_hi = vsubq_s8(vreinterpretq_s8_u8(hi), vdupq_n_s8(8));
-+    int8x16x2_t z = vzipq_s8(c_lo, c_hi);
 +    int32x4_t acc = vdupq_n_s32(0);
-+    acc = ggml_vdotq_s32(acc, z.val[0], vld1q_s8(q));
-+    acc = ggml_vdotq_s32(acc, z.val[1], vld1q_s8(q + 16));
++    acc = ggml_vdotq_s32(acc, c_lo, vld1q_s8(q));
++    acc = ggml_vdotq_s32(acc, c_hi, vld1q_s8(q + 16));
 +    return acc;
 +}
 +#else
@@ -553,7 +549,7 @@ index 603f51c..fa01abb 100644
 +                                         const int8_t * GGML_RESTRICT q) {
 +    int32_t sum = 0;
 +    for (int j = 0; j < 32; ++j) {
-+        const int code = (int) ((qs[j/2] >> (4*(j%2))) & 0xF) - 8;
++        const int code = (int) ((qs[j%16] >> (4*(j/16))) & 0xF) - 8;
 +        sum += code * (int32_t) q[j];
 +    }
 +    return sum;
@@ -651,7 +647,7 @@ index 603f51c..fa01abb 100644
  void ggml_vec_dot_q4_1_q8_1_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
      const int qk = QK8_1;
      const int nb = n / qk;
-@@ -1486,20 +1803,118 @@ static void ggml_vec_dot_i2_i8_s_1x1(int n, float * s, size_t bs, const void * v
+@@ -1486,20 +1799,118 @@ static void ggml_vec_dot_i2_i8_s_1x1(int n, float * s, size_t bs, const void * v
          int sumi = hsum_i32_8(accu);
          s[row] = (float)sumi;
      }
@@ -799,7 +795,7 @@ index d4bc87a..010c91a 100644
  void ggml_vec_dot_q5_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  void ggml_vec_dot_q5_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 diff --git a/ggml/src/ggml-quants.c b/ggml/src/ggml-quants.c
-index 08dd367..4a84568 100644
+index 08dd367..0d52478 100644
 --- a/ggml/src/ggml-quants.c
 +++ b/ggml/src/ggml-quants.c
 @@ -2411,6 +2411,145 @@ void dequantize_row_tq2_0(const block_tq2_0 * GGML_RESTRICT x, float * GGML_REST
@@ -840,7 +836,7 @@ index 08dd367..4a84568 100644
 +        const float a1 = GGML_FP16_TO_FP32(x[i].a1);
 +        int8_t codes[SDT_BLCK_SIZE];
 +        for (int j = 0; j < SDT_BLCK_SIZE; ++j) {
-+            codes[j] = (int8_t) ((x[i].qs[j/4] >> (2*(j%4))) & 3) - 1;
++            codes[j] = (int8_t) ((x[i].qs[(j/32)*8 + j%8] >> (2*((j%32)/8))) & 3) - 1;
 +        }
 +        for (int j = 0; j < SDT_BLCK_SIZE; ++j) {
 +            y[i*SDT_BLCK_SIZE + j] = a1 * (float) codes[j];
@@ -857,8 +853,8 @@ index 08dd367..4a84568 100644
 +        int8_t c1[SDT_BLCK_SIZE];
 +        int8_t c2[SDT_BLCK_SIZE];
 +        for (int j = 0; j < SDT_BLCK_SIZE; ++j) {
-+            c1[j] = (int8_t) ((x[i].qs1[j/4] >> (2*(j%4))) & 3) - 1;
-+            c2[j] = (int8_t) ((x[i].qs2[j/4] >> (2*(j%4))) & 3) - 1;
++            c1[j] = (int8_t) ((x[i].qs1[(j/32)*8 + j%8] >> (2*((j%32)/8))) & 3) - 1;
++            c2[j] = (int8_t) ((x[i].qs2[(j/32)*8 + j%8] >> (2*((j%32)/8))) & 3) - 1;
 +        }
 +        if (sdt_group_is_tied(a1, a2)) {
 +            const float s = a1 / 3.0f;
@@ -915,7 +911,7 @@ index 08dd367..4a84568 100644
 +        const float scale = GGML_FP16_TO_FP32(x[i].scale);
 +        const float mn = GGML_FP16_TO_FP32(x[i].min);
 +        for (int j = 0; j < SDT_BLCK_SIZE; ++j) {
-+            const int code = (int) ((x[i].qs[j/2] >> (4*(j%2))) & 0xF) - 8;
++            const int code = (int) ((x[i].qs[(j/32)*16 + j%16] >> (4*((j%32)/16))) & 0xF) - 8;
 +            y[i*SDT_BLCK_SIZE + j] = scale * (float) code + mn;
 +        }
 +    }
@@ -927,7 +923,7 @@ index 08dd367..4a84568 100644
 +    for (int64_t i = 0; i < nb; ++i) {
 +        const float scale = GGML_FP16_TO_FP32(x[i].scale);
 +        for (int j = 0; j < SDT_BLCK_SIZE; ++j) {
-+            const int code = (int) ((x[i].qs[j/2] >> (4*(j%2))) & 0xF) - 8;
++            const int code = (int) ((x[i].qs[(j/32)*16 + j%16] >> (4*((j%32)/16))) & 0xF) - 8;
 +            y[i*SDT_BLCK_SIZE + j] = scale * (float) code;
 +        }
 +    }
@@ -1748,10 +1744,10 @@ index d271b55..580a35d 100644
      res->t_logits = cur;
 diff --git a/src/sdt-convert.cpp b/src/sdt-convert.cpp
 new file mode 100644
-index 0000000..f368a4f
+index 0000000..2f06dd6
 --- /dev/null
 +++ b/src/sdt-convert.cpp
-@@ -0,0 +1,1032 @@
+@@ -0,0 +1,1050 @@
 +// SDT GGUF conversion: experimental SDT files (type ids 1000/1001/1002,
 +// sectioned blobs) -> ggml-native GGUF (types 43/44/45, per-block
 +// layout, separate .row_bias tensors for T1/T2; vocab6 has none).
@@ -1993,10 +1989,28 @@ index 0000000..f368a4f
 +
 +// Pack int8 codes (in {-1,0,1}) as trit bytes, 26 per 128 codes.
 +// Canonical block packing: 2-bit fields, code+1, low field first.
++// Canonical block layout is pre-transposed for NEON: chunk k
++// (8 bytes) holds codes k*32..k*32+31 with byte i carrying codes
++// i, i+8, i+16, i+24 of the chunk, so the four digit vectors are
++// already contiguous and vec_dot needs no zip transpose.
 +void pack_bit2(const int8_t * in, size_t n_codes, uint8_t * out) {
-+    for (size_t i = 0; i < n_codes / 4; ++i) {
-+        out[i] = (uint8_t) ((in[4*i] + 1) | ((in[4*i+1] + 1) << 2) |
-+                            ((in[4*i+2] + 1) << 4) | ((in[4*i+3] + 1) << 6));
++    for (size_t k = 0; k < n_codes / 32; ++k) {
++        for (int i = 0; i < 8; ++i) {
++            const int8_t * c = in + k*32 + i;
++            out[k*8 + i] = (uint8_t) ((c[0] + 1) | ((c[8] + 1) << 2) |
++                                      ((c[16] + 1) << 4) | ((c[24] + 1) << 6));
++        }
++    }
++}
++
++// Canonical nibble layout: chunk k (16 bytes) low nibbles are
++// codes k*32..k*32+15, high nibbles k*32+16..k*32+31.
++void pack_nibble_canon(const uint8_t * codes128, uint8_t * out) {
++    for (int k = 0; k < 4; ++k) {
++        for (int i = 0; i < 16; ++i) {
++            out[k*16 + i] = (uint8_t) (codes128[k*32 + i] |
++                                       (codes128[k*32 + 16 + i] << 4));
++        }
 +    }
 +}
 +
@@ -2370,7 +2384,11 @@ index 0000000..f368a4f
 +                }
 +                uint8_t * blk = c.blocks.data() + idx * block_size;
 +                if (is_i4) {
-+                    std::memcpy(blk, blob + idx * 64, 64);
++                    uint8_t codes[kGroupSize];
++                    for (int j = 0; j < kGroupSize; ++j) {
++                        codes[j] = (uint8_t) ((blob[idx*64 + j/2] >> (4*(j%2))) & 0xF);
++                    }
++                    pack_nibble_canon(codes, blk);
 +                    const float mn_shift = mn + 8.0f * scale;
 +                    const uint16_t mn16 = fp32_to_fp16(mn_shift);
 +                    std::memcpy(blk + 64, &scales[idx], 2);
@@ -2541,13 +2559,12 @@ index 0000000..f368a4f
 +                        fail("invalid vocab6 code for " + info.name);
 +                    }
 +                    if (head_i4) {
-+                        for (int j = 0; j < kGroupSize; j += 2) {
-+                            int lo = (int) std::lround((codes[j] + 31) * 15.0f / 62.0f);
-+                            int hi = (int) std::lround((codes[j+1] + 31) * 15.0f / 62.0f);
-+                            lo = lo < 0 ? 0 : lo > 15 ? 15 : lo;
-+                            hi = hi < 0 ? 0 : hi > 15 ? 15 : hi;
-+                            blk[j/2] = (uint8_t) (lo | (hi << 4));
++                        uint8_t code4[kGroupSize];
++                        for (int j = 0; j < kGroupSize; ++j) {
++                            int v = (int) std::lround((codes[j] + 31) * 15.0f / 62.0f);
++                            code4[j] = (uint8_t) (v < 0 ? 0 : v > 15 ? 15 : v);
 +                        }
++                        pack_nibble_canon(code4, blk);
 +                        const float scale4 = d * 62.0f / 15.0f;
 +                        const uint16_t sc = fp32_to_fp16(scale4);
 +                        const uint16_t mn = fp32_to_fp16(-31.0f * d + 8.0f * scale4);
@@ -2701,19 +2718,16 @@ index 0000000..f368a4f
 +                    const int8_t * c2 =
 +                        code2.data() + (size_t) (o * cols_padded + g * kGroupSize);
 +                    const float ratio = a1 == 0.0f ? 0.0f : a2 / a1;
++                    uint8_t code9[kGroupSize];
 +                    for (int j = 0; j < kGroupSize; ++j) {
 +                        float v = 3.0f * (float) c1[j] +
 +                                  3.0f * ratio * (float) c2[j];
 +                        int code = (int) std::lround(v);
 +                        if (code < -4) code = -4;
 +                        if (code > 4) code = 4;
-+                        const uint8_t nib = (uint8_t) (code + 8);
-+                        if (j % 2 == 0) {
-+                            blk[j / 2] = nib;
-+                        } else {
-+                            blk[j / 2] |= (uint8_t) (nib << 4);
-+                        }
++                        code9[j] = (uint8_t) (code + 8);
 +                    }
++                    pack_nibble_canon(code9, blk);
 +                    const uint16_t scale16 = fp32_to_fp16(a1 / 3.0f);
 +                    std::memcpy(blk + 64, &scale16, 2);
 +                    continue;
