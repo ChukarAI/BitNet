@@ -73,6 +73,18 @@ def dequant(bank):
         c = bank["v6code"].astype(np.float64)
         sc = bank["v6scale"].astype(np.float64)
         return c * np.repeat(sc, 128, axis=1)[:, :c.shape[1]]
+    for prefix in ("i4", "i8"):
+        if prefix + "code" in bank:
+            c = bank[prefix + "code"].astype(np.float64)
+            sc = bank[prefix + "scale"].astype(np.float64)
+            mn = bank[prefix + "min"].astype(np.float64)
+            # Converter shifts min to fp16(min + 8/128 * scale) and
+            # codes to signed; net weight = code*scale + mn up to
+            # the fp16 rounding of the shifted min.
+            shift = 8.0 if prefix == "i4" else 128.0
+            mn_shift = (mn + shift * sc).astype(np.float16).astype(np.float64)
+            return (c - shift) * np.repeat(sc, 128, axis=1)[:, :c.shape[1]] \
+                + np.repeat(mn_shift, 128, axis=1)[:, :c.shape[1]]
     c1 = bank["code1"].astype(np.float64)
     a1 = bank["alpha1"].astype(np.float64)
     O, I = c1.shape
@@ -108,11 +120,15 @@ def q8_0_roundtrip(x):
     return (qs.astype(np.float64) * d16).reshape(N, I)
 
 
-def sdt_linear(x, W, beta):
+def sdt_linear(x, W, beta, corr=None):
     # y[o] = sum_i W[o,i] x_q8[i] + beta[o] * sum_i x[i]
     # (scale part sees Q8_0-quantized activations; the bias term in
-    # build_sdt_mm uses the original F32 sum)
-    return q8_0_roundtrip(x) @ W.T + beta * x.sum(axis=1, keepdims=True)
+    # build_sdt_mm uses the original F32 sum; RCO corrections also
+    # use the original F32 input, matching ggml_sdt_rco)
+    y = q8_0_roundtrip(x) @ W.T + beta * x.sum(axis=1, keepdims=True)
+    if corr is not None:
+        y = y + x @ corr.T
+    return y
 
 
 def rope_neox(x, theta=10000.0):
@@ -148,6 +164,12 @@ class TinyRef:
                          if "row_bias" in b
                          else np.zeros(self.W[n].shape[0]))
                      for n, b in self.banks.items()}
+        self.corr = {}
+        for n, b in self.banks.items():
+            if "rco_idx" in b:
+                W = np.zeros_like(self.W[n])
+                W.reshape(-1)[b["rco_idx"]] = b["rco_val"].astype(np.float64)
+                self.corr[n] = W
         # Embedding: F32 tensor normally, vocab6 bank in the Stage-6
         # fixture (dequantized exactly as ggml get_rows does).
         self.embd = (self.W["token_embd.weight"]
@@ -161,7 +183,8 @@ class TinyRef:
             p = f"blk.{il}."
             h = rmsnorm(x, self.f32[p + "attn_norm.weight"])
             q = sdt_linear(h, self.W[p + "attn_q.weight"],
-                           self.beta[p + "attn_q.weight"])
+                           self.beta[p + "attn_q.weight"],
+                           self.corr.get(p + "attn_q.weight"))
             k = sdt_linear(h, self.W[p + "attn_k.weight"],
                            self.beta[p + "attn_k.weight"])
             v = sdt_linear(h, self.W[p + "attn_v.weight"],
@@ -230,7 +253,8 @@ def main():
 
     # Two fixtures: default (F32 embedding, SDT head) and vocab6
     # (embedding + head as vocab6, Stage 6 operating point).
-    for tag, maker_args in (("default", []), ("vocab6", ["--vocab6"])):
+    for tag, maker_args in (("default", []), ("vocab6", ["--vocab6"]),
+                            ("v4", ["--v4"])):
         model = os.path.join(tmp, f"tiny-qwen3-sdt-{tag}.gguf")
         npz_path = os.path.join(tmp, f"tiny-qwen3-sdt-{tag}.npz")
         r = run([sys.executable, MAKER, "--output", model,

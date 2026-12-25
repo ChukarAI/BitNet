@@ -30,9 +30,10 @@ import numpy as np
 
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
 from sdt_export import (
-    ALIGNMENT, GROUP_SIZE, SDT_T1, SDT_T2, SDT_V6, V6_LEVELS, _arr_u64,
+    ALIGNMENT, GROUP_SIZE, SDT_T1, SDT_T2, SDT_V6, SDT_I4, SDT_I8,
+    SDT_RCO, SDT_T1R, SDT_T2R, SDT_V6R, V6_LEVELS, _arr_u64,
     _f32, _gguf_metadata, _gguf_string, _pack_codes_trit, _pack_codes_v6,
-    _pad_columns, _s, _u32,
+    _pad_columns, _rans_encode, _rco_blob, _s, _u32,
     MT_ARRAY, MT_FLOAT32, MT_STRING, MT_UINT32,
 )
 
@@ -85,14 +86,20 @@ def quantize_sdt(W, t2=True, ratio=1.0 / 3.0, beta_scale=0.005, rng=None):
     return bank
 
 
-def sdt_blob(bank):
-    """Pack one bank to a file blob (trit, fp16 scales)."""
+def sdt_blob(bank, entropy=False):
+    """Pack one bank to a file blob (trit or rANS, fp16 scales)."""
     kind_t2 = "code2" in bank
     code1 = _pad_columns(bank["code1"], bank["alpha1"].shape[1])
-    blob = _pack_codes_trit(code1)
+    if entropy:
+        blob = _rans_encode((code1.astype(np.int64) + 1).reshape(-1), 3)
+    else:
+        blob = _pack_codes_trit(code1)
     if kind_t2:
         code2 = _pad_columns(bank["code2"], bank["alpha1"].shape[1])
-        blob += _pack_codes_trit(code2)
+        if entropy:
+            blob += _rans_encode((code2.astype(np.int64) + 1).reshape(-1), 3)
+        else:
+            blob += _pack_codes_trit(code2)
     a1h = bank["alpha1"].astype(np.float16)
     blob += a1h.astype("<f2").tobytes(order="C")
     if kind_t2:
@@ -104,6 +111,8 @@ def sdt_blob(bank):
         blob += a2h.astype("<f2").tobytes(order="C")
     bh = bank["row_bias"].astype(np.float16)
     blob += bh.astype("<f2").tobytes(order="C")
+    if entropy:
+        return blob, SDT_T2R if kind_t2 else SDT_T1R
     return blob, SDT_T2 if kind_t2 else SDT_T1
 
 
@@ -125,11 +134,54 @@ def quantize_v6(W):
     return {"v6code": code, "v6scale": scale}
 
 
-def v6_blob(bank):
+def v6_blob(bank, entropy=False):
     code = _pad_columns(bank["v6code"], bank["v6scale"].shape[1])
-    blob = _pack_codes_v6(code)
+    if entropy:
+        blob = _rans_encode((code.astype(np.int64) + 31).reshape(-1), 63)
+    else:
+        blob = _pack_codes_v6(code)
     blob += bank["v6scale"].astype(np.float16).astype("<f2").tobytes(order="C")
-    return blob, SDT_V6
+    return blob, SDT_V6R if entropy else SDT_V6
+
+
+
+def quantize_int(W, levels):
+    """Asym group128 INT4/INT8 (research definition):
+    mn = group min, scale = (max-min)/(levels-1), codes unsigned."""
+    W = W.astype(np.float32)
+    O, I = W.shape
+    assert I % GROUP_SIZE == 0
+    G = I // GROUP_SIZE
+    g = W.reshape(O, G, GROUP_SIZE)
+    mn = g.min(axis=2)
+    mx = g.max(axis=2)
+    scale = np.maximum((mx - mn) / np.float32(levels - 1),
+                       np.float32(1e-12)).astype(np.float32)
+    code = np.clip(np.round((g - mn[:, :, None]) / scale[:, :, None]),
+                   0, levels - 1).astype(np.int64).reshape(O, I)
+    prefix = "i4" if levels == 16 else "i8"
+    return {prefix + "code": code, prefix + "scale": scale,
+            prefix + "min": mn.astype(np.float32)}
+
+
+def int_blob(bank):
+    prefix = "i4" if "i4code" in bank else "i8"
+    code = bank[prefix + "code"]
+    if prefix == "i4":
+        nib = code.reshape(code.shape[0], -1, 2)
+        blob = (nib[:, :, 0] | (nib[:, :, 1] << 4)).astype(np.uint8).tobytes()
+    else:
+        blob = code.astype(np.uint8).tobytes()
+    blob += bank[prefix + "scale"].astype(np.float16).astype("<f2").tobytes(order="C")
+    blob += bank[prefix + "min"].astype(np.float16).astype("<f2").tobytes(order="C")
+    return blob, SDT_I4 if prefix == "i4" else SDT_I8
+
+
+def stored_int_bank(bank):
+    prefix = "i4" if "i4code" in bank else "i8"
+    return {prefix + "code": bank[prefix + "code"],
+            prefix + "scale": bank[prefix + "scale"].astype(np.float16).astype(np.float32),
+            prefix + "min": bank[prefix + "min"].astype(np.float16).astype(np.float32)}
 
 
 def stored_v6_bank(bank):
@@ -198,7 +250,7 @@ def _bool(v):
 VOCAB_EOS_ID = 256  # "<|endoftext|>"
 
 
-def build(seed=1234, vocab=False, vocab6=False):
+def build(seed=1234, vocab=False, vocab6=False, v4=False):
     # With --vocab the model gets a minimal real BPE vocab (GPT-2 byte
     # tokens + one <|endoftext|>) so the server can tokenize text
     # prompts; without it the model keeps tokenizer "no_vocab" (the
@@ -211,14 +263,30 @@ def build(seed=1234, vocab=False, vocab6=False):
 
     def add_sdt(name, W, t2=True, ratio=1.0 / 3.0):
         bank = quantize_sdt(W, t2=t2, ratio=ratio, rng=rng)
-        blob, tid = sdt_blob(bank)
+        blob, tid = sdt_blob(bank, entropy=v4)
         O, I = W.shape
         tensors.append((name, tid, [I, O], blob))
         banks[name] = stored_bank(bank)
+        if v4 and name == "blk.0.attn_q.weight":
+            # RCO sparse corrections on top of the dual base.
+            idx = np.array([0, 5, 130, 1000, O * I - 1], dtype=np.int64)
+            val = np.array([0.01, -0.02, 0.03, -0.015, 0.025], dtype=np.float32)
+            rbank = {"rco_idx": idx, "rco_val": val}
+            tensors.append((name + ".rco", SDT_RCO, [I, O],
+                            _rco_blob(name, rbank, O, I)))
+            banks[name]["rco_idx"] = idx
+            banks[name]["rco_val"] = val.astype(np.float16).astype(np.float32)
+
+    def add_int(name, W, levels):
+        bank = quantize_int(W, levels)
+        blob, tid = int_blob(bank)
+        O, I = W.shape
+        tensors.append((name, tid, [I, O], blob))
+        banks[name] = stored_int_bank(bank)
 
     def add_v6(name, W):
         bank = quantize_v6(W)
-        blob, tid = v6_blob(bank)
+        blob, tid = v6_blob(bank, entropy=v4)
         O, I = W.shape
         tensors.append((name, tid, [I, O], blob))
         banks[name] = stored_v6_bank(bank)
@@ -270,15 +338,19 @@ def build(seed=1234, vocab=False, vocab6=False):
         add_sdt(p + "attn_output.weight",
                 rng.normal(0, 0.05, size=(N_EMBD, N_HEAD * HEAD_DIM)).astype(np.float32),
                 t2=True, ratio=ratio)
-        add_sdt(p + "ffn_gate.weight",
-                rng.normal(0, 0.05, size=(N_FF, N_EMBD)).astype(np.float32),
-                t2=True, ratio=ratio)
+        gate_w = rng.normal(0, 0.05, size=(N_FF, N_EMBD)).astype(np.float32)
+        if v4 and il == 0:
+            add_int(p + "ffn_gate.weight", gate_w, 16)
+        else:
+            add_sdt(p + "ffn_gate.weight", gate_w, t2=True, ratio=ratio)
         add_sdt(p + "ffn_up.weight",
                 rng.normal(0, 0.05, size=(N_FF, N_EMBD)).astype(np.float32),
                 t2=True, ratio=ratio)
-        add_sdt(p + "ffn_down.weight",
-                rng.normal(0, 0.05, size=(N_EMBD, N_FF)).astype(np.float32),
-                t2=True, ratio=ratio)
+        down_w = rng.normal(0, 0.05, size=(N_EMBD, N_FF)).astype(np.float32)
+        if v4 and il == 1:
+            add_int(p + "ffn_down.weight", down_w, 256)
+        else:
+            add_sdt(p + "ffn_down.weight", down_w, t2=True, ratio=ratio)
 
     cols_list = [t[2][0] for t in tensors]  # unpadded ne0 per tensor
     metadata = [
@@ -298,9 +370,9 @@ def build(seed=1234, vocab=False, vocab6=False):
         ("qwen3.vocab_size", MT_UINT32, _u32(n_vocab)),
         ("tokenizer.ggml.model", MT_STRING,
          _s("gpt2" if vocab else "no_vocab")),
-        ("sdt.format_version", MT_UINT32, _u32(3 if vocab6 else 2)),
+        ("sdt.format_version", MT_UINT32, _u32(4 if v4 else 3 if vocab6 else 2)),
         ("sdt.group_size", MT_UINT32, _u32(GROUP_SIZE)),
-        ("sdt.packing", MT_STRING, _s("trit")),
+        ("sdt.packing", MT_STRING, _s("rans" if v4 else "trit")),
         ("sdt.cols", MT_ARRAY, _arr_u64(cols_list)),
     ]
     if vocab:
@@ -369,12 +441,16 @@ def main(argv=None):
     ap.add_argument("--vocab", action="store_true",
                     help="minimal real BPE vocab (GPT-2 byte tokens) "
                     "instead of no_vocab, for the server test")
+    ap.add_argument("--v4", action="store_true",
+                    help="format v4 fixture: INT4 gate, INT8 down, RCO "
+                         "corrections, rANS entropy code sections")
     ap.add_argument("--vocab6", action="store_true",
                     help="embedding + lm_head as vocab6 tensors "
                     "(format v3, Stage 6 operating point)")
     args = ap.parse_args(argv)
     tensors, metadata, banks, f32t = build(seed=args.seed, vocab=args.vocab,
-                                           vocab6=args.vocab6)
+                                           vocab6=args.vocab6 or args.v4,
+                                           v4=args.v4)
     n_bytes = write_gguf(tensors, metadata, args.output)
     save = {}
     for name, bank in banks.items():

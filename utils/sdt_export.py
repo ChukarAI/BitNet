@@ -47,9 +47,16 @@ GROUP_SIZE = 128
 FORMAT_VERSION = 2  # trit packing (v1 = 2-bit packing)
 FORMAT_VERSION_V1 = 1
 FORMAT_VERSION_V3 = 3  # v2 + vocab6 type
+FORMAT_VERSION_V4 = 4  # v3 + INT4/INT8/RCO/rANS entropy types
 SDT_T1 = 1000
 SDT_T2 = 1001
 SDT_V6 = 1002
+SDT_I4 = 1003  # elastic INT4 asym group128
+SDT_RCO = 1004  # sparse residual corrections
+SDT_I8 = 1005  # rest INT8 asym group128
+SDT_T1R = 1010  # rANS entropy-coded T1
+SDT_T2R = 1011  # rANS entropy-coded T2
+SDT_V6R = 1012  # rANS entropy-coded vocab6
 V6_LEVELS = 31
 V6_BYTES_PER_GROUP = 96  # 128 codes * 6 bits
 ALIGNMENT = 32
@@ -131,6 +138,86 @@ def _pack_codes_v6(codes):
         bits = np.concatenate([bits, np.zeros(pad, dtype=np.uint8)])
     packed = np.packbits(bits.reshape(-1, 8)[:, ::-1], axis=1)
     return packed.tobytes(order="C")
+
+
+
+def _rans_encode(symbols, alphabet):
+    """Byte rANS encode int symbols in [0, alphabet).
+
+    Returns freq table (alphabet u16, normalized to 4096) + stream
+    length u32 + stream, matching the converter decoder. Entropy
+    coding shrinks the file only; load transcodes to fixed codes.
+    """
+    symbols = [int(x) for x in symbols]
+    counts = [0] * alphabet
+    for x in symbols:
+        counts[x] += 1
+    total = max(1, len(symbols))
+    freq = [max(1, round(c / total * 4096)) if c else 0 for c in counts]
+    while sum(freq) > 4096:
+        i = max(range(alphabet), key=lambda i: freq[i])
+        freq[i] -= 1
+    while sum(freq) < 4096:
+        i = max(range(alphabet), key=lambda i: counts[i])
+        freq[i] += 1
+    cum = [0]
+    for f in freq:
+        cum.append(cum[-1] + f)
+    L = 1 << 23
+    x = L
+    out = []
+    for sym in reversed(symbols):
+        f = freq[sym]
+        x_max = ((L >> 12) << 8) * f
+        while x >= x_max:
+            out.append(x & 0xFF)
+            x >>= 8
+        x = ((x // f) << 12) + (x % f) + cum[sym]
+    stream = bytes([(x >> (8 * i)) & 0xFF for i in range(4)] + out[::-1])
+    return struct.pack(f"<{alphabet}H", *freq) + struct.pack("<I", len(stream)) + stream
+
+
+def _validate_int(name, bank, prefix, max_code):
+    code = bank[prefix + "code"]
+    if code.ndim != 2:
+        raise ExportError(f"{name}: {prefix}code must be 2-D [O, I]")
+    out_f, in_f = (int(d) for d in code.shape)
+    if out_f == 0 or in_f == 0:
+        raise ExportError(f"{name}: empty weight shape {code.shape}")
+    if code.min() < 0 or code.max() > max_code:
+        raise ExportError(f"{name}: {prefix}code outside [0, {max_code}]")
+    n_groups = (in_f + GROUP_SIZE - 1) // GROUP_SIZE
+    for field in ("scale", "min"):
+        arr = bank[prefix + field].astype(np.float32)
+        if arr.shape != (out_f, n_groups):
+            raise ExportError(f"{name}: {prefix}{field} shape {arr.shape} != ({out_f}, {n_groups})")
+        if not np.isfinite(arr).all():
+            raise ExportError(f"{name}: {prefix}{field} has NaN/Inf")
+    if (bank[prefix + "scale"].astype(np.float32) < 0).any():
+        raise ExportError(f"{name}: {prefix}scale < 0")
+    return out_f, in_f, n_groups
+
+
+def _rco_blob(name, bank, out_f, in_f):
+    """Sparse residual corrections: 32B header + 5B entries
+    (24-bit flat index + fp16 value), strictly increasing index."""
+    idx = np.asarray(bank["rco_idx"]).reshape(-1).astype(np.int64)
+    val = np.asarray(bank["rco_val"]).reshape(-1).astype(np.float32)
+    if idx.shape != val.shape:
+        raise ExportError(f"{name}: rco_idx/rco_val shape mismatch")
+    if out_f * in_f > 0xFFFFFF:
+        raise ExportError(f"{name}: rco flat index exceeds 24 bits")
+    if len(idx) and (idx.min() < 0 or idx.max() >= out_f * in_f):
+        raise ExportError(f"{name}: rco index out of range")
+    if len(idx) > 1 and (np.diff(idx) <= 0).any():
+        raise ExportError(f"{name}: rco entries not strictly increasing")
+    if not np.isfinite(val).all():
+        raise ExportError(f"{name}: rco_val has NaN/Inf")
+    blob = struct.pack("<QII", len(idx), out_f, in_f) + b"\x00" * 16
+    val16 = val.astype(np.float16)
+    for i, v in zip(idx, val16):
+        blob += int(i).to_bytes(3, "little") + v.astype("<f2").tobytes()
+    return blob
 
 
 def _validate_v6(name, bank):
@@ -331,7 +418,7 @@ def export_banks(banks, layers, output_path, model_name, source,
         raise ExportError(
             f"granularity {granularity!r} not supported in the spec "
             "(matrix only; row_mixed is not in the spec)")
-    if packing not in ("trit", "bit2"):
+    if packing not in ("trit", "bit2", "rans"):
         raise ExportError(f"packing {packing!r} not supported")
     if not layers:
         raise ExportError("no layers to export")
@@ -350,7 +437,11 @@ def export_banks(banks, layers, output_path, model_name, source,
     pack = _pack_codes_trit if packing == "trit" else _pack_codes_bit2
 
     has_v6 = any("v6code" in banks.get(n, {}) for n in layers)
-    if has_v6:
+    has_v4 = any(any(k in banks.get(n, {}) for k in
+                     ("i4code", "i8code", "rco_idx")) for n in layers)
+    if packing == "rans" or has_v4:
+        format_version = FORMAT_VERSION_V4
+    elif has_v6:
         if packing != "trit":
             raise ExportError("vocab6 layers require trit packing (format v3)")
         format_version = FORMAT_VERSION_V3
@@ -359,18 +450,48 @@ def export_banks(banks, layers, output_path, model_name, source,
         if name not in banks:
             raise ExportError(f"layer {name!r} listed but not in banks")
         bank = banks[name]
+        if "i4code" in bank or "i8code" in bank:
+            prefix = "i4" if "i4code" in bank else "i8"
+            max_code = 15 if prefix == "i4" else 255
+            out_f, in_f, n_groups = _validate_int(name, bank, prefix, max_code)
+            code_padded = _pad_columns(bank[prefix + "code"].astype(np.int64), n_groups)
+            if prefix == "i4":
+                nib = code_padded.reshape(out_f, -1, 2)
+                blob = (nib[:, :, 0] | (nib[:, :, 1] << 4)).astype(np.uint8).tobytes()
+            else:
+                blob = code_padded.astype(np.uint8).tobytes()
+            blob += bank[prefix + "scale"].astype(np.float16).astype("<f2").tobytes(order="C")
+            blob += bank[prefix + "min"].astype(np.float16).astype("<f2").tobytes(order="C")
+            tensors.append((name, SDT_I4 if prefix == "i4" else SDT_I8,
+                            out_f, in_f, n_groups * GROUP_SIZE, n_groups, blob))
+            body_params += out_f * in_f
+            body_bits += len(blob) * 8
+            if "rco_idx" in bank:
+                rblob = _rco_blob(name, bank, out_f, in_f)
+                tensors.append((name + ".rco", SDT_RCO, out_f, in_f,
+                                in_f, n_groups, rblob))
+                body_bits += len(rblob) * 8
+            continue
         if "v6code" in bank:
             out_f, in_f, n_groups = _validate_v6(name, bank)
             err = _fp16_recon_error_v6(bank)
             max_fp16_err = max(max_fp16_err, err)
             code_padded = _pad_columns(bank["v6code"], n_groups)
-            blob = _pack_codes_v6(code_padded)
+            if packing == "rans":
+                blob = _rans_encode((code_padded.astype(np.int64) + 31).reshape(-1), 63)
+            else:
+                blob = _pack_codes_v6(code_padded)
             sh = bank["v6scale"].astype(np.float16)
             blob += sh.astype("<f2").tobytes(order="C")
-            tensors.append((name, SDT_V6, out_f, in_f,
-                            n_groups * GROUP_SIZE, n_groups, blob))
+            tensors.append((name, SDT_V6R if packing == "rans" else SDT_V6,
+                            out_f, in_f, n_groups * GROUP_SIZE, n_groups, blob))
             vocab_params += out_f * in_f
             vocab_bits += len(blob) * 8
+            if "rco_idx" in bank:
+                rblob = _rco_blob(name, bank, out_f, in_f)
+                tensors.append((name + ".rco", SDT_RCO, out_f, in_f,
+                                in_f, n_groups, rblob))
+                vocab_bits += len(rblob) * 8
             continue
         if tied and "code2" in bank and "alpha2" in bank:
             d_a2, d_w = _tied_cost(bank)
@@ -384,10 +505,16 @@ def export_banks(banks, layers, output_path, model_name, source,
         max_fp16_err = max(max_fp16_err, err)
 
         code1_padded = _pad_columns(bank["code1"], n_groups)
-        blob = pack(code1_padded)
+        if packing == "rans":
+            blob = _rans_encode((code1_padded.astype(np.int64) + 1).reshape(-1), 3)
+        else:
+            blob = pack(code1_padded)
         if kind == "t2":
             code2_padded = _pad_columns(bank["code2"], n_groups)
-            blob += pack(code2_padded)
+            if packing == "rans":
+                blob += _rans_encode((code2_padded.astype(np.int64) + 1).reshape(-1), 3)
+            else:
+                blob += pack(code2_padded)
         a1h = bank["alpha1"].astype(np.float16)
         blob += a1h.astype("<f2").tobytes(order="C")
         if kind == "t2":
@@ -401,11 +528,19 @@ def export_banks(banks, layers, output_path, model_name, source,
         bh = bank["row_bias"].astype(np.float16)
         blob += bh.astype("<f2").tobytes(order="C")
 
-        type_id = SDT_T2 if kind == "t2" else SDT_T1
+        if packing == "rans":
+            type_id = SDT_T2R if kind == "t2" else SDT_T1R
+        else:
+            type_id = SDT_T2 if kind == "t2" else SDT_T1
         tensors.append((name, type_id, out_f, in_f, n_groups * GROUP_SIZE,
                         n_groups, blob))
         body_params += out_f * in_f
         body_bits += len(blob) * 8
+        if "rco_idx" in bank:
+            rblob = _rco_blob(name, bank, out_f, in_f)
+            tensors.append((name + ".rco", SDT_RCO, out_f, in_f,
+                            in_f, n_groups, rblob))
+            body_bits += len(rblob) * 8
         if kind == "t2":
             upgraded_params += out_f * in_f
 
@@ -492,11 +627,17 @@ def load_banks_npz(path):
     for name in layers:
         bank = {}
         for field in ("code1", "code2", "alpha1", "alpha2", "row_bias",
-                      "v6code", "v6scale"):
+                      "v6code", "v6scale", "i4code", "i4scale", "i4min",
+                      "i8code", "i8scale", "i8min", "rco_idx", "rco_val"):
             key = f"{name}.{field}"
             if key in z:
                 bank[field] = z[key]
-        if "v6code" in bank or "v6scale" in bank:
+        if "i4code" in bank or "i8code" in bank:
+            prefix = "i4" if "i4code" in bank else "i8"
+            for field in ("code", "scale", "min"):
+                if prefix + field not in bank:
+                    raise ExportError(f"{name}: {prefix} needs code/scale/min")
+        elif "v6code" in bank or "v6scale" in bank:
             if "v6code" not in bank or "v6scale" not in bank:
                 raise ExportError(f"{name}: vocab6 needs v6code and v6scale")
         elif "code1" not in bank or "alpha1" not in bank \
@@ -515,7 +656,7 @@ def main(argv=None):
     ap.add_argument("--granularity", default="matrix")
     ap.add_argument("--tied", action="store_true",
                     help="lock T2 alpha2 to alpha1/3 (uniform 9-level path)")
-    ap.add_argument("--packing", default="trit", choices=("trit", "bit2"),
+    ap.add_argument("--packing", default="trit", choices=("trit", "bit2", "rans"),
                     help="code packing: trit (format v2, default) or "
                          "bit2 (format v1)")
     args = ap.parse_args(argv)

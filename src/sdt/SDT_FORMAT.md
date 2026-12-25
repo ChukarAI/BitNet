@@ -1,9 +1,10 @@
-# SDT GGUF Format v3 (Stage 6 — current)
+# SDT GGUF Format v4 (2026-12-25, current)
 
-Status: **v3 is current** (2026-12-21). The loader reads **v1, v2 and
-v3**; the exporter writes **v2 by default** (`--packing trit`), v1 on
-request (`--packing bit2`), and **v3 when the banks contain vocab6
-layers**. v1 (Stage 1, 2026-12-09) differs only in the code packing
+Status: **v4 is current** (2026-12-25). The loader reads **v1, v2,
+v3 and v4**; the exporter writes **v2 by default** (`--packing
+trit`), v1 on request (`--packing bit2`), **v3 when the banks
+contain vocab6 layers**, and **v4 with INT4/INT8/RCO banks or
+`--packing rans`** (section 10). v1 (Stage 1, 2026-12-09) differs only in the code packing
 (§3): 2 bits/code instead of trit packing. v3 (Stage 6) adds the
 vocab6 tensor type (§9) and changes nothing else. Everything else in
 this file applies to all versions unless stated.
@@ -298,3 +299,58 @@ Exporter input: `<name>.v6code` (int8 in [-31, 31]) and
 `<name>.v6scale` (float32 [O, G]) in the banks .npz. A file with any
 vocab6 tensor is format v3; a vocab6 tensor in a pre-v3 file is
 rejected by both loaders.
+
+## 10. Format v4 (2026-12-25): elastic INT4, rest INT8, RCO, rANS
+
+v4 adds the tensor kinds the research checkpoints actually use
+(elastic allocation and residual corrections, measured 2026-12-25:
+Qwen3-1.7B elastic+RCO KLD 0.28366 at 878,007,568 bytes; Tucy
+margin rest-quantized plus rANS estimated 1,936,652,989 bytes).
+The v1-v3 kinds are unchanged. A v4 file may mix all kinds.
+
+| Kind | GGUF type id | Meaning |
+|---|---|---|
+| `SDT_I4` | 1003 | Elastic INT4 matrix, asym group128 |
+| `SDT_RCO` | 1004 | Sparse residual corrections for a base matrix |
+| `SDT_I8` | 1005 | Rest INT8 tensor, asym group128 |
+| `SDT_T1R` | 1010 | T1 with rANS entropy-coded codes |
+| `SDT_T2R` | 1011 | T2 with rANS entropy-coded codes |
+| `SDT_V6R` | 1012 | Vocab6 with rANS entropy-coded codes |
+
+Inside the fork they map to local ggml ids 46/48/47 and 43/44/45.
+
+### INT4 / INT8 (asym group128, research definition)
+
+Blob: codes, then fp16 scales `[rows*groups]`, then fp16 mins.
+INT4 codes are unsigned nibbles, low nibble first, `rows*cols/2`
+bytes. INT8 codes are unsigned bytes. Math per group:
+`w = code*scale + min`, no row_bias. Dead columns are zero in the
+dequantized research weight; the exporter must bake that in (a
+dead column with code 0 and min 0, or equivalent), the format
+stores no dead mask. Canonical in-memory blocks store signed
+codes (`code-8` / `code-128`) and `min' = fp16(min + 8*scale)` /
+`fp16(min + 128*scale)`, so vec_dot is a signed sdot plus
+`min'*sum(x)`. The fp16 rounding of `min'` is the only deviation
+from the research dequantization.
+
+### RCO sparse residual corrections
+
+A tensor named `<base>.rco` with dims `[cols, rows]` of the base
+matrix. Blob: 32-byte header (`count` u64, `rows` u32, `cols`
+u32, reserved), then `count` entries of 5 bytes: 24-bit little
+endian flat index `row*cols+col` plus fp16 residual value.
+Entries are strictly increasing by index. Math:
+`y[row] += value * x[col]` on the original F32 input, added after
+the base matmul and row_bias term. Flat index must fit 24 bits
+(rows*cols <= 16,777,215), which covers Qwen3-1.7B/4B linears.
+
+### rANS entropy code sections
+
+Types 1010-1012 replace each packed code section with: freq
+table (alphabet u16 values normalized to sum 4096), stream
+length u32, byte-rANS stream. Alphabet is 3 for ternary codes
+(symbol = code+1) and 63 for vocab6 (symbol = code+31). Scales
+and row_bias follow exactly as in the plain types. Decoding is
+load-time transcode only: resident weights are the canonical
+fixed-code blocks, entropy shrinks the file, not the RAM. The
+exporter writes these with `--packing rans`.
