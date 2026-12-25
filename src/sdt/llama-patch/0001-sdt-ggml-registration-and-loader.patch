@@ -322,10 +322,10 @@ index a8e18c7..2fa2530 100644
  void ggml_compute_forward_mean(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_argmax(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cpu/quants.c b/ggml/src/ggml-cpu/quants.c
-index 603f51c..52fff01 100644
+index 603f51c..3761d44 100644
 --- a/ggml/src/ggml-cpu/quants.c
 +++ b/ggml/src/ggml-cpu/quants.c
-@@ -207,7 +207,320 @@ void ggml_vec_dot_q4_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
+@@ -207,7 +207,344 @@ void ggml_vec_dot_q4_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
      *s = sumf;
  }
  
@@ -438,6 +438,10 @@ index 603f51c..52fff01 100644
 +
 +    sdt_acc_t acc = sdt_acc_zero();
 +    for (int ib = 0; ib < nb; ++ib) {
++        if (ib + 2 < nb) {
++            __builtin_prefetch(x0 + ib + 2, 0, 0);
++            if (nrc == 2) __builtin_prefetch(x1 + ib + 2, 0, 0);
++        }
 +        for (int row = 0; row < nrc; ++row) {
 +            const block_sdt_t1 * xr = row == 0 ? x0 : x1;
 +            const float a1 = GGML_CPU_FP16_TO_FP32(xr[ib].a1);
@@ -468,6 +472,10 @@ index 603f51c..52fff01 100644
 +
 +    sdt_acc_t acc = sdt_acc_zero();
 +    for (int ib = 0; ib < nb; ++ib) {
++        if (ib + 2 < nb) {
++            __builtin_prefetch(x0 + ib + 2, 0, 0);
++            if (nrc == 2) __builtin_prefetch(x1 + ib + 2, 0, 0);
++        }
 +        for (int row = 0; row < nrc; ++row) {
 +            const block_sdt_t2 * xr = row == 0 ? x0 : x1;
 +            const float a1 = GGML_CPU_FP16_TO_FP32(xr[ib].a1);
@@ -503,6 +511,10 @@ index 603f51c..52fff01 100644
 +
 +    sdt_acc_t acc = sdt_acc_zero();
 +    for (int ib = 0; ib < nb; ++ib) {
++        if (ib + 2 < nb) {
++            __builtin_prefetch(x0 + ib + 2, 0, 0);
++            if (nrc == 2) __builtin_prefetch(x1 + ib + 2, 0, 0);
++        }
 +        for (int row = 0; row < nrc; ++row) {
 +            const block_sdt_v6 * xr = row == 0 ? x0 : x1;
 +            const float d = GGML_CPU_FP16_TO_FP32(xr[ib].d);
@@ -566,6 +578,10 @@ index 603f51c..52fff01 100644
 +    const block_q8_0 * GGML_RESTRICT y1 = (const block_q8_0 *) ((const char *) vy + by);
 +    sdt_acc_t acc = sdt_acc_zero();
 +    for (int ib = 0; ib < nb; ++ib) {
++        if (ib + 2 < nb) {
++            __builtin_prefetch(x0 + ib + 2, 0, 0);
++            if (nrc == 2) __builtin_prefetch(x1 + ib + 2, 0, 0);
++        }
 +        for (int row = 0; row < nrc; ++row) {
 +            const block_sdt_i4 * xr = row == 0 ? x0 : x1;
 +            const float scale = GGML_CPU_FP16_TO_FP32(xr[ib].scale);
@@ -597,6 +613,10 @@ index 603f51c..52fff01 100644
 +    const block_q8_0 * GGML_RESTRICT y1 = (const block_q8_0 *) ((const char *) vy + by);
 +    sdt_acc_t acc = sdt_acc_zero();
 +    for (int ib = 0; ib < nb; ++ib) {
++        if (ib + 2 < nb) {
++            __builtin_prefetch(x0 + ib + 2, 0, 0);
++            if (nrc == 2) __builtin_prefetch(x1 + ib + 2, 0, 0);
++        }
 +        for (int row = 0; row < nrc; ++row) {
 +            const block_sdt_t9 * xr = row == 0 ? x0 : x1;
 +            const float scale = GGML_CPU_FP16_TO_FP32(xr[ib].scale);
@@ -625,6 +645,10 @@ index 603f51c..52fff01 100644
 +    const block_q8_0 * GGML_RESTRICT y1 = (const block_q8_0 *) ((const char *) vy + by);
 +    sdt_acc_t acc = sdt_acc_zero();
 +    for (int ib = 0; ib < nb; ++ib) {
++        if (ib + 2 < nb) {
++            __builtin_prefetch(x0 + ib + 2, 0, 0);
++            if (nrc == 2) __builtin_prefetch(x1 + ib + 2, 0, 0);
++        }
 +        for (int row = 0; row < nrc; ++row) {
 +            const block_sdt_i8 * xr = row == 0 ? x0 : x1;
 +            const float scale = GGML_CPU_FP16_TO_FP32(xr[ib].scale);
@@ -647,7 +671,7 @@ index 603f51c..52fff01 100644
  void ggml_vec_dot_q4_1_q8_1_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
      const int qk = QK8_1;
      const int nb = n / qk;
-@@ -1486,20 +1799,118 @@ static void ggml_vec_dot_i2_i8_s_1x1(int n, float * s, size_t bs, const void * v
+@@ -1486,20 +1823,118 @@ static void ggml_vec_dot_i2_i8_s_1x1(int n, float * s, size_t bs, const void * v
          int sumi = hsum_i32_8(accu);
          s[row] = (float)sumi;
      }
