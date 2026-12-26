@@ -277,7 +277,8 @@ def main():
     for tag, maker_args in (("default", []), ("vocab6", ["--vocab6"]),
                             ("v4", ["--v4"]), ("tied9", ["--tied9"]),
                             ("head_i4", ["--head-i4"]),
-                            ("nibble9", ["--nibble9"])):
+                            ("nibble9", ["--nibble9"]),
+                            ("packed", ["--packed"])):
         model = os.path.join(tmp, f"tiny-qwen3-sdt-{tag}.gguf")
         npz_path = os.path.join(tmp, f"tiny-qwen3-sdt-{tag}.npz")
         r = run([sys.executable, MAKER, "--output", model,
