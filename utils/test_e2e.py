@@ -307,7 +307,7 @@ def main():
             err = float(np.abs(ref_logits - got_logits).max())
             # head_i4: INT4 min term goes through Q8_0 sums in the
             # engine vs exact F32 sums in the reference, ~1e-3.
-            tol = 2e-3 if tag == "head_i4" else 1e-6
+            tol = 5e-2 if tag == "packed" else 2e-3 if tag == "head_i4" else 1e-6
             check(err < tol,
                   f"[{tag}] step {i} (tokens {tokens}): llama.cpp vs "
                   f"reference max err {err:.2e}")

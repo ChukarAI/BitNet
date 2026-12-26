@@ -48,10 +48,10 @@ index b02fd48..3c54ced 100644
          struct ggml_context * ctx,
          struct ggml_tensor  * a);
 diff --git a/ggml/src/ggml-common.h b/ggml/src/ggml-common.h
-index a51b37d..1018159 100644
+index a51b37d..cc4221f 100644
 --- a/ggml/src/ggml-common.h
 +++ b/ggml/src/ggml-common.h
-@@ -298,6 +298,137 @@ typedef struct {
+@@ -298,6 +298,139 @@ typedef struct {
  } block_q2_K;
  static_assert(sizeof(block_q2_K) == 2*sizeof(ggml_half) + QK_K/16 + QK_K/4, "wrong q2_K block size/padding");
  
@@ -149,8 +149,10 @@ index a51b37d..1018159 100644
 +static_assert(sizeof(block_sdt_n9p) == 56, "wrong sdt_n9p block size/padding");
 +
 +typedef struct {
-+    uint8_t qs[100];
-+    ggml_half d;
++    uint8_t qs[96];
++    ggml_half scale;
++    ggml_half min;
++    uint8_t pad[2];
 +} block_sdt_v6p;
 +static_assert(sizeof(block_sdt_v6p) == 102, "wrong sdt_v6p block size/padding");
 +
@@ -379,10 +381,10 @@ index a8e18c7..2fa2530 100644
  void ggml_compute_forward_mean(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_argmax(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cpu/quants.c b/ggml/src/ggml-cpu/quants.c
-index 603f51c..ce0943b 100644
+index 603f51c..53f909e 100644
 --- a/ggml/src/ggml-cpu/quants.c
 +++ b/ggml/src/ggml-cpu/quants.c
-@@ -207,7 +207,556 @@ void ggml_vec_dot_q4_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
+@@ -207,7 +207,567 @@ void ggml_vec_dot_q4_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
      *s = sumf;
  }
  
@@ -766,7 +768,6 @@ index 603f51c..ce0943b 100644
 +// shift extracts 3-bit / 6-bit codes, then tbl remap + sdot.
 +#if defined(__ARM_NEON)
 +static inline uint8x16_t sdt_extract16(const uint8_t * qs, int bits) {
-+    // codes 0..15 of a chunk starting at qs
 +    const uint8x16_t w = vld1q_u8(qs);
 +    uint8_t sel_[16]; int8_t sh_[16];
 +    for (int j = 0; j < 16; ++j) {
@@ -776,38 +777,11 @@ index 603f51c..ce0943b 100644
 +    const uint8x16_t sel = vld1q_u8(sel_);
 +    const int8x16_t sh = vld1q_s8(sh_);
 +    uint8x16_t v = vqtbl1q_u8(w, sel);
-+    // codes crossing a byte boundary need the next byte too
 +    const uint8x16_t w2 = vld1q_u8(qs + 1);
 +    uint8x16_t hi = vqtbl1q_u8(w2, sel);
 +    v = vorrq_u8(vshlq_u8(v, sh),
 +                 vshlq_u8(hi, vaddq_s8(sh, vdupq_n_s8(8))));
 +    return vandq_u8(v, vdupq_n_u8((uint8_t) ((1u << bits) - 1u)));
-+}
-+static inline void sdt_dot_n9p_32(const uint8_t * GGML_RESTRICT qs,
-+                                   const int8_t * GGML_RESTRICT q,
-+                                   sdt_dot_t * d1, sdt_dot_t * d2) {
-+    const int8x16_t t1 = { -1,-1,-1, 0, 0, 0, 1, 1, 1, 0,0,0,0,0,0,0 };
-+    const int8x16_t t2 = { -1, 0, 1,-1, 0, 1,-1, 0, 1, 0,0,0,0,0,0,0 };
-+    int32x4_t a1 = vdupq_n_s32(0);
-+    int32x4_t a2 = vdupq_n_s32(0);
-+    const uint8x16_t lo = sdt_extract16(qs, 3);
-+    const uint8x16_t hi = sdt_extract16(qs + 6, 3);
-+    a1 = ggml_vdotq_s32(a1, vqtbl1q_s8(t1, lo), vld1q_s8(q));
-+    a1 = ggml_vdotq_s32(a1, vqtbl1q_s8(t1, hi), vld1q_s8(q + 16));
-+    a2 = ggml_vdotq_s32(a2, vqtbl1q_s8(t2, lo), vld1q_s8(q));
-+    a2 = ggml_vdotq_s32(a2, vqtbl1q_s8(t2, hi), vld1q_s8(q + 16));
-+    *d1 = a1; *d2 = a2;
-+}
-+static inline sdt_dot_t sdt_dot_v6p_32(const uint8_t * GGML_RESTRICT qs,
-+                                        const int8_t * GGML_RESTRICT q) {
-+    const uint8x16_t lo = sdt_extract16(qs, 6);
-+    const uint8x16_t hi = sdt_extract16(qs + 12, 6);
-+    const int8x16_t c_lo = vsubq_s8(vreinterpretq_s8_u8(lo), vdupq_n_s8(31));
-+    const int8x16_t c_hi = vsubq_s8(vreinterpretq_s8_u8(hi), vdupq_n_s8(31));
-+    int32x4_t acc = vdupq_n_s32(0);
-+    acc = ggml_vdotq_s32(acc, c_lo, vld1q_s8(q));
-+    acc = ggml_vdotq_s32(acc, c_hi, vld1q_s8(q + 16));
-+    return acc;
 +}
 +#else
 +static inline int sdt_bits32(const uint8_t * qs, int j, int bits) {
@@ -815,26 +789,56 @@ index 603f51c..ce0943b 100644
 +    uint32_t v = qs[bit/8] | ((uint32_t) qs[bit/8 + 1] << 8);
 +    return (int) ((v >> (bit % 8)) & ((1u << bits) - 1u));
 +}
-+static inline void sdt_dot_n9p_32(const uint8_t * GGML_RESTRICT qs,
-+                                   const int8_t * GGML_RESTRICT q,
-+                                   sdt_dot_t * d1, sdt_dot_t * d2) {
-+    int32_t s1 = 0, s2 = 0;
-+    for (int j = 0; j < 32; ++j) {
-+        const int idx = sdt_bits32(qs, j, 3);
-+        s1 += (idx / 3 - 1) * (int32_t) q[j];
-+        s2 += (idx % 3 - 1) * (int32_t) q[j];
-+    }
-+    *d1 = s1; *d2 = s2;
-+}
++#endif
 +static inline sdt_dot_t sdt_dot_v6p_32(const uint8_t * GGML_RESTRICT qs,
 +                                        const int8_t * GGML_RESTRICT q) {
++#if defined(__ARM_NEON)
++    const uint8x16_t lo = sdt_extract16(qs, 6);
++    const uint8x16_t hi = sdt_extract16(qs + 12, 6);
++    const int8x16_t c_lo = vreinterpretq_s8_u8(lo);
++    const int8x16_t c_hi = vreinterpretq_s8_u8(hi);
++    int32x4_t acc = vdupq_n_s32(0);
++    acc = ggml_vdotq_s32(acc, c_lo, vld1q_s8(q));
++    acc = ggml_vdotq_s32(acc, c_hi, vld1q_s8(q + 16));
++    return acc;
++#else
 +    int32_t sum = 0;
 +    for (int j = 0; j < 32; ++j) {
-+        sum += (sdt_bits32(qs, j, 6) - 31) * (int32_t) q[j];
++        sum += sdt_bits32(qs, j, 6) * (int32_t) q[j];
 +    }
 +    return sum;
-+}
 +#endif
++}
++
++static inline void sdt_trit_decode128(const uint8_t * qs, int8_t * c) {
++#if defined(__ARM_NEON)
++    for (int chunk = 0; chunk < 3; ++chunk) {
++        uint16x8_t v = vmovl_u8(vld1_u8(qs + chunk*8));
++        for (int d = 0; d < 5; ++d) {
++            uint16x8_t qq = vshrq_n_u16(
++                vmulq_u16(v, vdupq_n_u16(21846)), 16);
++            uint16x8_t r = vsubq_u16(v, vmulq_u16(qq, vdupq_n_u16(3)));
++            vst1_s8(c + chunk*40 + d*8,
++                    vsub_s8(vmovn_u16(r), vdup_n_s8(1)));
++            v = qq;
++        }
++    }
++#else
++    for (int chunk = 0; chunk < 3; ++chunk) {
++        for (int i = 0; i < 8; ++i) {
++            int v = qs[chunk*8 + i];
++            for (int d = 0; d < 5; ++d) {
++                c[chunk*40 + d*8 + i] = (int8_t) (v % 3 - 1);
++                v /= 3;
++            }
++        }
++    }
++#endif
++    int v = qs[24];
++    for (int d = 0; d < 5; ++d) { c[120 + d] = (int8_t) (v % 3 - 1); v /= 3; }
++    v = qs[25];
++    for (int d = 0; d < 3; ++d) { c[125 + d] = (int8_t) (v % 3 - 1); v /= 3; }
++}
 +
 +void ggml_vec_dot_sdt_n9p(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
 +    const int nb = n / SDT_BLCK_SIZE;
@@ -854,17 +858,21 @@ index 603f51c..ce0943b 100644
 +            const block_sdt_n9p * xr = row == 0 ? x0 : x1;
 +            const float a1 = GGML_CPU_FP16_TO_FP32(xr[ib].a1);
 +            const float a2 = GGML_CPU_FP16_TO_FP32(xr[ib].a2);
++            int8_t c1[128], c2[128];
++            sdt_trit_decode128(xr[ib].qs, c1);
++            sdt_trit_decode128(xr[ib].qs + 26, c2);
 +            for (int k = 0; k < 4; ++k) {
-+                sdt_dot_t d1, d2;
 +                const float dy0 = GGML_CPU_FP16_TO_FP32(y0[ib*4 + k].d);
-+                sdt_dot_n9p_32(xr[ib].qs + k*12, y0[ib*4 + k].qs, &d1, &d2);
-+                sdt_acc_add(&acc, row*2, dy0 * a1, d1);
-+                sdt_acc_add(&acc, row*2, dy0 * a2, d2);
++                sdt_acc_add(&acc, row*2, dy0 * a1,
++                            sdt_dot_i8_32(c1 + k*32, y0[ib*4 + k].qs));
++                sdt_acc_add(&acc, row*2, dy0 * a2,
++                            sdt_dot_i8_32(c2 + k*32, y0[ib*4 + k].qs));
 +                if (nrc == 2) {
 +                    const float dy1 = GGML_CPU_FP16_TO_FP32(y1[ib*4 + k].d);
-+                    sdt_dot_n9p_32(xr[ib].qs + k*12, y1[ib*4 + k].qs, &d1, &d2);
-+                    sdt_acc_add(&acc, row*2 + 1, dy1 * a1, d1);
-+                    sdt_acc_add(&acc, row*2 + 1, dy1 * a2, d2);
++                    sdt_acc_add(&acc, row*2 + 1, dy1 * a1,
++                                sdt_dot_i8_32(c1 + k*32, y1[ib*4 + k].qs));
++                    sdt_acc_add(&acc, row*2 + 1, dy1 * a2,
++                                sdt_dot_i8_32(c2 + k*32, y1[ib*4 + k].qs));
 +                }
 +            }
 +        }
@@ -888,15 +896,20 @@ index 603f51c..ce0943b 100644
 +        }
 +        for (int row = 0; row < nrc; ++row) {
 +            const block_sdt_v6p * xr = row == 0 ? x0 : x1;
-+            const float d = GGML_CPU_FP16_TO_FP32(xr[ib].d);
++            const float scale = GGML_CPU_FP16_TO_FP32(xr[ib].scale);
++            const float mn = GGML_CPU_FP16_TO_FP32(xr[ib].min);
 +            for (int k = 0; k < 4; ++k) {
 +                const float dy0 = GGML_CPU_FP16_TO_FP32(y0[ib*4 + k].d);
-+                sdt_acc_add(&acc, row*2, dy0 * d,
++                sdt_acc_add(&acc, row*2, dy0 * scale,
 +                            sdt_dot_v6p_32(xr[ib].qs + k*24, y0[ib*4 + k].qs));
++                sdt_acc_add(&acc, row*2, dy0 * mn,
++                            sdt_dot_splat(sdt_sum_q32(y0[ib*4 + k].qs)));
 +                if (nrc == 2) {
 +                    const float dy1 = GGML_CPU_FP16_TO_FP32(y1[ib*4 + k].d);
-+                    sdt_acc_add(&acc, row*2 + 1, dy1 * d,
++                    sdt_acc_add(&acc, row*2 + 1, dy1 * scale,
 +                                sdt_dot_v6p_32(xr[ib].qs + k*24, y1[ib*4 + k].qs));
++                    sdt_acc_add(&acc, row*2 + 1, dy1 * mn,
++                                sdt_dot_splat(sdt_sum_q32(y1[ib*4 + k].qs)));
 +                }
 +            }
 +        }
@@ -940,7 +953,7 @@ index 603f51c..ce0943b 100644
  void ggml_vec_dot_q4_1_q8_1_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
      const int qk = QK8_1;
      const int nb = n / qk;
-@@ -1486,20 +2035,118 @@ static void ggml_vec_dot_i2_i8_s_1x1(int n, float * s, size_t bs, const void * v
+@@ -1486,20 +2046,118 @@ static void ggml_vec_dot_i2_i8_s_1x1(int n, float * s, size_t bs, const void * v
          int sumi = hsum_i32_8(accu);
          s[row] = (float)sumi;
      }
@@ -995,8 +1008,7 @@ index 603f51c..ce0943b 100644
 +                    acc[C] = vdotq_s32(acc[C], w1, vld1q_s8(yc[C] + b * 128 + OFF + 16)); \
 +                } \
 +            } while (0)
- #else
--    // Scalar fallback
++#else
 +#define GGML_I2S_NEON_KC(SHIFT, OFF, C) do { \
 +                if (col + (C) < nrc) { \
 +                    const int8x16_t w0 = vreinterpretq_s8_u8(vandq_u8(vshlq_u8(p0, vdupq_n_s8(-(SHIFT))), mask)); \
@@ -1043,7 +1055,8 @@ index 603f51c..ce0943b 100644
 +            s[(col + c) * bs] = (float)sum;
 +        }
 +    }
-+#else
+ #else
+-    // Scalar fallback
 +    // Scalar fallback: same ACT_PARALLEL semantics and raw-code
 +    // interleaved layout as the NEON path above.
      const uint8_t * x = (const uint8_t *)vx;
@@ -1091,10 +1104,10 @@ index d4bc87a..55dbfab 100644
  void ggml_vec_dot_q5_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  void ggml_vec_dot_q5_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 diff --git a/ggml/src/ggml-quants.c b/ggml/src/ggml-quants.c
-index 08dd367..378cabe 100644
+index 08dd367..bbe20cf 100644
 --- a/ggml/src/ggml-quants.c
 +++ b/ggml/src/ggml-quants.c
-@@ -2411,6 +2411,192 @@ void dequantize_row_tq2_0(const block_tq2_0 * GGML_RESTRICT x, float * GGML_REST
+@@ -2411,6 +2411,209 @@ void dequantize_row_tq2_0(const block_tq2_0 * GGML_RESTRICT x, float * GGML_REST
      }
  }
  
@@ -1253,10 +1266,26 @@ index 08dd367..378cabe 100644
 +    for (int64_t i = 0; i < nb; ++i) {
 +        const float a1 = GGML_FP16_TO_FP32(x[i].a1);
 +        const float a2 = GGML_FP16_TO_FP32(x[i].a2);
++        int8_t c1[SDT_BLCK_SIZE], c2[SDT_BLCK_SIZE];
++        for (int plane = 0; plane < 2; ++plane) {
++            const uint8_t * qs = x[i].qs + plane * 26;
++            int8_t * c = plane == 0 ? c1 : c2;
++            for (int chunk = 0; chunk < 3; ++chunk) {
++                for (int i2 = 0; i2 < 8; ++i2) {
++                    int v = qs[chunk*8 + i2];
++                    for (int d = 0; d < 5; ++d) {
++                        c[chunk*40 + d*8 + i2] = (int8_t) (v % 3 - 1);
++                        v /= 3;
++                    }
++                }
++            }
++            int v = qs[24];
++            for (int d = 0; d < 5; ++d) { c[120 + d] = (int8_t) (v % 3 - 1); v /= 3; }
++            v = qs[25];
++            for (int d = 0; d < 3; ++d) { c[125 + d] = (int8_t) (v % 3 - 1); v /= 3; }
++        }
 +        for (int j = 0; j < SDT_BLCK_SIZE; ++j) {
-+            const int idx = sdt_unpack_bits(x[i].qs, j, 3);
-+            y[i*SDT_BLCK_SIZE + j] = a1 * (float) (idx / 3 - 1) +
-+                                     a2 * (float) (idx % 3 - 1);
++            y[i*SDT_BLCK_SIZE + j] = a1 * (float) c1[j] + a2 * (float) c2[j];
 +        }
 +    }
 +}
@@ -1265,9 +1294,10 @@ index 08dd367..378cabe 100644
 +    assert(k % SDT_BLCK_SIZE == 0);
 +    const int64_t nb = k / SDT_BLCK_SIZE;
 +    for (int64_t i = 0; i < nb; ++i) {
-+        const float d = GGML_FP16_TO_FP32(x[i].d);
++        const float scale = GGML_FP16_TO_FP32(x[i].scale);
++        const float mn = GGML_FP16_TO_FP32(x[i].min);
 +        for (int j = 0; j < SDT_BLCK_SIZE; ++j) {
-+            y[i*SDT_BLCK_SIZE + j] = d * (float) (sdt_unpack_bits(x[i].qs, j, 6) - 31);
++            y[i*SDT_BLCK_SIZE + j] = scale * (float) sdt_unpack_bits(x[i].qs, j, 6) + mn;
 +        }
 +    }
 +}
@@ -1287,7 +1317,7 @@ index 08dd367..378cabe 100644
  // ====================== "True" 2-bit (de)-quantization
  
  void dequantize_row_iq2_xxs(const block_iq2_xxs * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
-@@ -5574,6 +5760,78 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
+@@ -5574,6 +5777,78 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
                  VALIDATE_ROW_DATA_D_F16_IMPL(block_iq4_nl, data, nb);
              } break;
  
@@ -2111,10 +2141,10 @@ index d271b55..580a35d 100644
      res->t_logits = cur;
 diff --git a/src/sdt-convert.cpp b/src/sdt-convert.cpp
 new file mode 100644
-index 0000000..28c78dd
+index 0000000..4845509
 --- /dev/null
 +++ b/src/sdt-convert.cpp
-@@ -0,0 +1,1112 @@
+@@ -0,0 +1,1150 @@
 +// SDT GGUF conversion: experimental SDT files (type ids 1000/1001/1002,
 +// sectioned blobs) -> ggml-native GGUF (types 43/44/45, per-block
 +// layout, separate .row_bias tensors for T1/T2; vocab6 has none).
@@ -2764,8 +2794,15 @@ index 0000000..28c78dd
 +            const uint8_t * blob = data.data() + file_off;
 +            const uint16_t * scales = (const uint16_t *) (blob + code_bytes);
 +            const uint16_t * mins = scales + n_blocks;
++            bool i8p = false;
++            if (!is_i4 && p.packed) {
++                i8p = true;
++                for (uint64_t j = 0; j < n_codes; ++j) {
++                    if (blob[j] > 63) { i8p = false; break; }
++                }
++            }
 +            Converted c;
-+            const size_t block_size = is_i4 ? 68 : 132;
++            const size_t block_size = is_i4 ? 68 : i8p ? 102 : 132;
 +            c.blocks.resize((size_t) mul64(n_blocks, block_size, "int tensor"));
 +            for (uint64_t idx = 0; idx < n_blocks; ++idx) {
 +                const float scale = fp16_to_fp32(scales[idx]);
@@ -2784,6 +2821,10 @@ index 0000000..28c78dd
 +                    const uint16_t mn16 = fp32_to_fp16(mn_shift);
 +                    std::memcpy(blk + 64, &scales[idx], 2);
 +                    std::memcpy(blk + 66, &mn16, 2);
++                } else if (i8p) {
++                    pack_bits(blob + idx * kGroupSize, kGroupSize, 6, blk);
++                    std::memcpy(blk + 96, &scales[idx], 2);
++                    std::memcpy(blk + 98, &mins[idx], 2);
 +                } else {
 +                    for (int j = 0; j < kGroupSize; ++j) {
 +                        blk[j] = (uint8_t) ((int) blob[idx * kGroupSize + j] - 128);
@@ -2799,6 +2840,7 @@ index 0000000..28c78dd
 +            tensors.push_back({info.name,
 +                               {cols_padded, rows},
 +                               is_i4 ? (uint32_t) GGML_TYPE_SDT_I4
++                               : i8p ? (uint32_t) GGML_TYPE_SDT_V6P
 +                                     : (uint32_t) GGML_TYPE_SDT_I8,
 +                               kept.blocks.data(), kept.blocks.size()});
 +            continue;
@@ -2968,7 +3010,10 @@ index 0000000..28c78dd
 +                            code6[j] = (uint8_t) (codes[j] + 31);
 +                        }
 +                        pack_bits(code6, kGroupSize, 6, blk);
-+                        std::memcpy(blk + 100, &scales[idx], 2);
++                        std::memcpy(blk + 96, &scales[idx], 2);
++                        const uint16_t mn16 = fp32_to_fp16(
++                            -31.0f * fp16_to_fp32(scales[idx]));
++                        std::memcpy(blk + 98, &mn16, 2);
 +                    } else {
 +                        std::memcpy(blk, codes, kGroupSize);
 +                        std::memcpy(blk + kGroupSize, &scales[idx], 2);
@@ -3148,13 +3193,36 @@ index 0000000..28c78dd
 +                    continue;
 +                }
 +                if (make_n9p) {
++                    // Exact trit-plane packed: each plane 26B.
++                    // 3 chunks of 40: byte i holds codes i, i+8,
++                    // i+16, i+24, i+32 as base-3 digits. Tail 8
++                    // codes in 2 bytes. 52B codes + 4B scales.
 +                    const int8_t * c2 =
 +                        code2.data() + (size_t) (o * cols_padded + g * kGroupSize);
-+                    uint8_t idx9[kGroupSize];
-+                    for (int j = 0; j < kGroupSize; ++j) {
-+                        idx9[j] = (uint8_t) ((c1[j] + 1) * 3 + (c2[j] + 1));
-+                    }
-+                    pack_bits(idx9, kGroupSize, 3, blk);
++                    auto pack_trit = [](const int8_t * c, uint8_t * out) {
++                        for (int chunk = 0; chunk < 3; ++chunk) {
++                            for (int i = 0; i < 8; ++i) {
++                                int v = 0, mul = 1;
++                                for (int d = 0; d < 5; ++d) {
++                                    v += (c[chunk*40 + d*8 + i] + 1) * mul;
++                                    mul *= 3;
++                                }
++                                out[chunk*8 + i] = (uint8_t) v;
++                            }
++                        }
++                        int v = 0, mul = 1;
++                        for (int d = 0; d < 5; ++d) {
++                            v += (c[120 + d] + 1) * mul; mul *= 3;
++                        }
++                        out[24] = (uint8_t) v;
++                        v = 0; mul = 1;
++                        for (int d = 0; d < 3; ++d) {
++                            v += (c[125 + d] + 1) * mul; mul *= 3;
++                        }
++                        out[25] = (uint8_t) v;
++                    };
++                    pack_trit(c1, blk);
++                    pack_trit(c2, blk + 26);
 +                    std::memcpy(blk + 52, &alpha1[idx], 2);
 +                    std::memcpy(blk + 54, &alpha2[idx], 2);
 +                    continue;
