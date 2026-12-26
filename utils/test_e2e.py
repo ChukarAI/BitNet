@@ -276,7 +276,8 @@ def main():
     # (embedding + head as vocab6, Stage 6 operating point).
     for tag, maker_args in (("default", []), ("vocab6", ["--vocab6"]),
                             ("v4", ["--v4"]), ("tied9", ["--tied9"]),
-                            ("head_i4", ["--head-i4"])):
+                            ("head_i4", ["--head-i4"]),
+                            ("nibble9", ["--nibble9"])):
         model = os.path.join(tmp, f"tiny-qwen3-sdt-{tag}.gguf")
         npz_path = os.path.join(tmp, f"tiny-qwen3-sdt-{tag}.npz")
         r = run([sys.executable, MAKER, "--output", model,
