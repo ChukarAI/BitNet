@@ -1,5 +1,5 @@
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index b02fd48..3c54ced 100644
+index b02fd48..bfcb47f 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -431,7 +431,24 @@ extern "C" {
@@ -28,21 +28,28 @@ index b02fd48..3c54ced 100644
      };
  
      // precision
-@@ -586,6 +603,8 @@ extern "C" {
+@@ -586,6 +603,9 @@ extern "C" {
  
          GGML_OP_GLU,
  
 +        GGML_OP_SDT_RCO, // sparse residual correction matvec (SDT fork)
++        GGML_OP_SDT_HEAD_SCREEN, // INT4 approx head + exact top-K rerank (SDT fork)
 +
          GGML_OP_COUNT,
      };
  
-@@ -1040,6 +1059,9 @@ extern "C" {
+@@ -1040,6 +1060,15 @@ extern "C" {
              struct ggml_context * ctx,
              struct ggml_tensor  * a);
  
 +    // SDT sparse residual corrections: rco header+entries, x F32 [cols, n]
 +    GGML_API struct ggml_tensor * ggml_sdt_rco(struct ggml_context * ctx, struct ggml_tensor * rco, struct ggml_tensor * x);
++
++    // SDT head screening (opt-in sdt.head_screen): approx INT4 head
++    // logits for all rows, exact rerank of top-k rows, tail shifted
++    // by mean exact-minus-approx delta. Single token only.
++    // approx/exact are [cols, rows], x is F32 [cols, 1].
++    GGML_API struct ggml_tensor * ggml_sdt_head_screen(struct ggml_context * ctx, struct ggml_tensor * approx, struct ggml_tensor * exact, struct ggml_tensor * x, int k);
 +
      GGML_API struct ggml_tensor * ggml_cumsum(
          struct ggml_context * ctx,
@@ -192,7 +199,7 @@ index a51b37d..cc4221f 100644
  // weight is represented as x = a * q
  // 16 blocks of 16 elements each
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index ec88ef2..0ca6050 100644
+index ec88ef2..6565268 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -417,6 +417,60 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
@@ -283,7 +290,7 @@ index ec88ef2..0ca6050 100644
                          // Slow path: process rows one by one
                          for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
                              vec_dot(ne00, &tmp[ir0 - iir0], 0,
-@@ -1945,6 +2001,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+@@ -1945,6 +2001,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
              {
                  ggml_compute_forward_sum_rows(params, tensor);
              } break;
@@ -291,10 +298,22 @@ index ec88ef2..0ca6050 100644
 +            {
 +                ggml_compute_forward_sdt_rco(params, tensor);
 +            } break;
++        case GGML_OP_SDT_HEAD_SCREEN:
++            {
++                ggml_compute_forward_sdt_head_screen(params, tensor);
++            } break;
          case GGML_OP_CUMSUM:
              {
                  ggml_compute_forward_cumsum(params, tensor);
-@@ -2396,6 +2456,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+@@ -2385,6 +2449,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+         case GGML_OP_CUMSUM:
+         case GGML_OP_TRI:
+         case GGML_OP_FILL:
++        case GGML_OP_SDT_HEAD_SCREEN:
+             {
+                 n_tasks = n_threads;
+             } break;
+@@ -2396,6 +2461,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
          case GGML_OP_COS:
          case GGML_OP_SUM:
          case GGML_OP_SUM_ROWS:
@@ -303,10 +322,18 @@ index ec88ef2..0ca6050 100644
          case GGML_OP_ARGMAX:
              {
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index a7d6ecb..808fb70 100644
+index a7d6ecb..ec886ee 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -1453,6 +1453,45 @@ void ggml_compute_forward_cumsum(
+@@ -8,6 +8,7 @@
+ #include "unary-ops.h"
+ #include "vec.h"
+ #include "ggml-quants.h"
++#include "quants.h"
+ 
+ #include <algorithm>
+ #include <cfloat>
+@@ -1453,6 +1454,125 @@ void ggml_compute_forward_cumsum(
      }
  }
  
@@ -349,10 +376,90 @@ index a7d6ecb..808fb70 100644
 +    }
 +}
 +
++
++// ggml_compute_forward_sdt_head_screen (SDT fork, opt-in)
++// dst = joined logits [rows, 1]: INT4 approx head for all rows
++// (multithreaded by rows), exact rerank of top-K rows, tail
++// shifted by mean exact-minus-approx delta over the top-K.
++// Activation quantized Q8_0 once per thread copy, matching the
++// vec_dot semantics of the exact matmul path.
++
++void ggml_compute_forward_sdt_head_screen(
++        const struct ggml_compute_params * params,
++        struct ggml_tensor * dst) {
++    const struct ggml_tensor * approx = dst->src[0];
++    const struct ggml_tensor * exact  = dst->src[1];
++    const struct ggml_tensor * x      = dst->src[2];
++    GGML_ASSERT(approx->type == GGML_TYPE_SDT_I4);
++    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[1] == 1);
++    const int64_t cols = approx->ne[0];
++    const int64_t rows = approx->ne[1];
++    GGML_ASSERT(exact->ne[0] == cols && exact->ne[1] == rows);
++    GGML_ASSERT(dst->ne[0] == rows && dst->ne[1] == 1);
++    GGML_ASSERT(cols % 128 == 0);
++    const int64_t k_req = ((const int32_t *) dst->op_params)[0];
++    const int64_t k = k_req < rows ? k_req : rows;
++
++    // Q8_0 activation, private copy per thread (cols is small).
++    std::vector<uint8_t> q8((size_t) (cols / 32) * 34);
++    quantize_row_q8_0((const float *) x->data, q8.data(), cols);
++
++    float * out = (float *) dst->data;
++    const size_t approx_row = (size_t) (cols / 128) * 68;
++    const int64_t dr = (rows + params->nth - 1) / params->nth;
++    const int64_t r0 = dr * params->ith;
++    const int64_t r1 = r0 + dr < rows ? r0 + dr : rows;
++    for (int64_t r = r0; r < r1; ++r) {
++        ggml_vec_dot_sdt_i4((int) cols, &out[r], 0,
++            (const char *) approx->data + r * approx_row, approx_row,
++            q8.data(), 0, 1);
++    }
++    ggml_barrier(params->threadpool);
++    if (params->ith != 0) return;
++
++    // Top-K by approx logit.
++    std::vector<int64_t> idx((size_t) rows);
++    for (int64_t r = 0; r < rows; ++r) idx[(size_t) r] = r;
++    if (k < rows) {
++        std::nth_element(idx.begin(), idx.begin() + k, idx.end(),
++            [&](int64_t a, int64_t b) { return out[a] > out[b]; });
++    }
++    // Exact rerank + mean delta.
++    const size_t exact_block = exact->type == GGML_TYPE_SDT_V6P ? 102
++                             : exact->type == GGML_TYPE_SDT_I8  ? 132 : 130;
++    const size_t exact_row = (size_t) (cols / 128) * exact_block;
++    std::vector<float> exact_logit((size_t) k);
++    double delta_sum = 0.0;
++    for (int64_t i = 0; i < k; ++i) {
++        const int64_t r = idx[(size_t) i];
++        const void * wrow = (const char *) exact->data + r * exact_row;
++        float v = 0.0f;
++        switch (exact->type) {
++            case GGML_TYPE_SDT_V6P:
++                ggml_vec_dot_sdt_v6p((int) cols, &v, 0, wrow, exact_row, q8.data(), 0, 1); break;
++            case GGML_TYPE_SDT_I8:
++                ggml_vec_dot_sdt_i8((int) cols, &v, 0, wrow, exact_row, q8.data(), 0, 1); break;
++            default:
++                ggml_vec_dot_sdt_v6((int) cols, &v, 0, wrow, exact_row, q8.data(), 0, 1); break;
++        }
++        exact_logit[(size_t) i] = v;
++        delta_sum += (double) v - (double) out[r];
++    }
++    const float delta = k > 0 ? (float) (delta_sum / (double) k) : 0.0f;
++    std::vector<char> in_top((size_t) rows, 0);
++    for (int64_t i = 0; i < k; ++i) in_top[(size_t) idx[(size_t) i]] = 1;
++    for (int64_t r = 0; r < rows; ++r) {
++        if (!in_top[(size_t) r]) out[r] += delta;
++    }
++    for (int64_t i = 0; i < k; ++i) {
++        out[idx[(size_t) i]] = exact_logit[(size_t) i];
++    }
++}
++
  // ggml_compute_forward_sum_rows
  
  static void ggml_compute_forward_sum_rows_f32(
-@@ -5026,6 +5065,15 @@ void ggml_compute_forward_get_rows(
+@@ -5026,6 +5146,15 @@ void ggml_compute_forward_get_rows(
          case GGML_TYPE_IQ4_XS:
          case GGML_TYPE_IQ3_S:
          case GGML_TYPE_IQ2_S:
@@ -369,14 +476,15 @@ index a7d6ecb..808fb70 100644
                  ggml_compute_forward_get_rows_q(params, dst);
              } break;
 diff --git a/ggml/src/ggml-cpu/ops.h b/ggml/src/ggml-cpu/ops.h
-index a8e18c7..2fa2530 100644
+index a8e18c7..fb8676b 100644
 --- a/ggml/src/ggml-cpu/ops.h
 +++ b/ggml/src/ggml-cpu/ops.h
-@@ -34,6 +34,7 @@ void ggml_compute_forward_add1(const struct ggml_compute_params * params, struct
+@@ -34,6 +34,8 @@ void ggml_compute_forward_add1(const struct ggml_compute_params * params, struct
  void ggml_compute_forward_acc(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_sum(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_sum_rows(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 +void ggml_compute_forward_sdt_rco(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++void ggml_compute_forward_sdt_head_screen(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_cumsum(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_mean(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_argmax(const struct ggml_compute_params * params, struct ggml_tensor * dst);
@@ -1428,7 +1536,7 @@ index 50bc29f..375234c 100644
  GGML_API void dequantize_row_iq2_xs (const block_iq2_xs  * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
  GGML_API void dequantize_row_iq2_s  (const block_iq2_s   * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index fcf1f13..12df5de 100644
+index fcf1f13..c7c3b47 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -953,6 +953,75 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
@@ -1507,33 +1615,35 @@ index fcf1f13..12df5de 100644
  };
  
  const struct ggml_type_traits * ggml_get_type_traits(enum ggml_type type) {
-@@ -1105,9 +1174,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+@@ -1105,9 +1174,12 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
      "OPT_STEP_SGD",
  
      "GLU",
 +
 +    "SDT_RCO",
++    "SDT_HEAD_SCREEN",
  };
  
 -static_assert(GGML_OP_COUNT == 97, "GGML_OP_COUNT != 97");
-+static_assert(GGML_OP_COUNT == 98, "GGML_OP_COUNT != 98");
++static_assert(GGML_OP_COUNT == 99, "GGML_OP_COUNT != 99");
  
  static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
      "none",
-@@ -1216,9 +1287,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+@@ -1216,9 +1288,12 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
      "sgd(x)",
  
      "glu(x)",
 +
 +    "sdt_rco(rco, x)",
++    "sdt_head_screen(approx, exact, x)",
  };
  
 -static_assert(GGML_OP_COUNT == 97, "GGML_OP_COUNT != 97");
-+static_assert(GGML_OP_COUNT == 98, "GGML_OP_COUNT != 98");
++static_assert(GGML_OP_COUNT == 99, "GGML_OP_COUNT != 99");
  
  static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
  
-@@ -2504,6 +2577,29 @@ struct ggml_tensor * ggml_sum_rows(
+@@ -2504,6 +2579,55 @@ struct ggml_tensor * ggml_sum_rows(
      return result;
  }
  
@@ -1557,6 +1667,32 @@ index fcf1f13..12df5de 100644
 +    result->op     = GGML_OP_SDT_RCO;
 +    result->src[0] = rco;
 +    result->src[1] = x;
++    return result;
++}
++
++// ggml_sdt_head_screen: see ggml.h. Result F32 [rows, 1].
++
++struct ggml_tensor * ggml_sdt_head_screen(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * approx,
++        struct ggml_tensor  * exact,
++        struct ggml_tensor  * x,
++        int                   k) {
++    GGML_ASSERT(approx->type == GGML_TYPE_SDT_I4);
++    GGML_ASSERT(exact->type == GGML_TYPE_SDT_V6P ||
++                exact->type == GGML_TYPE_SDT_V6 ||
++                exact->type == GGML_TYPE_SDT_I8);
++    GGML_ASSERT(x->type == GGML_TYPE_F32);
++    GGML_ASSERT(approx->ne[0] == exact->ne[0] && approx->ne[1] == exact->ne[1]);
++    GGML_ASSERT(x->ne[0] == approx->ne[0] && x->ne[1] == 1);
++    GGML_ASSERT(k > 0);
++    int64_t ne[GGML_MAX_DIMS] = { approx->ne[1], 1, 1, 1 };
++    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 2, ne);
++    result->op     = GGML_OP_SDT_HEAD_SCREEN;
++    result->src[0] = approx;
++    result->src[1] = exact;
++    result->src[2] = x;
++    ((int32_t *) result->op_params)[0] = k;
 +    return result;
 +}
 +
@@ -1971,7 +2107,7 @@ index c476026..9df58d6 100644
  
      std::map<std::string, llama_tensor_weight, weight_name_comparer> weights_map;
 diff --git a/src/llama-model.h b/src/llama-model.h
-index 5a43edd..8d6ce6d 100644
+index 5a43edd..d248cf2 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
 @@ -260,6 +260,18 @@ struct llama_layer {
@@ -2007,18 +2143,21 @@ index 5a43edd..8d6ce6d 100644
      struct ggml_tensor * ffn_act    = nullptr;
      struct ggml_tensor * ffn_exp_probs_b = nullptr;
      struct ggml_tensor * ffn_gate_tid2eid = nullptr;
-@@ -572,6 +591,9 @@ struct llama_model {
+@@ -572,6 +591,12 @@ struct llama_model {
      struct ggml_tensor * output_norm_b   = nullptr;
      struct ggml_tensor * output          = nullptr;
      struct ggml_tensor * output_b        = nullptr;
 +    // SDT row_bias for the lm_head (see wq_sdt_b above).
 +    struct ggml_tensor * output_sdt_b    = nullptr;
 +    struct ggml_tensor * output_sdt_rco  = nullptr;
++    // SDT head screening approx INT4 head (opt-in sdt.head_screen,
++    // derived by the converter at load, never in the file).
++    struct ggml_tensor * output_head_approx = nullptr;
      struct ggml_tensor * output_norm_enc = nullptr;
  
  
 diff --git a/src/models/qwen3.cpp b/src/models/qwen3.cpp
-index d271b55..580a35d 100644
+index d271b55..bcc884f 100644
 --- a/src/models/qwen3.cpp
 +++ b/src/models/qwen3.cpp
 @@ -16,6 +16,12 @@ void llama_model_qwen3::load_arch_tensors(llama_model_loader &) {
@@ -2034,17 +2173,18 @@ index d271b55..580a35d 100644
  
      // output
      output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
-@@ -24,6 +30,9 @@ void llama_model_qwen3::load_arch_tensors(llama_model_loader &) {
+@@ -24,6 +30,10 @@ void llama_model_qwen3::load_arch_tensors(llama_model_loader &) {
      if (output == NULL) {
          output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
      }
 +    // SDT row_bias for the lm_head (only present in SDT files).
 +    output_sdt_b = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight.row_bias"), {n_vocab}, TENSOR_NOT_REQUIRED);
 +    output_sdt_rco = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight.rco"), {0, 1}, TENSOR_NOT_REQUIRED);
++    output_head_approx = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight.head_approx"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
  
      // output rerank head
      cls_out = create_tensor(tn(LLM_TENSOR_CLS_OUT, "weight"), {n_embd, hparams.n_cls_out}, TENSOR_NOT_REQUIRED);
-@@ -36,6 +45,16 @@ void llama_model_qwen3::load_arch_tensors(llama_model_loader &) {
+@@ -36,6 +46,16 @@ void llama_model_qwen3::load_arch_tensors(llama_model_loader &) {
          create_tensor_qkv(layer, i, n_embd, n_embd_head_k * n_head, n_embd_gqa, n_embd_gqa, 0);
          layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_k * n_head, n_embd}, 0);
  
@@ -2061,7 +2201,7 @@ index d271b55..580a35d 100644
          layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), {n_embd_head_k}, 0);
          layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {n_embd_head_k}, 0);
  
-@@ -44,6 +63,14 @@ void llama_model_qwen3::load_arch_tensors(llama_model_loader &) {
+@@ -44,6 +64,14 @@ void llama_model_qwen3::load_arch_tensors(llama_model_loader &) {
          layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, 0);
          layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);
  
@@ -2076,7 +2216,7 @@ index d271b55..580a35d 100644
          // BitNet per-projection input norms (optional)
          layer.attn_q_norm_in   = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM_IN,   "weight", i), {n_embd}, TENSOR_NOT_REQUIRED);
          layer.attn_k_norm_in   = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM_IN,   "weight", i), {n_embd}, TENSOR_NOT_REQUIRED);
-@@ -109,15 +136,15 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
+@@ -109,15 +137,15 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
              }
  
              // compute Q and K and RoPE them
@@ -2095,7 +2235,7 @@ index d271b55..580a35d 100644
              cb(Vcur, "Vcur_raw", il);
              Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
  
-@@ -154,6 +181,16 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
+@@ -154,6 +182,16 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
  
                  cur = build_lora_mm(model.layers[il].wo, cur);
                  cb(cur, "attn_o_out", il);
@@ -2112,7 +2252,7 @@ index d271b55..580a35d 100644
              } else {
                  cur = build_attn(inp_attn,
                          model.layers[il].wo, model.layers[il].wo_b, model.layers[il].wo_s,
-@@ -208,6 +245,21 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
+@@ -208,6 +246,21 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
  
              cur = build_lora_mm(model.layers[il].ffn_down, cur);
              cb(cur, "ffn_down", il);
@@ -2134,21 +2274,31 @@ index d271b55..580a35d 100644
          } else {
              cur = build_ffn(cur,
                      model.layers[il].ffn_up,   NULL, model.layers[il].ffn_up_s,
-@@ -236,7 +288,7 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
+@@ -235,8 +288,16 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
+     cb(cur, "result_norm", -1);
      res->t_embd = cur;
  
-     // lm_head
+-    // lm_head
 -    cur = build_lora_mm(model.output, cur, model.output_s);
-+    cur = build_sdt_mm(model.output, model.output_sdt_b, cur, model.output_s, model.output_sdt_rco);
++    // lm_head. Head screening (opt-in) only for single-token
++    // decode with no row_bias/RCO on the head; anything else
++    // falls back to the exact matmul path.
++    if (model.output_head_approx && !model.output_sdt_b &&
++        !model.output_sdt_rco && cur->ne[1] == 1) {
++        cur = ggml_sdt_head_screen(ctx0, model.output_head_approx,
++                                   model.output, cur, 256);
++    } else {
++        cur = build_sdt_mm(model.output, model.output_sdt_b, cur, model.output_s, model.output_sdt_rco);
++    }
  
      cb(cur, "result_output", -1);
      res->t_logits = cur;
 diff --git a/src/sdt-convert.cpp b/src/sdt-convert.cpp
 new file mode 100644
-index 0000000..1816c7e
+index 0000000..a8a1b54
 --- /dev/null
 +++ b/src/sdt-convert.cpp
-@@ -0,0 +1,1154 @@
+@@ -0,0 +1,1221 @@
 +// SDT GGUF conversion: experimental SDT files (type ids 1000/1001/1002,
 +// sectioned blobs) -> ggml-native GGUF (types 43/44/45, per-block
 +// layout, separate .row_bias tensors for T1/T2; vocab6 has none).
@@ -2425,6 +2575,25 @@ index 0000000..1816c7e
 +    }
 +}
 +
++// Head screening approx block: exact asym6 group (codes 0..63,
++// w = code*scale + mn) -> canonical INT4 block (68B). Derived at
++// load only, never stored in the file. Approximate by design;
++// exact top-K rerank happens in GGML_OP_SDT_HEAD_SCREEN.
++void pack_head_approx_block(const uint8_t * codes63, float scale,
++                            float mn, uint8_t * blk) {
++    uint8_t code4[kGroupSize];
++    for (int j = 0; j < kGroupSize; ++j) {
++        int v = (int) std::lround(codes63[j] * 15.0f / 63.0f);
++        code4[j] = (uint8_t) (v < 0 ? 0 : v > 15 ? 15 : v);
++    }
++    pack_nibble_canon(code4, blk);
++    const float scale4 = scale * 63.0f / 15.0f;
++    const uint16_t sc = fp32_to_fp16(scale4);
++    const uint16_t mn16 = fp32_to_fp16(mn + 8.0f * scale4);
++    std::memcpy(blk + 64, &sc, 2);
++    std::memcpy(blk + 66, &mn16, 2);
++}
++
 +// Byte rANS decoder (format v4 entropy types): freq normalized
 +// to 4096, state flushed as u32 LE at stream start, renorm bytes
 +// follow. Transcodes on load to fixed codes; resident layout is
@@ -2525,6 +2694,7 @@ index 0000000..1816c7e
 +    bool tied9 = false;
 +    bool nibble9 = false;
 +    bool packed = false;
++    bool head_screen = false;
 +    uint32_t head_i4 = 0;
 +    uint32_t alignment = 32;
 +    std::vector<KvEntry> kv;
@@ -2582,6 +2752,12 @@ index 0000000..1816c7e
 +            if (!r.u32(v)) fail("truncated metadata value");
 +            if (v > 1) fail("sdt.packed must be 0 or 1");
 +            p.packed = v == 1;
++        } else if (key == "sdt.head_screen") {
++            if (type != 4) fail("sdt.head_screen must be u32");
++            uint32_t v = 0;
++            if (!r.u32(v)) fail("truncated metadata value");
++            if (v > 1) fail("sdt.head_screen must be 0 or 1");
++            p.head_screen = v == 1;
 +        } else if (key == "sdt.head_i4") {
 +            if (type != 4) fail("sdt.head_i4 must be u32");
 +            if (!r.u32(p.head_i4)) fail("truncated metadata value");
@@ -2847,6 +3023,25 @@ index 0000000..1816c7e
 +                               : i8p ? (uint32_t) GGML_TYPE_SDT_V6P
 +                                     : (uint32_t) GGML_TYPE_SDT_I8,
 +                               kept.blocks.data(), kept.blocks.size()});
++            // Head screening: asym6 lm_head (codes <= 63) also gets
++            // a derived INT4 approx head. Any other shape/type
++            // simply gets no approx tensor and the graph falls
++            // back to the exact path.
++            if (p.head_screen && i8p && info.name == "output.weight") {
++                Converted ca;
++                ca.blocks.resize((size_t) mul64(n_blocks, 68, "head approx"));
++                for (uint64_t idx = 0; idx < n_blocks; ++idx) {
++                    pack_head_approx_block(blob + idx * kGroupSize,
++                        fp16_to_fp32(scales[idx]), fp16_to_fp32(mins[idx]),
++                        ca.blocks.data() + idx * 68);
++                }
++                owned.push_back(std::move(ca));
++                const Converted & kept_a = owned.back();
++                tensors.push_back({info.name + ".head_approx",
++                                   {cols_padded, rows},
++                                   (uint32_t) GGML_TYPE_SDT_I4,
++                                   kept_a.blocks.data(), kept_a.blocks.size()});
++            }
 +            continue;
 +        }
 +
@@ -2979,7 +3174,13 @@ index 0000000..1816c7e
 +            // the KLD cost before any file enables it.
 +            const bool head_i4 = p.head_i4 == 1 && info.name == "output.weight";
 +            const bool v6p = p.packed && !head_i4;
++            const bool screen = p.head_screen && !head_i4 &&
++                                info.name == "output.weight";
 +            Converted c;
++            Converted ca;
++            if (screen) {
++                ca.blocks.resize((size_t) mul64(n_blocks, 68, "head approx"));
++            }
 +            const size_t block_size = head_i4 ? 68 : v6p ? 102 : kGroupSize + 2;
 +            c.blocks.resize((size_t) mul64(n_blocks, block_size, "vocab6 tensor"));
 +            for (uint64_t o = 0; o < rows; ++o) {
@@ -3022,6 +3223,14 @@ index 0000000..1816c7e
 +                        std::memcpy(blk, codes, kGroupSize);
 +                        std::memcpy(blk + kGroupSize, &scales[idx], 2);
 +                    }
++                    if (screen) {
++                        uint8_t code63[kGroupSize];
++                        for (int j = 0; j < kGroupSize; ++j) {
++                            code63[j] = (uint8_t) (codes[j] + 31);
++                        }
++                        pack_head_approx_block(code63, d, -31.0f * d,
++                            ca.blocks.data() + idx * 68);
++                    }
 +                }
 +            }
 +            owned.push_back(std::move(c));
@@ -3032,6 +3241,14 @@ index 0000000..1816c7e
 +                               : v6p ? (uint32_t) GGML_TYPE_SDT_V6P
 +                                       : (uint32_t) GGML_TYPE_SDT_V6,
 +                               kept.blocks.data(), kept.blocks.size()});
++            if (screen) {
++                owned.push_back(std::move(ca));
++                const Converted & kept_a = owned.back();
++                tensors.push_back({info.name + ".head_approx",
++                                   {cols_padded, rows},
++                                   (uint32_t) GGML_TYPE_SDT_I4,
++                                   kept_a.blocks.data(), kept_a.blocks.size()});
++            }
 +            continue;
 +        }
 +

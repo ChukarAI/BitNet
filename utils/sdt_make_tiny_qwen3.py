@@ -250,7 +250,7 @@ def _bool(v):
 VOCAB_EOS_ID = 256  # "<|endoftext|>"
 
 
-def build(seed=1234, vocab=False, vocab6=False, v4=False, tied9=False, head_i4=False, nibble9=False, packed=False):
+def build(seed=1234, vocab=False, vocab6=False, v4=False, tied9=False, head_i4=False, nibble9=False, packed=False, head_screen=False):
     # With --vocab the model gets a minimal real BPE vocab (GPT-2 byte
     # tokens + one <|endoftext|>) so the server can tokenize text
     # prompts; without it the model keeps tokenizer "no_vocab" (the
@@ -377,6 +377,7 @@ def build(seed=1234, vocab=False, vocab6=False, v4=False, tied9=False, head_i4=F
         ("sdt.head_i4", MT_UINT32, _u32(1 if head_i4 else 0)),
         ("sdt.nibble9", MT_UINT32, _u32(1 if nibble9 else 0)),
         ("sdt.packed", MT_UINT32, _u32(1 if packed else 0)),
+        ("sdt.head_screen", MT_UINT32, _u32(1 if head_screen else 0)),
         ("sdt.cols", MT_ARRAY, _arr_u64(cols_list)),
     ]
     if vocab:
@@ -452,6 +453,9 @@ def main(argv=None):
                     help="sdt.packed metadata: resident packed kernel")
     ap.add_argument("--nibble9", action="store_true",
                     help="sdt.nibble9 metadata: exact pair-nibble kernel")
+    ap.add_argument("--head-screen", action="store_true",
+                    help="sdt.head_screen metadata: INT4 approx head "
+                         "+ exact top-256 rerank (implies packed)")
     ap.add_argument("--head-i4", action="store_true",
                     help="sdt.head_i4 metadata: converter turns the "
                          "vocab6 lm_head into INT4")
@@ -463,8 +467,8 @@ def main(argv=None):
                     "(format v3, Stage 6 operating point)")
     args = ap.parse_args(argv)
     tensors, metadata, banks, f32t = build(seed=args.seed, vocab=args.vocab,
-                                           vocab6=args.vocab6 or args.v4 or args.head_i4 or args.packed,
-                                           v4=args.v4, tied9=args.tied9, head_i4=args.head_i4, nibble9=args.nibble9, packed=args.packed)
+                                           vocab6=args.vocab6 or args.v4 or args.head_i4 or args.packed or args.head_screen,
+                                           v4=args.v4, tied9=args.tied9, head_i4=args.head_i4, nibble9=args.nibble9, packed=args.packed or args.head_screen, head_screen=args.head_screen)
     n_bytes = write_gguf(tensors, metadata, args.output)
     save = {}
     for name, bank in banks.items():

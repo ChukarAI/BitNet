@@ -278,7 +278,8 @@ def main():
                             ("v4", ["--v4"]), ("tied9", ["--tied9"]),
                             ("head_i4", ["--head-i4"]),
                             ("nibble9", ["--nibble9"]),
-                            ("packed", ["--packed"])):
+                            ("packed", ["--packed"]),
+                            ("head_screen", ["--head-screen"])):
         model = os.path.join(tmp, f"tiny-qwen3-sdt-{tag}.gguf")
         npz_path = os.path.join(tmp, f"tiny-qwen3-sdt-{tag}.npz")
         r = run([sys.executable, MAKER, "--output", model,
@@ -307,7 +308,9 @@ def main():
             err = float(np.abs(ref_logits - got_logits).max())
             # head_i4: INT4 min term goes through Q8_0 sums in the
             # engine vs exact F32 sums in the reference, ~1e-3.
-            tol = 5e-2 if tag == "packed" else 2e-3 if tag == "head_i4" else 1e-6
+            # head_screen: tiny vocab 256 = K, rerank covers every row,
+            # so logits must match the exact packed path (5e-2 tol).
+            tol = 5e-2 if tag in ("packed", "head_screen") else 2e-3 if tag == "head_i4" else 1e-6
             check(err < tol,
                   f"[{tag}] step {i} (tokens {tokens}): llama.cpp vs "
                   f"reference max err {err:.2e}")
