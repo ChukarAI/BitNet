@@ -322,7 +322,7 @@ index ec88ef2..6565268 100644
          case GGML_OP_ARGMAX:
              {
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index a7d6ecb..ec886ee 100644
+index a7d6ecb..c709c59 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
 @@ -8,6 +8,7 @@
@@ -333,7 +333,7 @@ index a7d6ecb..ec886ee 100644
  
  #include <algorithm>
  #include <cfloat>
-@@ -1453,6 +1454,125 @@ void ggml_compute_forward_cumsum(
+@@ -1453,6 +1454,137 @@ void ggml_compute_forward_cumsum(
      }
  }
  
@@ -401,7 +401,10 @@ index a7d6ecb..ec886ee 100644
 +    const int64_t k = k_req < rows ? k_req : rows;
 +
 +    // Q8_0 activation, private copy per thread (cols is small).
-+    std::vector<uint8_t> q8((size_t) (cols / 32) * 34);
++    // thread_local buffers: per-token allocation of the top-K
++    // index arrays measured 4.2 tok/s on Phone 2a (27 Dec).
++    thread_local std::vector<uint8_t> q8;
++    q8.resize((size_t) (cols / 32) * 34);
 +    quantize_row_q8_0((const float *) x->data, q8.data(), cols);
 +
 +    float * out = (float *) dst->data;
@@ -417,18 +420,31 @@ index a7d6ecb..ec886ee 100644
 +    ggml_barrier(params->threadpool);
 +    if (params->ith != 0) return;
 +
-+    // Top-K by approx logit.
-+    std::vector<int64_t> idx((size_t) rows);
-+    for (int64_t r = 0; r < rows; ++r) idx[(size_t) r] = r;
-+    if (k < rows) {
-+        std::nth_element(idx.begin(), idx.begin() + k, idx.end(),
-+            [&](int64_t a, int64_t b) { return out[a] > out[b]; });
++    // Top-K by approx logit: single scan with a min-heap of
++    // size k, no full index array, no nth_element over rows.
++    thread_local std::vector<int64_t> idx;
++    idx.clear();
++    if (k >= rows) {
++        for (int64_t r = 0; r < rows; ++r) idx.push_back(r);
++    } else {
++        auto worse = [&](int64_t a, int64_t b) { return out[a] > out[b]; };
++        for (int64_t r = 0; r < rows; ++r) {
++            if ((int64_t) idx.size() < k) {
++                idx.push_back(r);
++                std::push_heap(idx.begin(), idx.end(), worse);
++            } else if (k > 0 && out[r] > out[idx.front()]) {
++                std::pop_heap(idx.begin(), idx.end(), worse);
++                idx.back() = r;
++                std::push_heap(idx.begin(), idx.end(), worse);
++            }
++        }
 +    }
 +    // Exact rerank + mean delta.
 +    const size_t exact_block = exact->type == GGML_TYPE_SDT_V6P ? 102
 +                             : exact->type == GGML_TYPE_SDT_I8  ? 132 : 130;
 +    const size_t exact_row = (size_t) (cols / 128) * exact_block;
-+    std::vector<float> exact_logit((size_t) k);
++    thread_local std::vector<float> exact_logit;
++    exact_logit.resize((size_t) k);
 +    double delta_sum = 0.0;
 +    for (int64_t i = 0; i < k; ++i) {
 +        const int64_t r = idx[(size_t) i];
@@ -446,11 +462,7 @@ index a7d6ecb..ec886ee 100644
 +        delta_sum += (double) v - (double) out[r];
 +    }
 +    const float delta = k > 0 ? (float) (delta_sum / (double) k) : 0.0f;
-+    std::vector<char> in_top((size_t) rows, 0);
-+    for (int64_t i = 0; i < k; ++i) in_top[(size_t) idx[(size_t) i]] = 1;
-+    for (int64_t r = 0; r < rows; ++r) {
-+        if (!in_top[(size_t) r]) out[r] += delta;
-+    }
++    for (int64_t r = 0; r < rows; ++r) out[r] += delta;
 +    for (int64_t i = 0; i < k; ++i) {
 +        out[idx[(size_t) i]] = exact_logit[(size_t) i];
 +    }
@@ -459,7 +471,7 @@ index a7d6ecb..ec886ee 100644
  // ggml_compute_forward_sum_rows
  
  static void ggml_compute_forward_sum_rows_f32(
-@@ -5026,6 +5146,15 @@ void ggml_compute_forward_get_rows(
+@@ -5026,6 +5158,15 @@ void ggml_compute_forward_get_rows(
          case GGML_TYPE_IQ4_XS:
          case GGML_TYPE_IQ3_S:
          case GGML_TYPE_IQ2_S:
