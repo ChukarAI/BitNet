@@ -2145,10 +2145,10 @@ index d271b55..580a35d 100644
      res->t_logits = cur;
 diff --git a/src/sdt-convert.cpp b/src/sdt-convert.cpp
 new file mode 100644
-index 0000000..4845509
+index 0000000..1816c7e
 --- /dev/null
 +++ b/src/sdt-convert.cpp
-@@ -0,0 +1,1150 @@
+@@ -0,0 +1,1154 @@
 +// SDT GGUF conversion: experimental SDT files (type ids 1000/1001/1002,
 +// sectioned blobs) -> ggml-native GGUF (types 43/44/45, per-block
 +// layout, separate .row_bias tensors for T1/T2; vocab6 has none).
@@ -3131,8 +3131,12 @@ index 0000000..4845509
 +            c.row_bias[(size_t) o] = b;
 +        }
 +        const bool make_t9 = is_t2 && p.tied9 && !p.nibble9;
-+        const bool make_n9 = is_t2 && p.nibble9 && !p.packed;
-+        const bool make_n9p = is_t2 && p.packed;
++        // packed = head-only packing (V6P) + nibble body.
++        // Trit-plane packed body measured 2.7 tok/s on Phone 2a
++        // (27 Dec): unpack cost ate the traffic saving. N9P type
++        // stays for experiments, converter no longer selects it.
++        const bool make_n9 = is_t2 && (p.nibble9 || p.packed);
++        const bool make_n9p = false;
 +        const size_t block_size = make_t9 ? 66 : make_n9p ? 56 : (is_t2 ? 68 : 34);
 +        c.blocks.resize((size_t) mul64(n_blocks, block_size, "sdt tensor"));
 +        for (uint64_t o = 0; o < rows; ++o) {
