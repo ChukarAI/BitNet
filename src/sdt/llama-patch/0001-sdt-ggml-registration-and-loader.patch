@@ -381,10 +381,10 @@ index a8e18c7..2fa2530 100644
  void ggml_compute_forward_mean(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_argmax(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cpu/quants.c b/ggml/src/ggml-cpu/quants.c
-index 603f51c..53f909e 100644
+index 603f51c..f37fa16 100644
 --- a/ggml/src/ggml-cpu/quants.c
 +++ b/ggml/src/ggml-cpu/quants.c
-@@ -207,7 +207,567 @@ void ggml_vec_dot_q4_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
+@@ -207,7 +207,571 @@ void ggml_vec_dot_q4_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
      *s = sumf;
  }
  
@@ -815,8 +815,12 @@ index 603f51c..53f909e 100644
 +    for (int chunk = 0; chunk < 3; ++chunk) {
 +        uint16x8_t v = vmovl_u8(vld1_u8(qs + chunk*8));
 +        for (int d = 0; d < 5; ++d) {
-+            uint16x8_t qq = vshrq_n_u16(
-+                vmulq_u16(v, vdupq_n_u16(21846)), 16);
++            // div3 magic needs 32-bit product; 16-bit mul wraps
++            uint16x4_t qlo = vmovn_u32(vshrq_n_u32(
++                vmull_u16(vget_low_u16(v), vdup_n_u16(21846)), 16));
++            uint16x4_t qhi = vmovn_u32(vshrq_n_u32(
++                vmull_u16(vget_high_u16(v), vdup_n_u16(21846)), 16));
++            uint16x8_t qq = vcombine_u16(qlo, qhi);
 +            uint16x8_t r = vsubq_u16(v, vmulq_u16(qq, vdupq_n_u16(3)));
 +            vst1_s8(c + chunk*40 + d*8,
 +                    vsub_s8(vmovn_u16(r), vdup_n_s8(1)));
@@ -953,7 +957,7 @@ index 603f51c..53f909e 100644
  void ggml_vec_dot_q4_1_q8_1_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
      const int qk = QK8_1;
      const int nb = n / qk;
-@@ -1486,20 +2046,118 @@ static void ggml_vec_dot_i2_i8_s_1x1(int n, float * s, size_t bs, const void * v
+@@ -1486,20 +2050,118 @@ static void ggml_vec_dot_i2_i8_s_1x1(int n, float * s, size_t bs, const void * v
          int sumi = hsum_i32_8(accu);
          s[row] = (float)sumi;
      }
