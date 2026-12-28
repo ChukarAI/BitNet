@@ -199,7 +199,7 @@ index a51b37d..cc4221f 100644
  // weight is represented as x = a * q
  // 16 blocks of 16 elements each
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index ec88ef2..9f1c5ce 100644
+index ec88ef2..18ce723 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -417,6 +417,60 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
@@ -290,7 +290,7 @@ index ec88ef2..9f1c5ce 100644
                          // Slow path: process rows one by one
                          for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
                              vec_dot(ne00, &tmp[ir0 - iir0], 0,
-@@ -1260,6 +1316,31 @@ static void ggml_compute_forward_mul_mat_one_chunk(
+@@ -1260,6 +1316,42 @@ static void ggml_compute_forward_mul_mat_one_chunk(
          return;
      }
  
@@ -319,10 +319,21 @@ index ec88ef2..9f1c5ce 100644
 +        return;
 +    }
 +
++    // SDT prefill path: M>8 token tiles through decode-once.
++    if (ne11 > 8 && ne12 == 1 && ne13 == 1 &&
++        ne02 == 1 && ne03 == 1 &&
++        (src1_cont || src1->type != vec_dot_type) &&
++        ggml_sdt_mul_mat_prefill(type, ne00,
++            src0->data, nb01, wdata, row_size,
++            (float *) dst->data, nb1,
++            ir0_start, ir0_end, ir1_start, ir1_end - ir1_start)) {
++        return;
++    }
++
      for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
          for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
              for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ir1 += num_rows_per_vec_dot) {
-@@ -1945,6 +2026,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+@@ -1945,6 +2037,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
              {
                  ggml_compute_forward_sum_rows(params, tensor);
              } break;
@@ -337,7 +348,7 @@ index ec88ef2..9f1c5ce 100644
          case GGML_OP_CUMSUM:
              {
                  ggml_compute_forward_cumsum(params, tensor);
-@@ -2385,6 +2474,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+@@ -2385,6 +2485,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
          case GGML_OP_CUMSUM:
          case GGML_OP_TRI:
          case GGML_OP_FILL:
@@ -345,7 +356,7 @@ index ec88ef2..9f1c5ce 100644
              {
                  n_tasks = n_threads;
              } break;
-@@ -2396,6 +2486,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+@@ -2396,6 +2497,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
          case GGML_OP_COS:
          case GGML_OP_SUM:
          case GGML_OP_SUM_ROWS:
@@ -533,10 +544,10 @@ index a8e18c7..fb8676b 100644
  void ggml_compute_forward_mean(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_argmax(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cpu/quants.c b/ggml/src/ggml-cpu/quants.c
-index 603f51c..deeb0b5 100644
+index 603f51c..34c40f3 100644
 --- a/ggml/src/ggml-cpu/quants.c
 +++ b/ggml/src/ggml-cpu/quants.c
-@@ -207,7 +207,1069 @@ void ggml_vec_dot_q4_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
+@@ -207,7 +207,1171 @@ void ggml_vec_dot_q4_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
      *s = sumf;
  }
  
@@ -1315,12 +1326,7 @@ index 603f51c..deeb0b5 100644
 +        return false;
 +    }
 +#if defined(__ARM_NEON)
-+    if (type != GGML_TYPE_SDT_N9) {
-+        // Stack-plane kernel unmeasured on NEON for other
-+        // types; keep generic vec_dot there.
-+        return false;
-+    }
-+    {
++    if (type == GGML_TYPE_SDT_N9) {
 +        // Register decode-once: unpack each 32-code chunk once
 +        // into registers, dot with all tokens. The previous
 +        // stack-plane version stored/reloaded 256B of codes
@@ -1369,6 +1375,68 @@ index 603f51c..deeb0b5 100644
 +        }
 +        return true;
 +    }
++    if (type == GGML_TYPE_SDT_V6P || type == GGML_TYPE_SDT_I4) {
++        // Register decode-once for the asym head/elastic types:
++        // extract each 32-code chunk once, dot with all tokens.
++        const int64_t nb = ne00 / SDT_BLCK_SIZE;
++        const size_t blk_size = ggml_type_size(type);
++        const uint8x16_t sel = (uint8x16_t) {
++            0,0,1,2,3,3,4,5,6,6,7,8,9,9,10,11 };
++        const int8x16_t sh = (int8x16_t) {
++            0,-6,-4,-2,0,-6,-4,-2,0,-6,-4,-2,0,-6,-4,-2 };
++        const uint8x16_t m15 = vdupq_n_u8(0x0F);
++        const int8x16_t m8 = vdupq_n_s8(8);
++        for (int64_t ir0 = ir0_start; ir0 < ir0_end; ++ir0) {
++            const char * x = (const char *) src0 + ir0 * nb01;
++            float32x4_t acc[8];
++            for (int64_t t = 0; t < n_tokens; ++t) acc[t] = vdupq_n_f32(0.0f);
++            for (int64_t ib = 0; ib < nb; ++ib) {
++                if (ib + 2 < nb) __builtin_prefetch(x + (ib + 2) * blk_size, 0, 0);
++                float scale, mn;
++                if (type == GGML_TYPE_SDT_V6P) {
++                    const block_sdt_v6p * b = (const block_sdt_v6p *) (x + ib * blk_size);
++                    scale = GGML_CPU_FP16_TO_FP32(b->scale);
++                    mn = GGML_CPU_FP16_TO_FP32(b->min);
++                } else {
++                    const block_sdt_i4 * b = (const block_sdt_i4 *) (x + ib * blk_size);
++                    scale = GGML_CPU_FP16_TO_FP32(b->scale);
++                    mn = GGML_CPU_FP16_TO_FP32(b->min);
++                }
++                for (int k = 0; k < 4; ++k) {
++                    int8x16_t clo, chi;
++                    if (type == GGML_TYPE_SDT_V6P) {
++                        const block_sdt_v6p * b = (const block_sdt_v6p *) (x + ib * blk_size);
++                        clo = vreinterpretq_s8_u8(sdt_extract16_c(b->qs + k*24, sel, sh));
++                        chi = vreinterpretq_s8_u8(sdt_extract16_c(b->qs + k*24 + 12, sel, sh));
++                    } else {
++                        const block_sdt_i4 * b = (const block_sdt_i4 *) (x + ib * blk_size);
++                        const uint8x16_t pk = vld1q_u8(b->qs + k*16);
++                        clo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(pk, m15)), m8);
++                        chi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(pk, 4)), m8);
++                    }
++                    for (int64_t t = 0; t < n_tokens; ++t) {
++                        const block_q8_0 * y = (const block_q8_0 *)
++                            ((const char *) wdata + (tok_start + t) * q8_row_size) + ib*4 + k;
++                        int32x4_t d = vdupq_n_s32(0);
++                        d = ggml_vdotq_s32(d, clo, vld1q_s8(y->qs));
++                        d = ggml_vdotq_s32(d, chi, vld1q_s8(y->qs + 16));
++                        float32x4_t tmp = vmulq_n_f32(vcvtq_f32_s32(d), scale);
++                        tmp = vfmaq_n_f32(tmp,
++                            vcvtq_f32_s32(vsetq_lane_s32(sdt_sum_q32(y->qs), vdupq_n_s32(0), 0)), mn);
++                        acc[t] = vfmaq_n_f32(acc[t], tmp, GGML_CPU_FP16_TO_FP32(y->d));
++                    }
++                }
++            }
++            for (int64_t t = 0; t < n_tokens; ++t) {
++                float * out = (float *) ((char *) dst + (tok_start + t) * nb1) + ir0;
++                *out = vaddvq_f32(acc[t]);
++            }
++        }
++        return true;
++    }
++    // Stack-plane kernel unmeasured on NEON for other types;
++    // keep generic vec_dot there.
++    return false;
 +#endif
 +    const int64_t nb = ne00 / SDT_BLCK_SIZE;
 +    const size_t blk_size = ggml_type_size(type);
@@ -1407,6 +1475,51 @@ index 603f51c..deeb0b5 100644
 +            *out = acc[t].v[0];
 +#endif
 +        }
++    }
++    return true;
++}
++
++// Prefill kernel (M>8): token tiles through decode-once.
++// Generic chunk unpacks every weight block once per 2 tokens;
++// here once per tile. Tile 8 keeps 8 float accumulators in
++// NEON registers alongside the unpacked code chunk. Exact:
++// same integer dots and per-token accumulation order as
++// vec_dot. Phone prefill 2026-12-28: SDT 5 tok/s vs
++// Q3_K_S 12 tok/s at 2 threads; generic path was the gap.
++bool ggml_sdt_mul_mat_prefill(enum ggml_type type, int64_t ne00,
++        const void * src0, size_t nb01,
++        const void * wdata, size_t q8_row_size,
++        float * dst, size_t nb1,
++        int64_t ir0_start, int64_t ir0_end,
++        int64_t tok_start, int64_t n_tokens) {
++    if (n_tokens <= 8 || ne00 % SDT_BLCK_SIZE != 0) {
++        return false;
++    }
++    switch (type) {
++        case GGML_TYPE_SDT_N9: case GGML_TYPE_SDT_V6P:
++        case GGML_TYPE_SDT_I4:
++            break;
++#if !defined(__ARM_NEON)
++        case GGML_TYPE_SDT_T2: case GGML_TYPE_SDT_T1:
++        case GGML_TYPE_SDT_T9: case GGML_TYPE_SDT_V6:
++        case GGML_TYPE_SDT_I8:
++            break;
++#endif
++        default:
++            return false;
++    }
++    const int64_t tile = 8;
++    for (int64_t t0 = 0; t0 < n_tokens; ) {
++        int64_t tn = n_tokens - t0 < tile ? n_tokens - t0 : tile;
++        if (n_tokens - t0 - tn == 1) {
++            tn = 7; // avoid a single-token leftover tile
++        }
++        if (!ggml_sdt_mul_mat_decode_once(type, ne00, src0, nb01,
++                wdata, q8_row_size, dst, nb1,
++                ir0_start, ir0_end, tok_start + t0, tn)) {
++            return false;
++        }
++        t0 += tn;
 +    }
 +    return true;
 +}
@@ -1607,7 +1720,7 @@ index 603f51c..deeb0b5 100644
  void ggml_vec_dot_q4_1_q8_1_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
      const int qk = QK8_1;
      const int nb = n / qk;
-@@ -1486,20 +2548,118 @@ static void ggml_vec_dot_i2_i8_s_1x1(int n, float * s, size_t bs, const void * v
+@@ -1486,20 +2650,118 @@ static void ggml_vec_dot_i2_i8_s_1x1(int n, float * s, size_t bs, const void * v
          int sumi = hsum_i32_8(accu);
          s[row] = (float)sumi;
      }
@@ -1662,8 +1775,7 @@ index 603f51c..deeb0b5 100644
 +                    acc[C] = vdotq_s32(acc[C], w1, vld1q_s8(yc[C] + b * 128 + OFF + 16)); \
 +                } \
 +            } while (0)
- #else
--    // Scalar fallback
++#else
 +#define GGML_I2S_NEON_KC(SHIFT, OFF, C) do { \
 +                if (col + (C) < nrc) { \
 +                    const int8x16_t w0 = vreinterpretq_s8_u8(vandq_u8(vshlq_u8(p0, vdupq_n_s8(-(SHIFT))), mask)); \
@@ -1710,7 +1822,8 @@ index 603f51c..deeb0b5 100644
 +            s[(col + c) * bs] = (float)sum;
 +        }
 +    }
-+#else
+ #else
+-    // Scalar fallback
 +    // Scalar fallback: same ACT_PARALLEL semantics and raw-code
 +    // interleaved layout as the NEON path above.
      const uint8_t * x = (const uint8_t *)vx;
@@ -1735,10 +1848,10 @@ index 603f51c..deeb0b5 100644
  #endif
  }
 diff --git a/ggml/src/ggml-cpu/quants.h b/ggml/src/ggml-cpu/quants.h
-index d4bc87a..58432ab 100644
+index d4bc87a..567b354 100644
 --- a/ggml/src/ggml-cpu/quants.h
 +++ b/ggml/src/ggml-cpu/quants.h
-@@ -39,6 +39,34 @@ void quantize_row_iq4_xs (const float * GGML_RESTRICT x, void * GGML_RESTRICT y,
+@@ -39,6 +39,43 @@ void quantize_row_iq4_xs (const float * GGML_RESTRICT x, void * GGML_RESTRICT y,
  // Dot product
  void ggml_vec_dot_q1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  void ggml_vec_dot_q4_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
@@ -1765,6 +1878,15 @@ index d4bc87a..58432ab 100644
 +        float * dst,
 +        int64_t ir0_start, int64_t ir0_end);
 +bool ggml_sdt_mul_mat_decode_once(enum ggml_type type, int64_t ne00,
++        const void * src0, size_t nb01,
++        const void * wdata, size_t q8_row_size,
++        float * dst, size_t nb1,
++        int64_t ir0_start, int64_t ir0_end,
++        int64_t tok_start, int64_t n_tokens);
++// Prefill path (M>8): token tiles through decode-once, so each
++// weight block is unpacked once per tile instead of per 2 tokens
++// in the generic chunk. Returns false for unhandled types.
++bool ggml_sdt_mul_mat_prefill(enum ggml_type type, int64_t ne00,
 +        const void * src0, size_t nb01,
 +        const void * wdata, size_t q8_row_size,
 +        float * dst, size_t nb1,
