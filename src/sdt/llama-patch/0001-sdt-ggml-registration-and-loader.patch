@@ -2307,10 +2307,10 @@ index d271b55..bcc884f 100644
      res->t_logits = cur;
 diff --git a/src/sdt-convert.cpp b/src/sdt-convert.cpp
 new file mode 100644
-index 0000000..a8a1b54
+index 0000000..e7d12d0
 --- /dev/null
 +++ b/src/sdt-convert.cpp
-@@ -0,0 +1,1221 @@
+@@ -0,0 +1,1224 @@
 +// SDT GGUF conversion: experimental SDT files (type ids 1000/1001/1002,
 +// sectioned blobs) -> ggml-native GGUF (types 43/44/45, per-block
 +// layout, separate .row_bias tensors for T1/T2; vocab6 has none).
@@ -2769,7 +2769,10 @@ index 0000000..a8a1b54
 +            uint32_t v = 0;
 +            if (!r.u32(v)) fail("truncated metadata value");
 +            if (v > 1) fail("sdt.head_screen must be 0 or 1");
-+            p.head_screen = v == 1;
++            // Screening measured 4.2 then 3.3 tok/s on Phone 2a
++            // (27-28 Dec) vs 6.5 exact baseline: disabled.
++            // Metadata accepted for compatibility, never selects.
++            p.head_screen = false; (void) v;
 +        } else if (key == "sdt.head_i4") {
 +            if (type != 4) fail("sdt.head_i4 must be u32");
 +            if (!r.u32(p.head_i4)) fail("truncated metadata value");
