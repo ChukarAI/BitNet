@@ -521,10 +521,10 @@ index a8e18c7..fb8676b 100644
  void ggml_compute_forward_mean(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_argmax(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cpu/quants.c b/ggml/src/ggml-cpu/quants.c
-index 603f51c..80b3882 100644
+index 603f51c..b6a0476 100644
 --- a/ggml/src/ggml-cpu/quants.c
 +++ b/ggml/src/ggml-cpu/quants.c
-@@ -207,7 +207,741 @@ void ggml_vec_dot_q4_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
+@@ -207,7 +207,752 @@ void ggml_vec_dot_q4_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
      *s = sumf;
  }
  
@@ -1223,6 +1223,17 @@ index 603f51c..80b3882 100644
 +    if (n_tokens < 2 || n_tokens > 8 || ne00 % SDT_BLCK_SIZE != 0) {
 +        return false;
 +    }
++#if defined(__ARM_NEON)
++    // Phone regression after this path landed (2026-12-28):
++    // decode 3.4-3.7 tok/s vs 5.2 sustained before, prefill
++    // 39 tokens in 26.4s. M=1 decode and M=39 prefill never
++    // enter here (gate above), but app-side batch chunking can
++    // split prefill/verify into 2..8-token mul_mat calls, and
++    // this stack-plane kernel is unmeasured on NEON. Keep the
++    // generic vec_dot path on ARM until an on-device bench
++    // proves this kernel faster there.
++    return false;
++#endif
 +    const int64_t nb = ne00 / SDT_BLCK_SIZE;
 +    const size_t blk_size = ggml_type_size(type);
 +    const bool dual = (type == GGML_TYPE_SDT_N9 || type == GGML_TYPE_SDT_T2);
@@ -1267,7 +1278,7 @@ index 603f51c..80b3882 100644
  void ggml_vec_dot_q4_1_q8_1_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
      const int qk = QK8_1;
      const int nb = n / qk;
-@@ -1486,20 +2220,118 @@ static void ggml_vec_dot_i2_i8_s_1x1(int n, float * s, size_t bs, const void * v
+@@ -1486,20 +2231,118 @@ static void ggml_vec_dot_i2_i8_s_1x1(int n, float * s, size_t bs, const void * v
          int sumi = hsum_i32_8(accu);
          s[row] = (float)sumi;
      }
