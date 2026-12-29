@@ -579,4 +579,79 @@ std::vector<float> dequantize(const Tensor & t) {
     return out;
 }
 
+std::vector<float> dequantize_row(const Tensor & t, int64_t row) {
+    if (t.shape.size() != 2) fail("dequantize_row needs 2D tensor " + t.name);
+    int64_t rows = t.shape[0], cols = t.shape[1];
+    if (row < 0 || row >= rows) fail("dequantize_row row range " + t.name);
+    if (t.resident.empty()) fail("dequantize_row on dropped tensor " + t.name);
+    std::vector<float> out((size_t) cols);
+    const uint8_t * r = t.resident.data();
+    uint64_t base = (uint64_t) row * (uint64_t) cols;
+    if (t.kind == Kind::F32) {
+        std::memcpy(out.data(), r + base * 4, (size_t) cols * 4);
+        return out;
+    }
+    if (t.kind == Kind::RawBf16) {
+        for (int64_t i = 0; i < cols; ++i) {
+            uint64_t idx = base + (uint64_t) i;
+            uint32_t bits = ((uint32_t) r[2*idx] | ((uint32_t) r[2*idx+1] << 8)) << 16;
+            std::memcpy(&out[(size_t) i], &bits, 4);
+        }
+        return out;
+    }
+    // Quantized kinds: groups of 128 consecutive flat codes.
+    uint64_t groups = t.n_codes / 128;
+    float beta = 0.0f;
+    if (t.kind == Kind::N9) {
+        uint16_t bh;
+        std::memcpy(&bh, r + groups * 68 + (uint64_t) row * 2, 2);
+        beta = fp16_to_fp32(bh);
+    }
+    uint8_t codes[128];
+    uint64_t cur_group = UINT64_MAX;
+    float p0 = 0, p1 = 0;  // N9: a1,a2. I4/I8: scale, min_shift.
+    for (int64_t i = 0; i < cols; ++i) {
+        uint64_t idx = base + (uint64_t) i;
+        uint64_t g = idx / 128;
+        int j = (int) (idx % 128);
+        if (g != cur_group) {
+            cur_group = g;
+            if (t.kind == Kind::N9) {
+                const uint8_t * blk = r + g * 68;
+                unpack_nibble_canon(blk, codes);
+                uint16_t a1h, a2h;
+                std::memcpy(&a1h, blk + 64, 2);
+                std::memcpy(&a2h, blk + 66, 2);
+                p0 = fp16_to_fp32(a1h);
+                p1 = fp16_to_fp32(a2h);
+            } else if (t.kind == Kind::I4) {
+                const uint8_t * blk = r + g * 68;
+                unpack_nibble_canon(blk, codes);
+                uint16_t sch, mnh;
+                std::memcpy(&sch, blk + 64, 2);
+                std::memcpy(&mnh, blk + 66, 2);
+                p0 = fp16_to_fp32(sch);
+                p1 = fp16_to_fp32(mnh);
+            } else {  // I8
+                const uint8_t * blk = r + g * 132;
+                std::memcpy(codes, blk, 128);
+                uint16_t sch, mnh;
+                std::memcpy(&sch, blk + 128, 2);
+                std::memcpy(&mnh, blk + 130, 2);
+                p0 = fp16_to_fp32(sch);
+                p1 = fp16_to_fp32(mnh);
+            }
+        }
+        if (t.kind == Kind::N9) {
+            int id = codes[j];
+            out[(size_t) i] = p0 * (id / 3 - 1) + p1 * (id % 3 - 1) + beta;
+        } else if (t.kind == Kind::I4) {
+            out[(size_t) i] = p0 * ((int) codes[j] - 8) + p1;
+        } else {
+            out[(size_t) i] = p0 * (float) (int8_t) codes[j] + p1;
+        }
+    }
+    return out;
+}
+
 }  // namespace tucy

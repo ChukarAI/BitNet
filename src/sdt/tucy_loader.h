@@ -51,4 +51,8 @@ Model load(const std::string & path, bool keep = true);
 // for roundtrip tests. N9 includes beta. F32/RawBf16 widen exactly.
 std::vector<float> dequantize(const Tensor & t);
 
+// Dequantize a single row of a 2D tensor (embedding lookup) without
+// materializing the whole matrix. Exact same values as dequantize.
+std::vector<float> dequantize_row(const Tensor & t, int64_t row);
+
 }  // namespace tucy

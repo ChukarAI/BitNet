@@ -6,6 +6,11 @@
 #include <cstring>
 #include <stdexcept>
 
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+#include <arm_neon.h>
+#define TUCY_NEON_DOT 1
+#endif
+
 namespace tucy {
 namespace {
 
@@ -89,6 +94,247 @@ std::vector<float> linear(const std::vector<float> & x, int64_t seq,
         }
     return y;
 }
+
+// Exact single weight from resident blocks (flat index), for the
+// unaligned-width fallback. No full dequantize.
+float weight_at(const Tensor & t, uint64_t idx) {
+    const uint8_t * r = t.resident.data();
+    uint64_t g = idx / 128;
+    int j = (int) (idx % 128);
+    auto gp = [&](const uint8_t * blk, int off) {
+        uint16_t h;
+        std::memcpy(&h, blk + off, 2);
+        return fp16_to_f32(h);
+    };
+    auto nib = [&](const uint8_t * blk) {
+        int k = j / 32, i = j % 32;
+        uint8_t b = blk[k * 16 + (i % 16)];
+        return (int) (i < 16 ? (b & 0xF) : (b >> 4));
+    };
+    if (t.kind == Kind::N9) {
+        const uint8_t * blk = r + g * 68;
+        int id = nib(blk);
+        uint64_t groups = t.n_codes / 128;
+        uint64_t row = idx / (uint64_t) t.shape[1];
+        uint16_t bh;
+        std::memcpy(&bh, r + groups * 68 + row * 2, 2);
+        return gp(blk, 64) * (id / 3 - 1) + gp(blk, 66) * (id % 3 - 1)
+             + fp16_to_f32(bh);
+    }
+    if (t.kind == Kind::I4) {
+        const uint8_t * blk = r + g * 68;
+        return gp(blk, 64) * (nib(blk) - 8) + gp(blk, 66);
+    }
+    const uint8_t * blk = r + g * 132;  // I8
+    return gp(blk, 128) * (float) (int8_t) blk[j] + gp(blk, 130);
+}
+
+// int8 codes x int16 activations, exact integer dot. Chunk is 32,
+// |code| <= 127 and |q| <= 32767, so |dot| <= 133M fits int32.
+int32_t dot_i8_i16(const int8_t * a, const int16_t * b, int64_t n) {
+#ifdef TUCY_NEON_DOT
+    int32x4_t acc = vdupq_n_s32(0);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        int8x16_t ca = vld1q_s8(a + i);
+        int16x8_t lo = vmovl_s8(vget_low_s8(ca));
+        int16x8_t hi = vmovl_s8(vget_high_s8(ca));
+        acc = vmlal_s16(acc, vget_low_s16(lo), vld1_s16(b + i));
+        acc = vmlal_s16(acc, vget_high_s16(lo), vld1_s16(b + i + 4));
+        acc = vmlal_s16(acc, vget_low_s16(hi), vld1_s16(b + i + 8));
+        acc = vmlal_s16(acc, vget_high_s16(hi), vld1_s16(b + i + 12));
+    }
+    int32_t s = vaddvq_s32(acc);
+    for (; i < n; i++) s += (int32_t) a[i] * b[i];
+    return s;
+#else
+    int32_t s = 0;
+    for (int64_t i = 0; i < n; i++) s += (int32_t) a[i] * b[i];
+    return s;
+#endif
+}
+
+}  // namespace
+
+std::vector<float> quant_linear(const Tensor & t,
+                                const std::vector<float> & x, int64_t seq,
+                                int64_t in, int64_t out,
+                                const std::vector<float> * bias) {
+    if (t.kind != Kind::N9 && t.kind != Kind::I4 && t.kind != Kind::I8)
+        fail("quant_linear on non-quantized tensor " + t.name);
+    if (t.resident.empty()) fail("quant_linear on dropped tensor " + t.name);
+    if (in <= 0 || out <= 0 || seq <= 0) fail("quant_linear dims");
+    if ((uint64_t) in * (uint64_t) out != t.n_codes)
+        fail("quant_linear shape for " + t.name);
+    if ((int64_t) x.size() != seq * in) fail("quant_linear input size");
+    if (bias && (int64_t) bias->size() != out) fail("quant_linear bias size");
+    std::vector<float> y((size_t) seq * out);
+
+    if (in % 128 != 0) {
+        // Exact fp32 code decode on the fly (fixture widths).
+        for (int64_t s = 0; s < seq; s++)
+            for (int64_t o = 0; o < out; o++) {
+                double acc = bias ? (*bias)[(size_t) o] : 0.0;
+                uint64_t base = (uint64_t) o * (uint64_t) in;
+                const float * xr = &x[(size_t) s * in];
+                for (int64_t i = 0; i < in; i++)
+                    acc += (double) weight_at(t, base + (uint64_t) i) * xr[i];
+                y[(size_t) s * out + o] = (float) acc;
+            }
+        return y;
+    }
+
+    // int16 activations: per-32 absmax/32767, dy and sum(q) hoisted
+    // once per call and shared by every row. Rounding is 256x finer
+    // than Q8_0, so logits stay at reference precision (fixture
+    // max_err reported in the test), unlike an 8-bit activation.
+    int64_t nchunk = in / 32;
+    std::vector<int16_t> q((size_t) seq * in);
+    std::vector<float> dy((size_t) seq * nchunk);
+    std::vector<int32_t> sumq((size_t) seq * nchunk);
+    std::vector<double> sumx((size_t) seq, 0.0);
+    for (int64_t s = 0; s < seq; s++) {
+        const float * xr = &x[(size_t) s * in];
+        for (int64_t i = 0; i < in; i++) sumx[(size_t) s] += xr[i];
+        for (int64_t c = 0; c < nchunk; c++) {
+            const float * xc = xr + c * 32;
+            float mx = 0;
+            for (int i = 0; i < 32; i++) mx = std::max(mx, std::fabs(xc[i]));
+            float d = mx / 32767.0f;
+            dy[(size_t) s * nchunk + c] = d;
+            int16_t * qc = &q[(size_t) s * in + c * 32];
+            int32_t sq = 0;
+            if (d == 0) {
+                std::memset(qc, 0, 32 * sizeof(int16_t));
+            } else {
+                float inv = 1.0f / d;
+                for (int i = 0; i < 32; i++) {
+                    float v = std::nearbyint(xc[i] * inv);
+                    v = std::max(-32767.0f, std::min(32767.0f, v));
+                    qc[i] = (int16_t) v;
+                    sq += qc[i];
+                }
+            }
+            sumq[(size_t) s * nchunk + c] = sq;
+        }
+    }
+
+    const uint8_t * r = t.resident.data();
+    int64_t groups_per_row = in / 128;
+    auto gp = [&](const uint8_t * blk, int off) {
+        uint16_t h;
+        std::memcpy(&h, blk + off, 2);
+        return fp16_to_f32(h);
+    };
+    // Row outer, token inner: each weight block is decoded once and
+    // reused for every token in the chunk (decode-once).
+    for (int64_t o = 0; o < out; o++) {
+        float beta = 0;
+        if (t.kind == Kind::N9) {
+            uint64_t groups = t.n_codes / 128;
+            uint16_t bh;
+            std::memcpy(&bh, r + groups * 68 + (uint64_t) o * 2, 2);
+            beta = fp16_to_f32(bh);
+        }
+        for (int64_t s = 0; s < seq; s++) {
+            double acc = bias ? (*bias)[(size_t) o] : 0.0;
+            acc += (double) beta * sumx[(size_t) s];
+            y[(size_t) s * out + o] = (float) acc;
+        }
+        for (int64_t g = 0; g < groups_per_row; g++) {
+            uint64_t flat_g = (uint64_t) o * groups_per_row + g;
+            int8_t code_a[128], code_b[128];
+            const int8_t * pa = code_a;
+            const int8_t * pb = nullptr;
+            float p0 = 0, p1 = 0;
+            if (t.kind == Kind::N9) {
+                const uint8_t * blk = r + flat_g * 68;
+#ifdef TUCY_NEON_DOT
+                // Vector nibble decode + tbl remap idx -> (t1, t2),
+                // same tables as the ggml N9 kernel.
+                static const int8_t t1_tab[16] =
+                    {-1,-1,-1,0,0,0,1,1,1,0,0,0,0,0,0,0};
+                static const int8_t t2_tab[16] =
+                    {-1,0,1,-1,0,1,-1,0,1,0,0,0,0,0,0,0};
+                int8x16_t vt1 = vld1q_s8(t1_tab);
+                int8x16_t vt2 = vld1q_s8(t2_tab);
+                uint8x16_t mask = vdupq_n_u8(0xF);
+                for (int k = 0; k < 4; k++) {
+                    uint8x16_t b = vld1q_u8(blk + k * 16);
+                    uint8x16_t lo = vandq_u8(b, mask);
+                    uint8x16_t hi = vshrq_n_u8(b, 4);
+                    vst1q_s8(code_a + k*32, vqtbl1q_s8(vt1, lo));
+                    vst1q_s8(code_b + k*32, vqtbl1q_s8(vt2, lo));
+                    vst1q_s8(code_a + k*32 + 16, vqtbl1q_s8(vt1, hi));
+                    vst1q_s8(code_b + k*32 + 16, vqtbl1q_s8(vt2, hi));
+                }
+#else
+                for (int k = 0; k < 4; k++)
+                    for (int i = 0; i < 16; i++) {
+                        uint8_t b = blk[k * 16 + i];
+                        int lo = b & 0xF, hi = b >> 4;
+                        code_a[k*32 + i]      = (int8_t) (lo / 3 - 1);
+                        code_b[k*32 + i]      = (int8_t) (lo % 3 - 1);
+                        code_a[k*32 + 16 + i] = (int8_t) (hi / 3 - 1);
+                        code_b[k*32 + 16 + i] = (int8_t) (hi % 3 - 1);
+                    }
+#endif
+                pb = code_b;
+                p0 = gp(blk, 64);
+                p1 = gp(blk, 66);
+            } else if (t.kind == Kind::I4) {
+                const uint8_t * blk = r + flat_g * 68;
+#ifdef TUCY_NEON_DOT
+                uint8x16_t mask = vdupq_n_u8(0xF);
+                int8x16_t eight = vdupq_n_s8(8);
+                for (int k = 0; k < 4; k++) {
+                    uint8x16_t b = vld1q_u8(blk + k * 16);
+                    vst1q_s8(code_a + k*32,
+                             vsubq_s8(vreinterpretq_s8_u8(vandq_u8(b, mask)),
+                                      eight));
+                    vst1q_s8(code_a + k*32 + 16,
+                             vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(b, 4)),
+                                      eight));
+                }
+#else
+                for (int k = 0; k < 4; k++)
+                    for (int i = 0; i < 16; i++) {
+                        uint8_t b = blk[k * 16 + i];
+                        code_a[k*32 + i]      = (int8_t) ((b & 0xF) - 8);
+                        code_a[k*32 + 16 + i] = (int8_t) ((b >> 4) - 8);
+                    }
+#endif
+                p0 = gp(blk, 64);
+                p1 = gp(blk, 66);
+            } else {  // I8: codes already signed in resident
+                const uint8_t * blk = r + flat_g * 132;
+                pa = (const int8_t *) blk;
+                p0 = gp(blk, 128);
+                p1 = gp(blk, 130);
+            }
+            for (int64_t s = 0; s < seq; s++) {
+                const int16_t * qr = &q[(size_t) s * in + g * 128];
+                double acc = 0;
+                for (int c = 0; c < 4; c++) {
+                    int64_t chunk = g * 4 + c;
+                    float d = dy[(size_t) s * nchunk + chunk];
+                    int32_t da = dot_i8_i16(pa + c * 32, qr + c * 32, 32);
+                    if (pb) {
+                        int32_t db = dot_i8_i16(pb + c * 32, qr + c * 32, 32);
+                        acc += (double) d * (p0 * da + p1 * db);
+                    } else {
+                        acc += (double) d * (p0 * da
+                               + p1 * sumq[(size_t) s * nchunk + chunk]);
+                    }
+                }
+                y[(size_t) s * out + o] += (float) acc;
+            }
+        }
+    }
+    return y;
+}
+
+namespace {
 
 void rms_norm(const float * x, const float * w, float * y, int64_t n,
               double eps) {
@@ -199,7 +445,28 @@ Graph::Graph(const Model & model, Config cfg) : model_(model), cfg_(cfg) {
 std::vector<float> Graph::w(const std::string & name) const {
     auto it = by_name_.find(name);
     if (it == by_name_.end()) fail("missing tensor " + name);
+    if (it->second->resident.empty() && it->second->n_codes > 0)
+        fail("tensor dropped from resident " + name);
     return dequantize(*it->second);
+}
+
+std::vector<float> Graph::lin(const std::string & wname,
+                              const std::vector<float> & x, int64_t seq,
+                              int64_t in, int64_t out,
+                              const std::string * bias_name) const {
+    auto it = by_name_.find(wname);
+    if (it == by_name_.end()) fail("missing tensor " + wname);
+    const Tensor & t = *it->second;
+    std::vector<float> bias;
+    const std::vector<float> * bp = nullptr;
+    if (bias_name) {
+        bias = w(*bias_name);
+        bp = &bias;
+    }
+    if (fast_ && (t.kind == Kind::N9 || t.kind == Kind::I4
+                  || t.kind == Kind::I8))
+        return quant_linear(t, x, seq, in, out, bp);
+    return linear(x, seq, in, w(wname), out, bp);
 }
 
 Cache Graph::make_cache(int64_t loops) const {
@@ -222,13 +489,11 @@ std::vector<float> Graph::conditioner(double progress, double budget) const {
     };
     embed(progress, x.data());
     embed(budget, x.data() + d);
-    auto w0 = w("model.loop_conditioner.mlp.0.weight");
-    auto b0 = w("model.loop_conditioner.mlp.0.bias");
-    auto h = linear(x, 1, 2 * d, w0, d, &b0);
+    std::string b0n = "model.loop_conditioner.mlp.0.bias";
+    auto h = lin("model.loop_conditioner.mlp.0.weight", x, 1, 2 * d, d, &b0n);
     for (auto & v : h) v = silu(v);
-    auto w2 = w("model.loop_conditioner.mlp.2.weight");
-    auto b2 = w("model.loop_conditioner.mlp.2.bias");
-    return linear(h, 1, d, w2, d, &b2);
+    std::string b2n = "model.loop_conditioner.mlp.2.bias";
+    return lin("model.loop_conditioner.mlp.2.weight", h, 1, d, d, &b2n);
 }
 
 void Graph::cond_vectors(int64_t layer, int64_t loops, int64_t loop_idx,
@@ -254,9 +519,9 @@ void Graph::cond_vectors(int64_t layer, int64_t loops, int64_t loop_idx,
     }
     std::string pre = layer_prefix(layer) + "loop_conditioning.";
     auto head = [&](const char * name, int64_t out) {
-        auto W = w(pre + name + ".weight");
-        auto b = w(pre + name + ".bias");
-        return linear(cond, 1, cfg_.cond_hidden, W, out, &b);
+        std::string bn = pre + name + ".bias";
+        return lin(pre + name + ".weight", cond, 1, cfg_.cond_hidden,
+                   out, &bn);
     };
     scale = head("gamma_head", h);
     for (auto & v : scale) v += 1.0f;
@@ -267,6 +532,14 @@ void Graph::cond_vectors(int64_t layer, int64_t loops, int64_t loop_idx,
 }
 
 uint64_t Graph::precompute_conditioning() {
+    if (!precomp_.empty()) {
+        uint64_t bytes = 0;
+        for (auto & kv : precomp_) bytes += 2 * kv.second.size();
+        return bytes;
+    }
+    // Exact reference math for the stored vectors.
+    bool saved_fast = fast_;
+    fast_ = false;
     uint64_t bytes = 0;
     for (int64_t loops = 1; loops <= cfg_.max_loops; loops++) {
         double budget = (double) std::min(loops, cfg_.max_loops) / cfg_.max_loops;
@@ -289,7 +562,38 @@ uint64_t Graph::precompute_conditioning() {
             }
         }
     }
+    fast_ = saved_fast;
     return bytes;
+}
+
+uint64_t Graph::drop_conditioning_heads(Model & model) {
+    if (precomp_.empty())
+        fail("drop_conditioning_heads before precompute_conditioning");
+    if (&model != &model_)
+        fail("drop_conditioning_heads model is not the graph model");
+    uint64_t freed = 0;
+    const char * heads[] = {"gamma_head", "beta_head", "gate_head",
+                            "adapter_gate"};
+    for (int64_t layer = cfg_.n_input; layer < cfg_.n_layers(); layer++) {
+        std::string pre = layer_prefix(layer) + "loop_conditioning.";
+        for (const char * head : heads)
+            for (const char * suffix : {".weight", ".bias"}) {
+                std::string name = pre + head + suffix;
+                auto it = by_name_.find(name);
+                if (it == by_name_.end()) fail("missing tensor " + name);
+                // by_name_ points into model.tensors; the vector
+                // itself never moves here, only resident bytes go.
+                Tensor * t = const_cast<Tensor *>(it->second);
+                if (t->resident.empty()) continue;
+                freed += t->resident_bytes;
+                std::vector<uint8_t>().swap(t->resident);
+                t->resident_bytes = 0;
+            }
+    }
+    if (freed > model.resident_bytes)
+        fail("drop_conditioning_heads freed more than resident");
+    model.resident_bytes -= freed;
+    return freed;
 }
 
 uint64_t Graph::conditioning_read_bytes(int64_t loops) const {
@@ -319,29 +623,29 @@ std::vector<float> Graph::run_layer(int64_t layer,
             for (int64_t i = 0; i < H; i++)
                 h[(size_t) s * H + i] =
                     scale[(size_t) i] * h[(size_t) s * H + i] + shift[(size_t) i];
-        auto down_w = w(pre + "loop_conditioning.down_proj.weight");
-        auto up_w = w(pre + "loop_conditioning.up_proj.weight");
-        auto low = linear(h, seq, H, down_w, cfg_.adapter_rank, nullptr);
+        auto low = lin(pre + "loop_conditioning.down_proj.weight", h, seq,
+                       H, cfg_.adapter_rank);
         for (int64_t s = 0; s < seq; s++)
             for (int64_t i = 0; i < cfg_.adapter_rank; i++)
                 low[(size_t) s * cfg_.adapter_rank + i] *= agate[(size_t) i];
-        auto adapt = linear(low, seq, cfg_.adapter_rank, up_w, H, nullptr);
+        auto adapt = lin(pre + "loop_conditioning.up_proj.weight", low, seq,
+                         cfg_.adapter_rank, H);
         for (size_t i = 0; i < h.size(); i++) h[i] += adapt[i];
     }
 
     const std::string & type = cfg_.layer_types[(size_t) layer];
     std::vector<float> y;
     if (type == "mlp") {
-        auto up_w = w(pre + "mixer.up_proj.weight");
-        auto down_w = w(pre + "mixer.down_proj.weight");
-        auto mid = linear(h, seq, H, up_w, cfg_.intermediate, nullptr);
+        auto mid = lin(pre + "mixer.up_proj.weight", h, seq, H,
+                       cfg_.intermediate);
         for (auto & v : mid) { v = std::max(v, 0.0f); v *= v; }
-        y = linear(mid, seq, cfg_.intermediate, down_w, H, nullptr);
+        y = lin(pre + "mixer.down_proj.weight", mid, seq,
+                cfg_.intermediate, H);
     } else if (type == "full_attention") {
         int64_t qh = cfg_.attn_heads, kvh = cfg_.kv_heads, hd = cfg_.head_dim;
-        auto q = linear(h, seq, H, w(pre + "mixer.q_proj.weight"), qh * hd, nullptr);
-        auto k = linear(h, seq, H, w(pre + "mixer.k_proj.weight"), kvh * hd, nullptr);
-        auto v = linear(h, seq, H, w(pre + "mixer.v_proj.weight"), kvh * hd, nullptr);
+        auto q = lin(pre + "mixer.q_proj.weight", h, seq, H, qh * hd);
+        auto k = lin(pre + "mixer.k_proj.weight", h, seq, H, kvh * hd);
+        auto v = lin(pre + "mixer.v_proj.weight", h, seq, H, kvh * hd);
         auto & kv = cache.attn[std::make_pair(layer, loop_idx)];
         if (kv.kv_heads == 0) { kv.hot = cfg_.hkv_hot; kv.kv_heads = kvh; kv.head_dim = hd; }
         int64_t past = kv.length();
@@ -376,15 +680,15 @@ std::vector<float> Graph::run_layer(int64_t layer,
                 (void) total;
             }
         kv.append(k.data(), v.data(), seq);
-        y = linear(att, seq, qh * hd, w(pre + "mixer.o_proj.weight"), H, nullptr);
+        y = lin(pre + "mixer.o_proj.weight", att, seq, qh * hd, H);
     } else if (type == "linear_attention") {
         int64_t m = cfg_.gdp_householder, hv = cfg_.gdp_value_heads;
         int64_t hk = cfg_.gdp_key_heads, dv = cfg_.gdp_value_dim;
         int64_t dk = cfg_.gdp_key_dim, vd = cfg_.gdp_vd(), kd = cfg_.gdp_kd();
         int64_t conv_dim = cfg_.gdp_conv_dim(), keep = cfg_.conv_kernel - 1;
-        auto v_proj = linear(h, seq, H, w(pre + "mixer.v_proj.weight"), m * vd, nullptr);
-        auto k_proj = linear(h, seq, H, w(pre + "mixer.k_proj.weight"), m * kd, nullptr);
-        auto q_proj = linear(h, seq, H, w(pre + "mixer.q_proj.weight"), kd, nullptr);
+        auto v_proj = lin(pre + "mixer.v_proj.weight", h, seq, H, m * vd);
+        auto k_proj = lin(pre + "mixer.k_proj.weight", h, seq, H, m * kd);
+        auto q_proj = lin(pre + "mixer.q_proj.weight", h, seq, H, kd);
         // mixed [seq][conv_dim] = [v | k | q]
         std::vector<float> mixed((size_t) seq * conv_dim);
         for (int64_t s = 0; s < seq; s++) {
@@ -415,8 +719,8 @@ std::vector<float> Graph::run_layer(int64_t layer,
                     conv_in.data() + (size_t) seq * conv_dim,
                     sizeof(float) * keep * conv_dim);
 
-        auto a_proj = linear(h, seq, H, w(pre + "mixer.a_proj.weight"), hv, nullptr);
-        auto b_proj = linear(h, seq, H, w(pre + "mixer.b_proj.weight"), m * hv, nullptr);
+        auto a_proj = lin(pre + "mixer.a_proj.weight", h, seq, H, hv);
+        auto b_proj = lin(pre + "mixer.b_proj.weight", h, seq, H, m * hv);
         auto a_log = w(pre + "mixer.A_log");
         auto dt_bias = w(pre + "mixer.dt_bias");
         int64_t repeat = hv / hk;
@@ -481,7 +785,7 @@ std::vector<float> Graph::run_layer(int64_t layer,
                 }
             }
         }
-        auto z = linear(h, seq, H, w(pre + "mixer.z_proj.weight"), vd, nullptr);
+        auto z = lin(pre + "mixer.z_proj.weight", h, seq, H, vd);
         std::vector<float> gated((size_t) seq * vd);
         for (size_t i = 0; i < gated.size(); i++) gated[i] = out[i] * silu(z[i]);
         // grouped RMS norm no affine (hk groups), then norm weight
@@ -495,7 +799,7 @@ std::vector<float> Graph::run_layer(int64_t layer,
         for (int64_t s = 0; s < seq; s++)
             for (int64_t i = 0; i < vd; i++)
                 normed[(size_t) s * vd + i] *= norm_w2[(size_t) i];
-        y = linear(normed, seq, vd, w(pre + "mixer.out_proj.weight"), H, nullptr);
+        y = lin(pre + "mixer.out_proj.weight", normed, seq, vd, H);
     } else {
         fail("unknown layer type " + type);
     }
@@ -516,13 +820,27 @@ std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
     int64_t loops = cache.loops;
     if (loops < 1 || loops > cfg_.max_loops)
         fail("cache loops out of range; use make_cache");
-    auto embed = w("model.embed_tokens.weight");
     std::vector<float> h((size_t) seq * H);
-    for (int64_t s = 0; s < seq; s++) {
-        if (tokens[(size_t) s] < 0 || tokens[(size_t) s] >= cfg_.vocab)
-            fail("token out of vocab");
-        std::memcpy(&h[(size_t) s * H],
-                    &embed[(size_t) tokens[(size_t) s] * H], sizeof(float) * H);
+    if (fast_) {
+        // Row lookup only: never dequantize the whole embedding.
+        auto it = by_name_.find("model.embed_tokens.weight");
+        if (it == by_name_.end()) fail("missing tensor model.embed_tokens.weight");
+        for (int64_t s = 0; s < seq; s++) {
+            if (tokens[(size_t) s] < 0 || tokens[(size_t) s] >= cfg_.vocab)
+                fail("token out of vocab");
+            auto row = dequantize_row(*it->second, tokens[(size_t) s]);
+            if ((int64_t) row.size() != H) fail("embedding row width");
+            std::memcpy(&h[(size_t) s * H], row.data(), sizeof(float) * H);
+        }
+    } else {
+        auto embed = w("model.embed_tokens.weight");
+        for (int64_t s = 0; s < seq; s++) {
+            if (tokens[(size_t) s] < 0 || tokens[(size_t) s] >= cfg_.vocab)
+                fail("token out of vocab");
+            std::memcpy(&h[(size_t) s * H],
+                        &embed[(size_t) tokens[(size_t) s] * H],
+                        sizeof(float) * H);
+        }
     }
     for (int64_t i = 0; i < cfg_.n_input; i++)
         h = run_layer(i, h, seq, loops, 0, nullptr, cache);
@@ -533,8 +851,7 @@ std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
         conds.push_back(conditioner((double) (t + 1) / loops, budget));
 
     auto seam_norm_w = w("model.loop_seam.entry_norm.weight");
-    auto su_proj_w = w("model.state_update.proj.weight");
-    auto su_proj_b = w("model.state_update.proj.bias");
+    std::string su_proj_bn = "model.state_update.proj.bias";
     auto su_alpha = w("model.state_update.base_alpha_raw");
 
     for (int64_t loop = 0; loop < loops; loop++) {
@@ -542,9 +859,9 @@ std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
         for (size_t i = 0; i < state.size(); i++) loop_input[i] = state[i] + input_h[i];
         // seam vectors
         auto seam_head = [&](const char * name) {
-            auto W = w(std::string("model.loop_seam.") + name + ".weight");
-            auto b = w(std::string("model.loop_seam.") + name + ".bias");
-            return linear(conds[(size_t) loop], 1, cfg_.cond_hidden, W, H, &b);
+            std::string bn = std::string("model.loop_seam.") + name + ".bias";
+            return lin(std::string("model.loop_seam.") + name + ".weight",
+                       conds[(size_t) loop], 1, cfg_.cond_hidden, H, &bn);
         };
         auto entry_gamma = seam_head("entry_gamma");
         auto entry_beta = seam_head("entry_beta");
@@ -566,7 +883,7 @@ std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
         for (int64_t i = cfg_.n_input; i < cfg_.n_input + cfg_.n_recurrent; i++)
             x = run_layer(i, x, seq, loops, loop, &conds[(size_t) loop], cache);
         // state update
-        auto proj = linear(loop_input, seq, H, su_proj_w, H, &su_proj_b);
+        auto proj = lin("model.state_update.proj.weight", loop_input, seq, H, H, &su_proj_bn);
         std::vector<float> proposal(state.size());
         for (int64_t s = 0; s < seq; s++)
             for (int64_t i = 0; i < H; i++) {
@@ -591,7 +908,7 @@ std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
         rms_norm(&h[(size_t) s * H], norm_f.data(), &hidden[(size_t) s * H], H,
                  cfg_.rms_eps);
     cache.positions += seq;
-    return linear(hidden, seq, H, w("lm_head.weight"), cfg_.vocab, nullptr);
+    return lin("lm_head.weight", hidden, seq, H, cfg_.vocab);
 }
 
 }  // namespace tucy

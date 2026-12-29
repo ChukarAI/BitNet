@@ -6,10 +6,16 @@
 // Householder writes, full attention with per_loop KV, relu2 MLP,
 // loop conditioning FiLM + adapter, seam entry/exit, state update.
 //
-// This is the correctness reference path: weights are dequantized
-// from the stage-1 loader resident blocks on each use (fp32), so no
-// weight changes and no quality change. Fast quantized kernels for
-// the mixer matmuls are a later stage; nothing here claims speed.
+// Stage 3 adds the fast quantized path: mixer (and every other
+// linear) matrices in N9/I4/I8 resident blocks run directly on the
+// codes with int16 activations and the same block math as the
+// ggml SDT kernels, with no full dequantize. Weights are unchanged;
+// activation rounding is per-32 absmax/32767, 256x finer than the
+// Q8_0 form, and the fixture test measures the resulting max_err
+// against the reference graph. The
+// reference path (full fp32 dequantize) stays available via
+// set_fast_kernels(false) for comparison. Nothing here claims
+// phone speed.
 //
 // Attention KV is HKV16: newest 16 positions hot bf16, older
 // positions archived int8 with one fp16 scale per (K/V, KV head,
@@ -118,9 +124,24 @@ struct Cache {
     int64_t positions = 0;
 };
 
+// Quantized linear y[seq][out] = x[seq][in] @ W[out][in]^T + bias
+// directly on N9/I4/I8 resident blocks, no full dequantize.
+// in % 128 == 0 uses int16 activations (per-32 absmax/32767) and
+// integer dots (NEON widening multiply-accumulate where
+// available), mirroring the ggml SDT vec_dot block math. Other widths decode codes on the fly in fp32
+// (exact weights, fixture shapes). Throws on shape mismatch.
+std::vector<float> quant_linear(const Tensor & t,
+                                const std::vector<float> & x, int64_t seq,
+                                int64_t in, int64_t out,
+                                const std::vector<float> * bias);
+
 class Graph {
   public:
     Graph(const Model & model, Config cfg);
+
+    // Fast quantized kernels on (default) or reference dequantize.
+    void set_fast_kernels(bool on) { fast_ = on; }
+    bool fast_kernels() const { return fast_; }
 
     Cache make_cache(int64_t loops) const;
 
@@ -134,6 +155,16 @@ class Graph {
     // given loop count (conditioned layer visits).
     uint64_t conditioning_read_bytes(int64_t loops) const;
 
+    // After precompute_conditioning(), free the conditioning head
+    // weights+biases (gamma/beta/gate/adapter_gate, conditioned
+    // layers) from resident: clears their bytes in `model` (must be
+    // the same object passed to the constructor) and subtracts them
+    // from model.resident_bytes. Returns bytes freed; a second call
+    // returns 0. Throws if conditioning is not precomputed, since
+    // the heads are then still needed. On the real file this frees
+    // 95,394,288 B of resident (plan section 5).
+    uint64_t drop_conditioning_heads(Model & model);
+
     // Forward a chunk of tokens. Returns logits [seq][vocab].
     // Cache is mutated (KV/GDP state appended) exactly like the
     // reference incremental path.
@@ -143,6 +174,7 @@ class Graph {
   private:
     const Model & model_;
     Config cfg_;
+    bool fast_ = true;
     std::map<std::string, const Tensor *> by_name_;
     // (layer, loops, loop index) -> fp16 [scale, shift, adapter_gate,
     // branch_gate] concatenated: hidden*3 + adapter_rank values.
@@ -150,6 +182,12 @@ class Graph {
         precomp_;
 
     std::vector<float> w(const std::string & name) const;
+    // Linear by tensor name: fast quantized path when enabled and
+    // the tensor is N9/I4/I8, reference dequantize otherwise.
+    std::vector<float> lin(const std::string & wname,
+                           const std::vector<float> & x, int64_t seq,
+                           int64_t in, int64_t out,
+                           const std::string * bias_name = nullptr) const;
     std::vector<float> conditioner(double progress, double budget) const;
     // Conditioning vectors for a layer: scale, shift, adapter_gate,
     // branch_gate (fp32). Uses precomputed fp16 when available.

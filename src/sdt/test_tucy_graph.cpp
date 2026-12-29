@@ -1,9 +1,13 @@
-// Tucy stage-2 graph test: tiny fixture vs numpy reference logits.
+// Tucy stage-2/3 graph test: tiny fixture vs numpy reference
+// logits, fast quantized kernels vs reference graph, conditioning
+// head resident drop.
 // Usage: test_tucy_graph <fixture.sdt> <expected.json>
 #include "tucy_graph.h"
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -76,18 +80,39 @@ int main(int argc, char ** argv) {
         if (err > tol) fails++;
     };
 
-    // Decode 20 steps, loops=2: exercises GDP state, per_loop KV,
-    // HKV16 cold archive past the 16 hot window.
+    // Decode 20 steps, loops=2, reference path: exercises GDP
+    // state, per_loop KV, HKV16 cold archive past the 16 hot window.
     tucy::Graph graph(model, cfg);
+    graph.set_fast_kernels(false);
     auto cache = graph.make_cache(2);
     double err = 0;
-    std::vector<float> last_direct;
+    std::vector<float> ref_logits;
     for (size_t s = 0; s < tokens.size(); s++) {
         auto logits = graph.forward({tokens[s]}, cache);
         err = std::max(err, max_err(logits, decode_want, s * cfg.vocab));
-        last_direct = logits;
+        ref_logits.insert(ref_logits.end(), logits.begin(), logits.end());
     }
-    check("decode20 loops2 vs numpy", err, 2e-4);
+    check("decode20 loops2 reference vs numpy", err, 2e-4);
+
+    // Stage 3: fast quantized kernels, same decode. Fixture widths
+    // mostly take the exact unaligned path; aligned widths take
+    // int16 activations. Either way logits must stay close to the
+    // reference graph.
+    graph.set_fast_kernels(true);
+    auto cache_fast = graph.make_cache(2);
+    double err_fast_ref = 0, err_fast_np = 0;
+    for (size_t s = 0; s < tokens.size(); s++) {
+        auto logits = graph.forward({tokens[s]}, cache_fast);
+        for (size_t i = 0; i < logits.size(); i++)
+            err_fast_ref = std::max(
+                err_fast_ref,
+                std::fabs((double) logits[i] - ref_logits[s * cfg.vocab + i]));
+        err_fast_np = std::max(err_fast_np,
+                               max_err(logits, decode_want, s * cfg.vocab));
+    }
+    check("decode20 loops2 fast vs reference graph", err_fast_ref, 5e-3);
+    check("decode20 loops2 fast vs numpy", err_fast_np, 5e-3);
+    graph.set_fast_kernels(false);
     std::printf("attn caches=%zu gdp states=%zu positions=%lld\n",
                 cache.attn.size(), cache.gdp.size(),
                 (long long) cache.positions);
@@ -103,7 +128,17 @@ int main(int argc, char ** argv) {
     auto cache2 = graph.make_cache(2);
     std::vector<int64_t> first5(tokens.begin(), tokens.begin() + 5);
     auto pre = graph.forward(first5, cache2);
-    check("prefill5 loops2 vs numpy", max_err(pre, prefill_want, 0), 2e-4);
+    check("prefill5 loops2 reference vs numpy",
+          max_err(pre, prefill_want, 0), 2e-4);
+    graph.set_fast_kernels(true);
+    auto cache2_fast = graph.make_cache(2);
+    auto pre_fast = graph.forward(first5, cache2_fast);
+    double err_pre_fast = 0;
+    for (size_t i = 0; i < pre.size(); i++)
+        err_pre_fast = std::max(
+            err_pre_fast, std::fabs((double) pre_fast[i] - pre[i]));
+    check("prefill5 loops2 fast vs reference graph", err_pre_fast, 5e-3);
+    graph.set_fast_kernels(false);
 
     // Conditioning precompute: same decode, fp16 stored vectors.
     uint64_t bytes = graph.precompute_conditioning();
@@ -118,6 +153,125 @@ int main(int argc, char ** argv) {
         err_pre = std::max(err_pre, max_err(logits, decode_want, s * cfg.vocab));
     }
     check("decode20 precomputed vs numpy", err_pre, 5e-3);
+
+    // Stage 3 aligned-width quant_linear vs dequantized reference,
+    // one synthetic tensor per kind (8x256, in % 128 == 0, Q8_0
+    // activation path). fp16 patterns: 2^-7=0x2000, 2^-8=0x1c00,
+    // 0.25=0x3400, -0.5=0xb800.
+    {
+        const int64_t OUT = 8, IN = 256, SEQ = 3;
+        std::vector<float> x((size_t) SEQ * IN);
+        for (size_t i = 0; i < x.size(); i++)
+            x[i] = std::sin((double) i * 0.37) * 0.8f;
+        auto pack = [&](const std::vector<uint8_t> & codes) {
+            std::vector<uint8_t> blocks;
+            for (size_t g = 0; g < codes.size() / 128; g++) {
+                uint8_t blk[64];
+                for (int k = 0; k < 4; k++)
+                    for (int i = 0; i < 16; i++)
+                        blk[k*16+i] = (uint8_t) (codes[g*128+k*32+i] |
+                            (codes[g*128+k*32+16+i] << 4));
+                blocks.insert(blocks.end(), blk, blk + 64);
+                blocks.push_back(0); blocks.push_back(0);
+                blocks.push_back(0); blocks.push_back(0);
+            }
+            return blocks;
+        };
+        auto set_gp = [&](std::vector<uint8_t> & res, uint16_t a,
+                          uint16_t b) {
+            for (size_t g = 0; g < res.size() / 68; g++) {
+                std::memcpy(&res[g*68+64], &a, 2);
+                std::memcpy(&res[g*68+66], &b, 2);
+            }
+        };
+        auto run_case = [&](const char * name, tucy::Tensor & t) {
+            auto got = tucy::quant_linear(t, x, SEQ, IN, OUT, nullptr);
+            auto W = tucy::dequantize(t);
+            double e = 0;
+            for (int64_t s = 0; s < SEQ; s++)
+                for (int64_t o = 0; o < OUT; o++) {
+                    double acc = 0;
+                    for (int64_t i = 0; i < IN; i++)
+                        acc += (double) W[(size_t) o*IN+i] * x[(size_t) s*IN+i];
+                    e = std::max(e, std::fabs(got[(size_t) s*OUT+o] - acc));
+                }
+            check(name, e, 5e-3);
+        };
+        std::vector<uint8_t> codes((size_t) OUT * IN);
+        tucy::Tensor tn;
+        tn.name = "synthetic_n9"; tn.shape = {OUT, IN};
+        tn.kind = tucy::Kind::N9; tn.n_codes = codes.size();
+        for (size_t i = 0; i < codes.size(); i++) codes[i] = (i * 7 + 3) % 9;
+        tn.resident = pack(codes);
+        set_gp(tn.resident, 0x2000, 0x1c00);
+        for (int64_t o = 0; o < OUT; o++) {
+            uint16_t beta = 0x3400;
+            size_t at = tn.resident.size();
+            tn.resident.resize(at + 2);
+            std::memcpy(&tn.resident[at], &beta, 2);
+        }
+        tn.resident_bytes = tn.resident.size();
+        run_case("quant_linear N9 aligned vs dequant", tn);
+
+        tucy::Tensor t4;
+        t4.name = "synthetic_i4"; t4.shape = {OUT, IN};
+        t4.kind = tucy::Kind::I4; t4.n_codes = codes.size();
+        for (size_t i = 0; i < codes.size(); i++) codes[i] = (i * 11 + 5) % 16;
+        t4.resident = pack(codes);
+        set_gp(t4.resident, 0x2000, 0xb800);
+        t4.resident_bytes = t4.resident.size();
+        run_case("quant_linear I4 aligned vs dequant", t4);
+
+        tucy::Tensor t8;
+        t8.name = "synthetic_i8"; t8.shape = {OUT, IN};
+        t8.kind = tucy::Kind::I8; t8.n_codes = codes.size();
+        for (size_t g = 0; g < codes.size() / 128; g++) {
+            for (int j = 0; j < 128; j++)
+                t8.resident.push_back(
+                    (uint8_t) (int8_t) ((int) ((g*128+j) * 13 % 255) - 127));
+            uint16_t sc = 0x1c00, mn = 0xb800;
+            size_t at = t8.resident.size();
+            t8.resident.resize(at + 4);
+            std::memcpy(&t8.resident[at], &sc, 2);
+            std::memcpy(&t8.resident[at+2], &mn, 2);
+        }
+        t8.resident_bytes = t8.resident.size();
+        run_case("quant_linear I8 aligned vs dequant", t8);
+
+        // Embedding row lookup equals full dequantize row.
+        auto row = tucy::dequantize_row(t4, 3);
+        auto full = tucy::dequantize(t4);
+        double e = 0;
+        for (int64_t i = 0; i < IN; i++)
+            e = std::max(e, std::fabs((double) row[(size_t) i]
+                                      - full[(size_t) 3*IN+i]));
+        check("dequantize_row I4 vs full", e, 0.0);
+    }
+
+    // Conditioning heads drop: after precompute (above), freeing
+    // head weights must not change forward output and must shrink
+    // resident accounting exactly by the freed bytes.
+    {
+        uint64_t resident_before = model.resident_bytes;
+        uint64_t freed = graph.drop_conditioning_heads(model);
+        std::printf("conditioning heads freed=%llu resident %llu -> %llu\n",
+                    (unsigned long long) freed,
+                    (unsigned long long) resident_before,
+                    (unsigned long long) model.resident_bytes);
+        if (freed == 0) fails++;
+        if (model.resident_bytes != resident_before - freed) fails++;
+        if (graph.drop_conditioning_heads(model) != 0) fails++;
+        graph.set_fast_kernels(true);
+        auto cache_drop = graph.make_cache(2);
+        double err_drop = 0;
+        for (size_t s = 0; s < tokens.size(); s++) {
+            auto logits = graph.forward({tokens[s]}, cache_drop);
+            err_drop = std::max(err_drop,
+                                max_err(logits, decode_want, s * cfg.vocab));
+        }
+        check("decode20 fast after head drop vs numpy", err_drop, 5e-3);
+        graph.set_fast_kernels(false);
+    }
 
     // Real-config accounting constants (no real weights loaded).
     tucy::Config real = tucy::Config::real();
