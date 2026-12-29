@@ -543,7 +543,7 @@ index a8e18c7..fb8676b 100644
  void ggml_compute_forward_mean(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_argmax(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cpu/quants.c b/ggml/src/ggml-cpu/quants.c
-index 603f51c..8b3564a 100644
+index 603f51c..a4e3f6b 100644
 --- a/ggml/src/ggml-cpu/quants.c
 +++ b/ggml/src/ggml-cpu/quants.c
 @@ -13,6 +13,9 @@
@@ -556,7 +556,7 @@ index 603f51c..8b3564a 100644
  
  #define GROUP_MAX_EPS 1e-15f
  #define GROUP_MAX_EPS_IQ3_XXS 1e-8f
-@@ -207,7 +210,1355 @@ void ggml_vec_dot_q4_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
+@@ -207,7 +210,1359 @@ void ggml_vec_dot_q4_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
      *s = sumf;
  }
  
@@ -987,7 +987,11 @@ index 603f51c..8b3564a 100644
 +                                         uint8x16_t sel, int8x16_t sh) {
 +    const uint8x16_t w = vld1q_u8(qs);
 +    uint8x16_t v = vqtbl1q_u8(w, sel);
-+    const uint8x16_t w2 = vld1q_u8(qs + 1);
++    // Byte-shift in register, not a second load at qs+1: the
++    // last 32-code chunk of a 100B V6P block would read one
++    // byte past the block. sel max is 11, so w[12] is the
++    // highest byte needed and vext supplies it exactly.
++    const uint8x16_t w2 = vextq_u8(w, vdupq_n_u8(0), 1);
 +    uint8x16_t hi = vqtbl1q_u8(w2, sel);
 +    v = vorrq_u8(vshlq_u8(v, sh),
 +                 vshlq_u8(hi, vaddq_s8(sh, vdupq_n_s8(8))));
@@ -1762,13 +1766,13 @@ index 603f51c..8b3564a 100644
 +            for (int r = 0; r < 4; ++r) {
 +                const uint8_t * qs = xs[r][ib].qs + k*24;
 +                const uint8x16_t wlo = vld1q_u8(qs);
-+                const uint8x16_t whi = vld1q_u8(qs + 1);
++                const uint8x16_t whi = vextq_u8(wlo, vdupq_n_u8(0), 1); // see sdt_extract16_c: no qs+1 load past 100B block
 +                uint8x16_t elo = vorrq_u8(
 +                    vshlq_u8(vqtbl1q_u8(wlo, sel), sh),
 +                    vshlq_u8(vqtbl1q_u8(whi, sel), sh8));
 +                elo = vandq_u8(elo, vdupq_n_u8(63));
 +                const uint8x16_t wlo2 = vld1q_u8(qs + 12);
-+                const uint8x16_t whi2 = vld1q_u8(qs + 13);
++                const uint8x16_t whi2 = vextq_u8(wlo2, vdupq_n_u8(0), 1);
 +                uint8x16_t ehi = vorrq_u8(
 +                    vshlq_u8(vqtbl1q_u8(wlo2, sel), sh),
 +                    vshlq_u8(vqtbl1q_u8(whi2, sel), sh8));
@@ -1913,7 +1917,7 @@ index 603f51c..8b3564a 100644
  void ggml_vec_dot_q4_1_q8_1_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
      const int qk = QK8_1;
      const int nb = n / qk;
-@@ -1486,20 +2837,118 @@ static void ggml_vec_dot_i2_i8_s_1x1(int n, float * s, size_t bs, const void * v
+@@ -1486,20 +2841,118 @@ static void ggml_vec_dot_i2_i8_s_1x1(int n, float * s, size_t bs, const void * v
          int sumi = hsum_i32_8(accu);
          s[row] = (float)sumi;
      }
