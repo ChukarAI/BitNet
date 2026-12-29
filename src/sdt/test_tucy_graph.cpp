@@ -155,7 +155,7 @@ int main(int argc, char ** argv) {
     check("decode20 precomputed vs numpy", err_pre, 5e-3);
 
     // Stage 3 aligned-width quant_linear vs dequantized reference,
-    // one synthetic tensor per kind (8x256, in % 128 == 0, Q8_0
+    // one synthetic tensor per kind (8x256, in % 128 == 0, int16
     // activation path). fp16 patterns: 2^-7=0x2000, 2^-8=0x1c00,
     // 0.25=0x3400, -0.5=0xb800.
     {

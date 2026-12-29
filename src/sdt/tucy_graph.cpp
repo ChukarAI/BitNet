@@ -166,6 +166,16 @@ std::vector<float> quant_linear(const Tensor & t,
     if (in <= 0 || out <= 0 || seq <= 0) fail("quant_linear dims");
     if ((uint64_t) in * (uint64_t) out != t.n_codes)
         fail("quant_linear shape for " + t.name);
+    if (t.shape.size() != 2 || t.shape[0] != out || t.shape[1] != in)
+        fail("quant_linear tensor shape for " + t.name);
+    {
+        uint64_t groups = t.n_codes / 128;
+        uint64_t need = t.kind == Kind::I8 ? groups * 132
+                      : groups * 68 + (t.kind == Kind::N9
+                                       ? (uint64_t) out * 2 : 0);
+        if (t.n_codes % 128 != 0 || t.resident.size() < need)
+            fail("quant_linear resident size for " + t.name);
+    }
     if ((int64_t) x.size() != seq * in) fail("quant_linear input size");
     if (bias && (int64_t) bias->size() != out) fail("quant_linear bias size");
     std::vector<float> y((size_t) seq * out);
@@ -537,10 +547,13 @@ uint64_t Graph::precompute_conditioning() {
         for (auto & kv : precomp_) bytes += 2 * kv.second.size();
         return bytes;
     }
-    // Exact reference math for the stored vectors.
+    // Exact reference math for the stored vectors. On failure the
+    // partial precomp is discarded and fast_ restored, so a retry
+    // starts clean and heads are never droppable half-precomputed.
     bool saved_fast = fast_;
     fast_ = false;
     uint64_t bytes = 0;
+    try {
     for (int64_t loops = 1; loops <= cfg_.max_loops; loops++) {
         double budget = (double) std::min(loops, cfg_.max_loops) / cfg_.max_loops;
         for (int64_t t = 0; t < loops; t++) {
@@ -562,6 +575,11 @@ uint64_t Graph::precompute_conditioning() {
             }
         }
     }
+    } catch (...) {
+        precomp_.clear();
+        fast_ = saved_fast;
+        throw;
+    }
     fast_ = saved_fast;
     return bytes;
 }
@@ -571,9 +589,10 @@ uint64_t Graph::drop_conditioning_heads(Model & model) {
         fail("drop_conditioning_heads before precompute_conditioning");
     if (&model != &model_)
         fail("drop_conditioning_heads model is not the graph model");
-    uint64_t freed = 0;
     const char * heads[] = {"gamma_head", "beta_head", "gate_head",
                             "adapter_gate"};
+    // Validate every head tensor first: a failure frees nothing.
+    std::vector<Tensor *> targets;
     for (int64_t layer = cfg_.n_input; layer < cfg_.n_layers(); layer++) {
         std::string pre = layer_prefix(layer) + "loop_conditioning.";
         for (const char * head : heads)
@@ -583,12 +602,15 @@ uint64_t Graph::drop_conditioning_heads(Model & model) {
                 if (it == by_name_.end()) fail("missing tensor " + name);
                 // by_name_ points into model.tensors; the vector
                 // itself never moves here, only resident bytes go.
-                Tensor * t = const_cast<Tensor *>(it->second);
-                if (t->resident.empty()) continue;
-                freed += t->resident_bytes;
-                std::vector<uint8_t>().swap(t->resident);
-                t->resident_bytes = 0;
+                targets.push_back(const_cast<Tensor *>(it->second));
             }
+    }
+    uint64_t freed = 0;
+    for (Tensor * t : targets) {
+        if (t->resident.empty()) continue;
+        freed += t->resident_bytes;
+        std::vector<uint8_t>().swap(t->resident);
+        t->resident_bytes = 0;
     }
     if (freed > model.resident_bytes)
         fail("drop_conditioning_heads freed more than resident");

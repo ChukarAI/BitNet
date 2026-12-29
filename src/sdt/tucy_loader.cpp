@@ -584,6 +584,16 @@ std::vector<float> dequantize_row(const Tensor & t, int64_t row) {
     int64_t rows = t.shape[0], cols = t.shape[1];
     if (row < 0 || row >= rows) fail("dequantize_row row range " + t.name);
     if (t.resident.empty()) fail("dequantize_row on dropped tensor " + t.name);
+    if (t.n_codes != (uint64_t) rows * (uint64_t) cols)
+        fail("dequantize_row codes for " + t.name);
+    if (t.kind == Kind::N9 || t.kind == Kind::I4 || t.kind == Kind::I8) {
+        uint64_t groups = t.n_codes / 128;
+        uint64_t need = t.kind == Kind::I8 ? groups * 132
+                      : groups * 68 + (t.kind == Kind::N9
+                                       ? (uint64_t) rows * 2 : 0);
+        if (t.n_codes % 128 != 0 || t.resident.size() < need)
+            fail("dequantize_row resident size for " + t.name);
+    }
     std::vector<float> out((size_t) cols);
     const uint8_t * r = t.resident.data();
     uint64_t base = (uint64_t) row * (uint64_t) cols;

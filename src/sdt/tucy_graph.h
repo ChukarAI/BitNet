@@ -161,8 +161,10 @@ class Graph {
     // the same object passed to the constructor) and subtracts them
     // from model.resident_bytes. Returns bytes freed; a second call
     // returns 0. Throws if conditioning is not precomputed, since
-    // the heads are then still needed. On the real file this frees
-    // 95,394,288 B of resident (plan section 5).
+    // the heads are then still needed. On the real file the freed
+    // resident is the head weights (95,394,288 B of int8 blocks)
+    // plus the fp32-resident head biases; the exact total is the
+    // returned value, counted from resident_bytes.
     uint64_t drop_conditioning_heads(Model & model);
 
     // Forward a chunk of tokens. Returns logits [seq][vocab].
