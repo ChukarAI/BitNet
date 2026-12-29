@@ -55,7 +55,7 @@ index b02fd48..bfcb47f 100644
          struct ggml_context * ctx,
          struct ggml_tensor  * a);
 diff --git a/ggml/src/ggml-common.h b/ggml/src/ggml-common.h
-index a51b37d..73bf1fa 100644
+index a51b37d..691807c 100644
 --- a/ggml/src/ggml-common.h
 +++ b/ggml/src/ggml-common.h
 @@ -298,6 +298,138 @@ typedef struct {
@@ -146,7 +146,7 @@ index a51b37d..73bf1fa 100644
 +// bandwidth bound on phone, so weights stay packed in RAM.
 +// N9P: pair idx 0..8 in 3 bits, 48B + scales + 4B pad for
 +// NEON window loads = 56B per 128 weights (was 68B).
-+// V6P: vocab6 code+31 in 6 bits, 96B + scale + pad = 102B
++// V6P: vocab6 code+31 in 6 bits, 96B + scale + min = 100B
 +// per 128 weights (was 130B). Both exact, no weight change.
 +typedef struct {
 +    uint8_t qs[52];
@@ -364,7 +364,7 @@ index ec88ef2..18ce723 100644
          case GGML_OP_ARGMAX:
              {
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index a7d6ecb..c709c59 100644
+index a7d6ecb..060c4a0 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
 @@ -8,6 +8,7 @@
@@ -482,7 +482,7 @@ index a7d6ecb..c709c59 100644
 +        }
 +    }
 +    // Exact rerank + mean delta.
-+    const size_t exact_block = exact->type == GGML_TYPE_SDT_V6P ? 102
++    const size_t exact_block = exact->type == GGML_TYPE_SDT_V6P ? 100
 +                             : exact->type == GGML_TYPE_SDT_I8  ? 132 : 130;
 +    const size_t exact_row = (size_t) (cols / 128) * exact_block;
 +    thread_local std::vector<float> exact_logit;
@@ -3168,7 +3168,7 @@ index d271b55..bcc884f 100644
      res->t_logits = cur;
 diff --git a/src/sdt-convert.cpp b/src/sdt-convert.cpp
 new file mode 100644
-index 0000000..45e924b
+index 0000000..0185b25
 --- /dev/null
 +++ b/src/sdt-convert.cpp
 @@ -0,0 +1,1224 @@
@@ -3858,7 +3858,7 @@ index 0000000..45e924b
 +                }
 +            }
 +            Converted c;
-+            const size_t block_size = is_i4 ? 68 : i8p ? 102 : 132;
++            const size_t block_size = is_i4 ? 68 : i8p ? 100 : 132;
 +            c.blocks.resize((size_t) mul64(n_blocks, block_size, "int tensor"));
 +            for (uint64_t idx = 0; idx < n_blocks; ++idx) {
 +                const float scale = fp16_to_fp32(scales[idx]);

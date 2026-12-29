@@ -250,7 +250,7 @@ def _bool(v):
 VOCAB_EOS_ID = 256  # "<|endoftext|>"
 
 
-def build(seed=1234, vocab=False, vocab6=False, v4=False, tied9=False, head_i4=False, nibble9=False, packed=False, head_screen=False):
+def build(seed=1234, vocab=False, vocab6=False, v4=False, tied9=False, head_i4=False, nibble9=False, packed=False, head_screen=False, i8_head=False):
     # With --vocab the model gets a minimal real BPE vocab (GPT-2 byte
     # tokens + one <|endoftext|>) so the server can tokenize text
     # prompts; without it the model keeps tokenizer "no_vocab" (the
@@ -309,7 +309,11 @@ def build(seed=1234, vocab=False, vocab6=False, v4=False, tied9=False, head_i4=F
     add_f32("output_norm.weight",
             (1.0 + rng.normal(0, 0.02, size=N_EMBD)).astype(np.float32))
     head_w = rng.normal(0, 0.05, size=(n_vocab, N_EMBD)).astype(np.float32)
-    if vocab6:
+    if i8_head:
+        # Real elastic files store the asym6 head in an INT8
+        # container (codes 0..63); packed converts it to V6P.
+        add_int("output.weight", head_w, 64)
+    elif vocab6:
         add_v6("output.weight", head_w)
     else:
         add_sdt("output.weight", head_w, t2=True, ratio=1.0 / 3.0)
@@ -370,7 +374,7 @@ def build(seed=1234, vocab=False, vocab6=False, v4=False, tied9=False, head_i4=F
         ("qwen3.vocab_size", MT_UINT32, _u32(n_vocab)),
         ("tokenizer.ggml.model", MT_STRING,
          _s("gpt2" if vocab else "no_vocab")),
-        ("sdt.format_version", MT_UINT32, _u32(4 if v4 else 3 if vocab6 else 2)),
+        ("sdt.format_version", MT_UINT32, _u32(4 if (v4 or i8_head) else 3 if vocab6 else 2)),
         ("sdt.group_size", MT_UINT32, _u32(GROUP_SIZE)),
         ("sdt.packing", MT_STRING, _s("rans" if v4 else "trit")),
         ("sdt.tied9", MT_UINT32, _u32(1 if tied9 else 0)),
@@ -449,6 +453,9 @@ def main(argv=None):
     ap.add_argument("--tied9", action="store_true",
                     help="sdt.tied9 metadata: converter combines dual "
                          "planes into one 9-level nibble plane")
+    ap.add_argument("--packed-i8-head", action="store_true",
+                    help="packed fixture with the asym6 lm_head in an "
+                         "INT8 container (real elastic file shape)")
     ap.add_argument("--packed", action="store_true",
                     help="sdt.packed metadata: resident packed kernel")
     ap.add_argument("--nibble9", action="store_true",
@@ -467,8 +474,8 @@ def main(argv=None):
                     "(format v3, Stage 6 operating point)")
     args = ap.parse_args(argv)
     tensors, metadata, banks, f32t = build(seed=args.seed, vocab=args.vocab,
-                                           vocab6=args.vocab6 or args.v4 or args.head_i4 or args.packed or args.head_screen,
-                                           v4=args.v4, tied9=args.tied9, head_i4=args.head_i4, nibble9=args.nibble9, packed=args.packed or args.head_screen, head_screen=args.head_screen)
+                                           vocab6=args.vocab6 or args.v4 or args.head_i4 or args.packed or args.head_screen or args.packed_i8_head,
+                                           v4=args.v4, tied9=args.tied9, head_i4=args.head_i4, nibble9=args.nibble9, packed=args.packed or args.head_screen or args.packed_i8_head, head_screen=args.head_screen, i8_head=args.packed_i8_head)
     n_bytes = write_gguf(tensors, metadata, args.output)
     save = {}
     for name, bank in banks.items():
