@@ -1,0 +1,582 @@
+#include "tucy_loader.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <utility>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace tucy {
+namespace {
+
+[[noreturn]] void fail(const std::string & msg) {
+    throw std::runtime_error("tucy loader: " + msg);
+}
+
+uint64_t mul64(uint64_t a, uint64_t b, const char * what) {
+    __uint128_t r = (__uint128_t) a * b;
+    if (r > UINT64_MAX) fail(std::string("overflow in ") + what);
+    return (uint64_t) r;
+}
+
+// ---- minimal JSON parser (manifest only) ----
+struct Json {
+    enum Type { Null, Bool, Num, Str, Arr, Obj } type = Null;
+    double num = 0;
+    std::string str;
+    std::vector<Json> arr;
+    std::vector<std::pair<std::string, Json>> obj;
+    const Json * find(const char * key) const {
+        for (auto & kv : obj) if (kv.first == key) return &kv.second;
+        return nullptr;
+    }
+};
+
+struct Parser {
+    const char * p;
+    const char * end;
+    void ws() { while (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) ++p; }
+    char peek() { ws(); return p < end ? *p : '\0'; }
+    void expect(char c) { if (peek() != c) fail("bad manifest json"); ++p; }
+    Json value() {
+        char c = peek();
+        if (c == '{') {
+            Json j; j.type = Json::Obj; ++p;
+            if (peek() == '}') { ++p; return j; }
+            for (;;) {
+                Json k = value();
+                if (k.type != Json::Str) fail("bad manifest key");
+                expect(':');
+                j.obj.emplace_back(k.str, value());
+                if (peek() == ',') { ++p; continue; }
+                expect('}');
+                return j;
+            }
+        }
+        if (c == '[') {
+            Json j; j.type = Json::Arr; ++p;
+            if (peek() == ']') { ++p; return j; }
+            for (;;) {
+                j.arr.push_back(value());
+                if (peek() == ',') { ++p; continue; }
+                expect(']');
+                return j;
+            }
+        }
+        if (c == '"') {
+            Json j; j.type = Json::Str; ++p;
+            while (p < end && *p != '"') {
+                if (*p == '\\') {
+                    ++p;
+                    if (p >= end) fail("bad manifest string");
+                    switch (*p) {
+                        case 'n': j.str += '\n'; break;
+                        case 't': j.str += '\t'; break;
+                        case 'r': j.str += '\r'; break;
+                        case 'u': {
+                            if (end - p < 5) fail("bad manifest unicode");
+                            unsigned v = 0;
+                            for (int i = 1; i <= 4; ++i) {
+                                char h = p[i]; v <<= 4;
+                                v += (h >= '0' && h <= '9') ? h - '0'
+                                   : (h >= 'a' && h <= 'f') ? h - 'a' + 10
+                                   : (h >= 'A' && h <= 'F') ? h - 'A' + 10 : 0;
+                            }
+                            p += 4;
+                            if (v < 0x80) j.str += (char) v;
+                            else if (v < 0x800) {
+                                j.str += (char) (0xC0 | (v >> 6));
+                                j.str += (char) (0x80 | (v & 0x3F));
+                            } else {
+                                j.str += (char) (0xE0 | (v >> 12));
+                                j.str += (char) (0x80 | ((v >> 6) & 0x3F));
+                                j.str += (char) (0x80 | (v & 0x3F));
+                            }
+                            break;
+                        }
+                        default: j.str += *p; break;
+                    }
+                    ++p;
+                } else {
+                    j.str += *p++;
+                }
+            }
+            expect('"');
+            return j;
+        }
+        if (c == 't' || c == 'f' || c == 'n') {
+            Json j; j.type = (c == 'n') ? Json::Null : Json::Bool;
+            while (p < end && *p >= 'a' && *p <= 'z') ++p;
+            return j;
+        }
+        char * e = nullptr;
+        Json j; j.type = Json::Num;
+        j.num = std::strtod(p, &e);
+        if (e == p) fail("bad manifest number");
+        p = e;
+        return j;
+    }
+};
+
+int64_t j_int(const Json & o, const char * key, const std::string & name) {
+    const Json * v = o.find(key);
+    if (!v || v->type != Json::Num) fail("missing " + std::string(key) + " for " + name);
+    return (int64_t) v->num;
+}
+std::string j_str(const Json & o, const char * key, const std::string & name) {
+    const Json * v = o.find(key);
+    if (!v || v->type != Json::Str) fail("missing " + std::string(key) + " for " + name);
+    return v->str;
+}
+
+// ---- SHA-256 (FIPS 180-4) ----
+struct Sha256 {
+    uint32_t h[8] = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
+                     0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
+    uint64_t len = 0;
+    uint8_t buf[64];
+    size_t buflen = 0;
+    static uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+    void block(const uint8_t * p) {
+        static const uint32_t K[64] = {
+            0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+            0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+            0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+            0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+            0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+            0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+            0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+            0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i)
+            w[i] = ((uint32_t) p[4*i] << 24) | ((uint32_t) p[4*i+1] << 16) |
+                   ((uint32_t) p[4*i+2] << 8) | p[4*i+3];
+        for (int i = 16; i < 64; ++i) {
+            uint32_t s0 = rotr(w[i-15],7) ^ rotr(w[i-15],18) ^ (w[i-15] >> 3);
+            uint32_t s1 = rotr(w[i-2],17) ^ rotr(w[i-2],19) ^ (w[i-2] >> 10);
+            w[i] = w[i-16] + s0 + w[i-7] + s1;
+        }
+        uint32_t a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
+        for (int i = 0; i < 64; ++i) {
+            uint32_t S1 = rotr(e,6) ^ rotr(e,11) ^ rotr(e,25);
+            uint32_t ch = (e & f) ^ (~e & g);
+            uint32_t t1 = hh + S1 + ch + K[i] + w[i];
+            uint32_t S0 = rotr(a,2) ^ rotr(a,13) ^ rotr(a,22);
+            uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = S0 + mj;
+            hh=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+        }
+        h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+    }
+    void update(const uint8_t * p, size_t n) {
+        len += n;
+        while (n) {
+            size_t take = 64 - buflen < n ? 64 - buflen : n;
+            std::memcpy(buf + buflen, p, take);
+            buflen += take; p += take; n -= take;
+            if (buflen == 64) { block(buf); buflen = 0; }
+        }
+    }
+    std::string hex() {
+        uint64_t bits = len * 8;
+        uint8_t pad = 0x80;
+        update(&pad, 1);
+        uint8_t zero = 0;
+        while (buflen != 56) update(&zero, 1);
+        uint8_t lb[8];
+        for (int i = 0; i < 8; ++i) lb[i] = (uint8_t) (bits >> (56 - 8*i));
+        // feed length without counting it
+        for (int i = 0; i < 8; ++i) {
+            buf[buflen++] = lb[i];
+            if (buflen == 64) { block(buf); buflen = 0; }
+        }
+        char out[65];
+        for (int i = 0; i < 8; ++i) std::snprintf(out + 8*i, 9, "%08x", h[i]);
+        return std::string(out, 64);
+    }
+};
+
+std::string sha256_hex(const uint8_t * p, size_t n) {
+    Sha256 s; s.update(p, n); return s.hex();
+}
+
+// ---- fp16 helpers (same rounding as converter) ----
+float fp16_to_fp32(uint16_t h) {
+    uint32_t sign = (uint32_t) (h & 0x8000) << 16;
+    int exp = (h >> 10) & 0x1F;
+    uint32_t frac = h & 0x3FF;
+    uint32_t bits;
+    if (exp == 0) {
+        if (frac == 0) bits = sign;
+        else {
+            float f = (float) frac * 5.960464477539063e-08f;  // 2^-24
+            if (sign) f = -f;
+            return f;
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (frac << 13);
+    } else {
+        bits = sign | ((uint32_t) (exp - 15 + 127) << 23) | (frac << 13);
+    }
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+uint16_t fp32_to_fp16(float f) {
+    uint32_t bits;
+    std::memcpy(&bits, &f, 4);
+    uint32_t sign = (bits >> 16) & 0x8000;
+    int exp = (int) ((bits >> 23) & 0xFF) - 127 + 15;
+    uint32_t frac = bits & 0x7FFFFF;
+    if (exp >= 31) return (uint16_t) (sign | 0x7C00 | (frac ? 0x200 : 0));
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t) sign;
+        frac |= 0x800000;
+        int shift = 14 - exp;
+        uint32_t half = 1u << (shift - 1);
+        uint32_t lsb = (frac >> shift) & 1;
+        uint32_t rounded = (frac + half - 1 + lsb) >> shift;
+        return (uint16_t) (sign | rounded);
+    }
+    uint32_t lsb = (frac >> 13) & 1;
+    uint32_t rounded = frac + 0xFFF + lsb;
+    if (rounded & 0x800000) { rounded = 0; ++exp; if (exp >= 31) return (uint16_t) (sign | 0x7C00); }
+    return (uint16_t) (sign | ((uint32_t) exp << 10) | (rounded >> 13));
+}
+
+// Canonical nibble layout, identical to sdt-convert pack_nibble_canon.
+void pack_nibble_canon(const uint8_t * codes128, uint8_t * out) {
+    for (int k = 0; k < 4; ++k)
+        for (int i = 0; i < 16; ++i)
+            out[k*16 + i] = (uint8_t) (codes128[k*32 + i] |
+                                       (codes128[k*32 + 16 + i] << 4));
+}
+void unpack_nibble_canon(const uint8_t * in, uint8_t * codes128) {
+    for (int k = 0; k < 4; ++k)
+        for (int i = 0; i < 16; ++i) {
+            codes128[k*32 + i] = in[k*16 + i] & 0xF;
+            codes128[k*32 + 16 + i] = in[k*16 + i] >> 4;
+        }
+}
+
+// Byte rANS, 14-bit freq (sum 16384), 4 contiguous streams, each
+// stream: u32 state, u32 byte len, renorm bytes forward. This is
+// the Tucy export format; it differs from the GGUF v4 entropy
+// section (4096 freq, single stream) and must not be conflated.
+void rans_decode(const uint8_t * in, size_t in_len,
+                 const std::vector<uint16_t> & freq, int alphabet,
+                 uint8_t * out, size_t n_symbols,
+                 const std::string & name) {
+    if ((int) freq.size() != alphabet) fail("freq size for " + name);
+    uint32_t cum[257] = {0};
+    static thread_local uint8_t slot2sym[16384];
+    for (int i = 0; i < alphabet; ++i) {
+        cum[i+1] = cum[i] + freq[i];
+        if (cum[i+1] > 16384) fail("freq sum for " + name);
+        for (uint32_t j = cum[i]; j < cum[i+1]; ++j) slot2sym[j] = (uint8_t) i;
+    }
+    if (cum[alphabet] != 16384) fail("freq sum for " + name);
+    size_t pos = 0;
+    const uint32_t kL = 1u << 23;
+    for (int s = 0; s < 4; ++s) {
+        size_t a = n_symbols * (size_t) s / 4;
+        size_t b = n_symbols * (size_t) (s + 1) / 4;
+        if (pos + 8 > in_len) fail("rans stream header for " + name);
+        uint32_t x, len;
+        std::memcpy(&x, in + pos, 4);
+        std::memcpy(&len, in + pos + 4, 4);
+        pos += 8;
+        if (pos + len > in_len) fail("rans stream bytes for " + name);
+        const uint8_t * bytes = in + pos;
+        size_t bp = 0;
+        pos += len;
+        for (size_t i = a; i < b; ++i) {
+            uint32_t slot = x & 16383;
+            uint8_t sym = slot2sym[slot];
+            out[i] = sym;
+            x = (uint32_t) freq[sym] * (x >> 14) + (slot - cum[sym]);
+            while (x < kL) {
+                if (bp >= len) fail("rans underrun for " + name);
+                x = (x << 8) | bytes[bp++];
+            }
+        }
+        if (bp != len) fail("rans stream not fully consumed for " + name);
+    }
+    if (pos != in_len) fail("rans trailing bytes for " + name);
+}
+
+struct File {
+    const uint8_t * data = nullptr;  // mmap, not owned copy
+    size_t size = 0;
+    uint64_t payload = 0;  // offset of payload start
+    const uint8_t * slice(uint64_t off, uint64_t len, const std::string & name) const {
+        __uint128_t end = (__uint128_t) payload + off + len;
+        if (end > size) fail("payload outside file for " + name);
+        return data + payload + off;
+    }
+};
+
+}  // namespace
+
+Model load(const std::string & path, bool keep) {
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) fail("cannot open " + path);
+    struct stat st;
+    if (::fstat(fd, &st) != 0 || st.st_size < 16) {
+        ::close(fd);
+        fail("file too small");
+    }
+    void * map = ::mmap(nullptr, (size_t) st.st_size, PROT_READ,
+                        MAP_PRIVATE, fd, 0);
+    ::close(fd);
+    if (map == MAP_FAILED) fail("mmap failed");
+    struct Unmap {
+        void * p; size_t n;
+        ~Unmap() { ::munmap(p, n); }
+    } unmap{map, (size_t) st.st_size};
+    File file;
+    file.data = (const uint8_t *) map;
+    file.size = (size_t) st.st_size;
+    if (std::memcmp(file.data, "TUCYSDT1", 8) != 0) fail("bad magic");
+    uint64_t mlen;
+    std::memcpy(&mlen, file.data + 8, 8);
+    if (16 + mlen > file.size) fail("manifest outside file");
+    Parser parser{(const char *) file.data + 16,
+                  (const char *) file.data + 16 + mlen};
+    Json manifest = parser.value();
+    file.payload = 16 + mlen;
+
+    Model model;
+    model.format = j_str(manifest, "format", "<manifest>");
+    if (model.format != "tucy-elastic-rest-rans-v3")
+        fail("unknown format " + model.format);
+    model.params = j_int(manifest, "params", "<manifest>");
+    model.group = j_int(manifest, "group", "<manifest>");
+    if (model.group != 128) fail("group is not 128");
+
+    const Json * entries = manifest.find("entries");
+    const Json * rest = manifest.find("rest");
+    if (!entries || entries->type != Json::Arr ||
+        !rest || rest->type != Json::Arr) fail("manifest entries/rest missing");
+
+    auto process = [&](const Json & e) {
+        Tensor t;
+        t.name = j_str(e, "name", "<entry>");
+        t.scheme = j_str(e, "scheme", t.name);
+        const Json * shape = e.find("shape");
+        if (!shape || shape->type != Json::Arr || shape->arr.empty())
+            fail("bad shape for " + t.name);
+        uint64_t n = 1;
+        for (auto & d : shape->arr) {
+            if (d.type != Json::Num || d.num <= 0) fail("bad shape for " + t.name);
+            t.shape.push_back((int64_t) d.num);
+            n = mul64(n, (uint64_t) d.num, "shape");
+        }
+        t.n_codes = n;
+
+        if (t.scheme == "raw") {
+            std::string dtype = j_str(e, "dtype", t.name);
+            if (dtype != "torch.bfloat16") fail("raw dtype for " + t.name);
+            uint64_t off = (uint64_t) j_int(e, "offset", t.name);
+            uint64_t len = (uint64_t) j_int(e, "len", t.name);
+            if (len != mul64(n, 2, "raw len")) fail("raw len for " + t.name);
+            const uint8_t * raw = file.slice(off, len, t.name);
+            if (sha256_hex(raw, (size_t) len) != j_str(e, "sha256", t.name))
+                fail("raw sha256 mismatch for " + t.name);
+            t.kind = Kind::RawBf16;
+            t.resident_bytes = len;
+            if (keep) t.resident.assign(raw, raw + len);
+            model.resident_bytes += t.resident_bytes;
+            model.tensors.push_back(std::move(t));
+            return;
+        }
+
+        int alpha = (int) j_int(e, "alpha", t.name);
+        const Json * freqj = e.find("freq");
+        if (!freqj || freqj->type != Json::Arr) fail("freq for " + t.name);
+        std::vector<uint16_t> freq;
+        for (auto & v : freqj->arr) {
+            if (v.type != Json::Num || v.num < 0 || v.num > 16384)
+                fail("freq value for " + t.name);
+            freq.push_back((uint16_t) v.num);
+        }
+        uint64_t rans_off = (uint64_t) j_int(e, "rans_offset", t.name);
+        uint64_t rans_len = (uint64_t) j_int(e, "rans_len", t.name);
+        uint64_t gp_off = (uint64_t) j_int(e, "gp_offset", t.name);
+        uint64_t gp_len = (uint64_t) j_int(e, "gp_len", t.name);
+        const uint8_t * rans = file.slice(rans_off, rans_len, t.name);
+        const uint8_t * gp = file.slice(gp_off, gp_len, t.name);
+
+        std::vector<uint8_t> codes((size_t) n);
+        rans_decode(rans, (size_t) rans_len, freq, alpha,
+                    codes.data(), (size_t) n, t.name);
+        if (sha256_hex(codes.data(), codes.size()) !=
+                j_str(e, "codes_sha256", t.name))
+            fail("codes_sha256 mismatch for " + t.name);
+
+        uint64_t groups = (n + 127) / 128;
+        if (gp_len != mul64(groups, 4, "gp len"))
+            fail("gp_len for " + t.name);
+        auto gp16 = [&](uint64_t g, int which) {
+            uint16_t v;
+            std::memcpy(&v, gp + g * 4 + which * 2, 2);
+            return v;
+        };
+
+        std::vector<uint8_t> resident;
+        if (t.scheme == "dual_gptq") {
+            if (alpha != 9 || t.shape.size() != 2 || t.shape[1] % 128 != 0)
+                fail("dual shape/alpha for " + t.name);
+            for (uint8_t c : codes) if (c > 8) fail("dual code range for " + t.name);
+            uint64_t rows = (uint64_t) t.shape[0];
+            uint64_t beta_off = (uint64_t) j_int(e, "beta_offset", t.name);
+            uint64_t beta_len = (uint64_t) j_int(e, "beta_len", t.name);
+            if (beta_len != rows * 2) fail("beta_len for " + t.name);
+            const uint8_t * beta = file.slice(beta_off, beta_len, t.name);
+            t.kind = Kind::N9;
+            resident.resize((size_t) (groups * 68 + beta_len));
+            for (uint64_t g = 0; g < groups; ++g) {
+                uint8_t * blk = resident.data() + g * 68;
+                pack_nibble_canon(codes.data() + g * 128, blk);
+                uint16_t a1 = gp16(g, 0), a2 = gp16(g, 1);
+                if (!std::isfinite(fp16_to_fp32(a1)) ||
+                    !std::isfinite(fp16_to_fp32(a2)))
+                    fail("dual gp not finite for " + t.name);
+                std::memcpy(blk + 64, &a1, 2);
+                std::memcpy(blk + 66, &a2, 2);
+            }
+            std::memcpy(resident.data() + groups * 68, beta, (size_t) beta_len);
+        } else if (t.scheme == "int4_gptq" || t.scheme == "int4_vocab" ||
+                   t.scheme == "rest_int4") {
+            if (alpha != 16 || n % 128 != 0)
+                fail("int4 shape/alpha for " + t.name);
+            for (uint8_t c : codes) if (c > 15) fail("int4 code range for " + t.name);
+            t.kind = Kind::I4;
+            resident.resize((size_t) (groups * 68));
+            for (uint64_t g = 0; g < groups; ++g) {
+                uint8_t * blk = resident.data() + g * 68;
+                pack_nibble_canon(codes.data() + g * 128, blk);
+                float mn = fp16_to_fp32(gp16(g, 0));
+                float scale = fp16_to_fp32(gp16(g, 1));
+                if (!std::isfinite(mn) || !std::isfinite(scale) || scale < 0)
+                    fail("int4 gp for " + t.name);
+                uint16_t sc = gp16(g, 1);
+                uint16_t mn_shift = fp32_to_fp16(mn + 8.0f * scale);
+                std::memcpy(blk + 64, &sc, 2);
+                std::memcpy(blk + 66, &mn_shift, 2);
+            }
+        } else if (t.scheme == "rest_int8") {
+            if (alpha != 256) fail("rest_int8 alpha for " + t.name);
+            if (t.shape.size() >= 2 && n % 128 == 0) {
+                t.kind = Kind::I8;
+                resident.resize((size_t) (groups * 132));
+                for (uint64_t g = 0; g < groups; ++g) {
+                    uint8_t * blk = resident.data() + g * 132;
+                    for (int j = 0; j < 128; ++j)
+                        blk[j] = (uint8_t) ((int) codes[g * 128 + j] - 128);
+                    float mn = fp16_to_fp32(gp16(g, 0));
+                    float scale = fp16_to_fp32(gp16(g, 1));
+                    if (!std::isfinite(mn) || !std::isfinite(scale) || scale < 0)
+                        fail("rest_int8 gp for " + t.name);
+                    uint16_t sc = gp16(g, 1);
+                    uint16_t mn_shift = fp32_to_fp16(mn + 128.0f * scale);
+                    std::memcpy(blk + 128, &sc, 2);
+                    std::memcpy(blk + 130, &mn_shift, 2);
+                }
+            } else {
+                // Small vector: dequantize once to fp32 resident.
+                t.kind = Kind::F32;
+                resident.resize((size_t) (n * 4));
+                for (uint64_t i = 0; i < n; ++i) {
+                    uint64_t g = i / 128;
+                    float mn = fp16_to_fp32(gp16(g, 0));
+                    float scale = fp16_to_fp32(gp16(g, 1));
+                    float v = mn + (float) codes[i] * scale;
+                    std::memcpy(resident.data() + i * 4, &v, 4);
+                }
+            }
+        } else {
+            fail("unknown scheme " + t.scheme + " for " + t.name);
+        }
+
+        t.resident_bytes = resident.size();
+        if (keep) t.resident = std::move(resident);
+        model.resident_bytes += t.resident_bytes;
+        model.tensors.push_back(std::move(t));
+    };
+
+    for (auto & e : entries->arr) process(e);
+    for (auto & e : rest->arr) process(e);
+    return model;
+}
+
+std::vector<float> dequantize(const Tensor & t) {
+    uint64_t n = t.n_codes;
+    std::vector<float> out((size_t) n);
+    const uint8_t * r = t.resident.data();
+    if (t.kind == Kind::F32) {
+        std::memcpy(out.data(), r, (size_t) (n * 4));
+    } else if (t.kind == Kind::RawBf16) {
+        for (uint64_t i = 0; i < n; ++i) {
+            uint32_t bits = ((uint32_t) r[2*i] | ((uint32_t) r[2*i+1] << 8)) << 16;
+            std::memcpy(&out[i], &bits, 4);
+        }
+    } else if (t.kind == Kind::N9) {
+        uint64_t rows = (uint64_t) t.shape[0];
+        uint64_t cols = (uint64_t) t.shape[1];
+        uint64_t groups = n / 128;
+        const uint8_t * beta = r + groups * 68;
+        uint8_t codes[128];
+        for (uint64_t g = 0; g < groups; ++g) {
+            const uint8_t * blk = r + g * 68;
+            unpack_nibble_canon(blk, codes);
+            uint16_t a1h, a2h;
+            std::memcpy(&a1h, blk + 64, 2);
+            std::memcpy(&a2h, blk + 66, 2);
+            float a1 = fp16_to_fp32(a1h), a2 = fp16_to_fp32(a2h);
+            uint64_t row = (g * 128) / cols;
+            uint16_t bh;
+            std::memcpy(&bh, beta + row * 2, 2);
+            float b = fp16_to_fp32(bh);
+            for (int j = 0; j < 128; ++j) {
+                int idx = codes[j];
+                int t1 = idx / 3 - 1, t2 = idx % 3 - 1;
+                out[g * 128 + j] = a1 * t1 + a2 * t2 + b;
+            }
+            (void) rows;
+        }
+    } else if (t.kind == Kind::I4) {
+        uint64_t groups = n / 128;
+        uint8_t codes[128];
+        for (uint64_t g = 0; g < groups; ++g) {
+            const uint8_t * blk = r + g * 68;
+            unpack_nibble_canon(blk, codes);
+            uint16_t sch, mnh;
+            std::memcpy(&sch, blk + 64, 2);
+            std::memcpy(&mnh, blk + 66, 2);
+            float scale = fp16_to_fp32(sch), mn_shift = fp16_to_fp32(mnh);
+            // kernel form: scale*(code-8) + min'
+            for (int j = 0; j < 128; ++j)
+                out[g * 128 + j] = scale * ((int) codes[j] - 8) + mn_shift;
+        }
+    } else if (t.kind == Kind::I8) {
+        uint64_t groups = n / 128;
+        for (uint64_t g = 0; g < groups; ++g) {
+            const uint8_t * blk = r + g * 132;
+            uint16_t sch, mnh;
+            std::memcpy(&sch, blk + 128, 2);
+            std::memcpy(&mnh, blk + 130, 2);
+            float scale = fp16_to_fp32(sch), mn_shift = fp16_to_fp32(mnh);
+            for (int j = 0; j < 128; ++j)
+                out[g * 128 + j] = scale * (float) (int8_t) blk[j] + mn_shift;
+        }
+    }
+    return out;
+}
+
+}  // namespace tucy
