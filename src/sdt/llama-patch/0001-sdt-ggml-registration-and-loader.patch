@@ -55,10 +55,10 @@ index b02fd48..bfcb47f 100644
          struct ggml_context * ctx,
          struct ggml_tensor  * a);
 diff --git a/ggml/src/ggml-common.h b/ggml/src/ggml-common.h
-index a51b37d..cc4221f 100644
+index a51b37d..73bf1fa 100644
 --- a/ggml/src/ggml-common.h
 +++ b/ggml/src/ggml-common.h
-@@ -298,6 +298,139 @@ typedef struct {
+@@ -298,6 +298,138 @@ typedef struct {
  } block_q2_K;
  static_assert(sizeof(block_q2_K) == 2*sizeof(ggml_half) + QK_K/16 + QK_K/4, "wrong q2_K block size/padding");
  
@@ -159,9 +159,8 @@ index a51b37d..cc4221f 100644
 +    uint8_t qs[96];
 +    ggml_half scale;
 +    ggml_half min;
-+    uint8_t pad[2];
 +} block_sdt_v6p;
-+static_assert(sizeof(block_sdt_v6p) == 102, "wrong sdt_v6p block size/padding");
++static_assert(sizeof(block_sdt_v6p) == 100, "wrong sdt_v6p block size/padding");
 +
 +typedef struct {
 +    int8_t qs[SDT_BLCK_SIZE]; // signed codes (file code - 128)
@@ -3169,7 +3168,7 @@ index d271b55..bcc884f 100644
      res->t_logits = cur;
 diff --git a/src/sdt-convert.cpp b/src/sdt-convert.cpp
 new file mode 100644
-index 0000000..e7d12d0
+index 0000000..45e924b
 --- /dev/null
 +++ b/src/sdt-convert.cpp
 @@ -0,0 +1,1224 @@
@@ -4058,7 +4057,7 @@ index 0000000..e7d12d0
 +            if (screen) {
 +                ca.blocks.resize((size_t) mul64(n_blocks, 68, "head approx"));
 +            }
-+            const size_t block_size = head_i4 ? 68 : v6p ? 102 : kGroupSize + 2;
++            const size_t block_size = head_i4 ? 68 : v6p ? 100 : kGroupSize + 2;
 +            c.blocks.resize((size_t) mul64(n_blocks, block_size, "vocab6 tensor"));
 +            for (uint64_t o = 0; o < rows; ++o) {
 +                for (uint64_t g = 0; g < groups; ++g) {
