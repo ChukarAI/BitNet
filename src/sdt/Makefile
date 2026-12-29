@@ -13,7 +13,7 @@ SRCS := sdt_kernel.cpp sdt_gguf.cpp sdt_kernel_simd.cpp sdt_kernel_neon.cpp \
 AVX2_SRC := sdt_kernel_avx2.cpp
 OBJS := $(addprefix $(BUILD)/,$(SRCS:.cpp=.o)) $(BUILD)/sdt_kernel_avx2.o
 
-all: $(BUILD)/test_sdt $(BUILD)/sdt_check $(BUILD)/bench_sdt $(BUILD)/test_tucy_loader
+all: $(BUILD)/test_sdt $(BUILD)/sdt_check $(BUILD)/bench_sdt $(BUILD)/test_tucy_loader $(BUILD)/test_tucy_graph
 
 $(BUILD)/%.o: %.cpp sdt_kernel.h sdt_gguf.h sdt_kernel_simd.h sdt_kernel_lut.h q4k_baseline.h
 	@mkdir -p $(BUILD)
@@ -64,3 +64,6 @@ clean:
 $(BUILD)/test_tucy_loader: test_tucy_loader.cpp tucy_loader.cpp tucy_loader.h
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) test_tucy_loader.cpp tucy_loader.cpp -o $@
+
+$(BUILD)/test_tucy_graph: test_tucy_graph.cpp tucy_graph.cpp tucy_graph.h tucy_loader.cpp tucy_loader.h
+	$(CXX) $(CXXFLAGS) test_tucy_graph.cpp tucy_graph.cpp tucy_loader.cpp -o $@
