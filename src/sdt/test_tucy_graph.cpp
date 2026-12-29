@@ -127,6 +127,22 @@ int main(int argc, char ** argv) {
                 (unsigned long long) real_graph.conditioning_read_bytes(2),
                 (unsigned long long) real_graph.conditioning_read_bytes(4));
     if (real_graph.conditioning_read_bytes(2) != 1174528) fails++;
+    // Real layer types: 23 GDP, 6 attention, 23 MLP; layers 40-42
+    // are mlp / linear_attention / full_attention (manifest order).
+    int n_gdp = 0, n_attn = 0, n_mlp = 0;
+    for (auto & t : real.layer_types) {
+        if (t == "linear_attention") n_gdp++;
+        else if (t == "full_attention") n_attn++;
+        else if (t == "mlp") n_mlp++;
+    }
+    std::printf("real layers gdp=%d attn=%d mlp=%d L40=%s L41=%s L42=%s\n",
+                n_gdp, n_attn, n_mlp, real.layer_types[40].c_str(),
+                real.layer_types[41].c_str(), real.layer_types[42].c_str());
+    if (n_gdp != 23 || n_attn != 6 || n_mlp != 23) fails++;
+    if (real.layer_types[40] != "mlp"
+        || real.layer_types[41] != "linear_attention"
+        || real.layer_types[42] != "full_attention") fails++;
+    if (bytes != 15808) fails++;  // 38 sets x 416 bytes, fixture dims
 
     std::printf(fails ? "TUCY GRAPH FAIL %d\n" : "TUCY GRAPH PASS\n", fails);
     return fails ? 1 : 0;

@@ -66,4 +66,5 @@ $(BUILD)/test_tucy_loader: test_tucy_loader.cpp tucy_loader.cpp tucy_loader.h
 	$(CXX) $(CXXFLAGS) test_tucy_loader.cpp tucy_loader.cpp -o $@
 
 $(BUILD)/test_tucy_graph: test_tucy_graph.cpp tucy_graph.cpp tucy_graph.h tucy_loader.cpp tucy_loader.h
+	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) test_tucy_graph.cpp tucy_graph.cpp tucy_loader.cpp -o $@

@@ -116,7 +116,7 @@ Config Config::real() {
         "linear_attention","full_attention","mlp","linear_attention","mlp",
         "linear_attention","mlp","linear_attention","full_attention","mlp",
         "linear_attention","mlp","linear_attention","mlp","linear_attention",
-        "full_attention","mlp","linear_attention","mlp","linear_attention",
+        "mlp","linear_attention","full_attention","mlp","linear_attention",
         "mlp","linear_attention","mlp","linear_attention","mlp",
         "linear_attention","mlp"};
     c.layer_types.assign(types, types + 52);
@@ -514,6 +514,8 @@ std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
     int64_t seq = (int64_t) tokens.size();
     if (seq <= 0) fail("empty tokens");
     int64_t loops = cache.loops;
+    if (loops < 1 || loops > cfg_.max_loops)
+        fail("cache loops out of range; use make_cache");
     auto embed = w("model.embed_tokens.weight");
     std::vector<float> h((size_t) seq * H);
     for (int64_t s = 0; s < seq; s++) {
