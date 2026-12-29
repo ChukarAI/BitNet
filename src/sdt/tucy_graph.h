@@ -130,6 +130,11 @@ struct Cache {
 // integer dots (NEON widening multiply-accumulate where
 // available), mirroring the ggml SDT vec_dot block math. Other widths decode codes on the fly in fp32
 // (exact weights, fixture shapes). Throws on shape mismatch.
+// Worker threads for quant_linear row partitions (default 1;
+// the phone test sets 2 and pins the process to the big cores).
+void set_quant_threads(int threads);
+int quant_threads();
+
 std::vector<float> quant_linear(const Tensor & t,
                                 const std::vector<float> & x, int64_t seq,
                                 int64_t in, int64_t out,

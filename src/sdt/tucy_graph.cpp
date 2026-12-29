@@ -2,9 +2,13 @@
 #include "tucy_graph.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <stdexcept>
+#include <thread>
 
 #if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
 #include <arm_neon.h>
@@ -12,6 +16,21 @@
 #endif
 
 namespace tucy {
+namespace {
+std::atomic<int> g_quant_threads{0};
+}  // namespace
+
+void set_quant_threads(int threads) {
+    g_quant_threads.store(std::max(1, std::min(threads, 16)));
+}
+int quant_threads() {
+    int n = g_quant_threads.load();
+    if (n > 0) return n;
+    const char * env = std::getenv("TUCY_THREADS");
+    n = env ? std::atoi(env) : 1;
+    return std::max(1, std::min(n, 16));
+}
+
 namespace {
 
 [[noreturn]] void fail(const std::string & msg) {
@@ -237,8 +256,11 @@ std::vector<float> quant_linear(const Tensor & t,
         return fp16_to_f32(h);
     };
     // Row outer, token inner: each weight block is decoded once and
-    // reused for every token in the chunk (decode-once).
-    for (int64_t o = 0; o < out; o++) {
+    // reused for every token in the chunk (decode-once). Rows are
+    // independent, so the phone path partitions them over the big
+    // cores; each worker writes only its own output columns.
+    auto run_rows = [&](int64_t o_begin, int64_t o_end) {
+    for (int64_t o = o_begin; o < o_end; o++) {
         float beta = 0;
         if (t.kind == Kind::N9) {
             uint64_t groups = t.n_codes / 128;
@@ -340,6 +362,26 @@ std::vector<float> quant_linear(const Tensor & t,
                 y[(size_t) s * out + o] += (float) acc;
             }
         }
+    }
+    };
+    int workers = std::min<int64_t>(quant_threads(), out);
+    if (workers <= 1 || out < 64) {
+        run_rows(0, out);
+    } else {
+        std::vector<std::thread> pool;
+        std::vector<std::exception_ptr> errors((size_t) workers);
+        int64_t chunk = (out + workers - 1) / workers;
+        for (int w = 0; w < workers; w++) {
+            int64_t begin = w * chunk;
+            int64_t end = std::min(out, begin + chunk);
+            if (begin >= end) break;
+            pool.emplace_back([&, w, begin, end] {
+                try { run_rows(begin, end); }
+                catch (...) { errors[(size_t) w] = std::current_exception(); }
+            });
+        }
+        for (auto & th : pool) th.join();
+        for (auto & e : errors) if (e) std::rethrow_exception(e);
     }
     return y;
 }
