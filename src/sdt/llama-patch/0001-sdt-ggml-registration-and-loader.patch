@@ -544,7 +544,7 @@ index a8e18c7..fb8676b 100644
  void ggml_compute_forward_mean(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_argmax(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cpu/quants.c b/ggml/src/ggml-cpu/quants.c
-index 603f51c..bcc3f37 100644
+index 603f51c..8b3564a 100644
 --- a/ggml/src/ggml-cpu/quants.c
 +++ b/ggml/src/ggml-cpu/quants.c
 @@ -13,6 +13,9 @@
@@ -1360,7 +1360,7 @@ index 603f51c..bcc3f37 100644
 +        // dy depends only on the activation, not the weight row:
 +        // convert once per token/chunk instead of once per row.
 +        const int64_t nk = nb * 4;
-+        if (nk > 4096) return false;
++        if (n_tokens * nk > 4096) return false;
 +        float * dy_arr = (float *) alloca((size_t) (n_tokens * nk) * sizeof(float));
 +        for (int64_t t = 0; t < n_tokens; ++t) {
 +            const block_q8_0 * y = (const block_q8_0 *)
@@ -1424,7 +1424,7 @@ index 603f51c..bcc3f37 100644
 +        // once per token/chunk instead of once per weight row
 +        // (the head has 151936 rows sharing 64 chunks).
 +        const int64_t nk = nb * 4;
-+        if (nk > 4096) return false;
++        if (n_tokens * nk > 4096) return false;
 +        float * dy_arr = (float *) alloca((size_t) (n_tokens * nk) * sizeof(float));
 +        float32x4_t * sum_arr = (float32x4_t *) alloca((size_t) (n_tokens * nk) * sizeof(float32x4_t));
 +        for (int64_t t = 0; t < n_tokens; ++t) {
@@ -1844,7 +1844,7 @@ index 603f51c..bcc3f37 100644
 +    // values, only hoisted. Cap keeps alloca bounded; wider
 +    // rows fall back to the generic vec_dot path.
 +    const int64_t nk = nb * 4;
-+    if (nk > 4096) return false;
++    if (nk > 1024) return false;
 +    float * dy_arr = (float *) alloca((size_t) nk * sizeof(float));
 +    float32x4_t * sum_arr = (float32x4_t *) alloca((size_t) nk * sizeof(float32x4_t));
 +    const bool need_sum = (type == GGML_TYPE_SDT_V6P || type == GGML_TYPE_SDT_I4);
