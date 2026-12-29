@@ -1,18 +1,65 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index fdf5861..f7018e9 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -3777,6 +3777,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.speculative.types.insert(params.speculative.types.end(), types.begin(), types.end());
+         }
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
++    add_opt(common_arg(
++        {"--spec-ngram-mode"}, "off|code-edit|on",
++        string_format("n-gram speculative decoding mode (default: %s); off is normal chat, "
++                      "code-edit is for caller-classified code/editing work, on is explicit user opt-in\n",
++            common_ngram_mode_name(params.speculative.ngram_mode)),
++        [](common_params & params, const std::string & value) {
++            if (!common_ngram_mode_from_name(value, params.speculative.ngram_mode)) {
++                throw std::invalid_argument("spec-ngram-mode must be one of: off, code-edit, on");
++            }
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_NGRAM_MODE"));
+     add_opt(common_arg(
+         {"--spec-ngram-mod-n-min"}, "N",
+         string_format("minimum number of ngram tokens to use for ngram-based speculative decoding (default: %d)", params.speculative.ngram_mod.n_min),
+diff --git a/common/common.h b/common/common.h
+index 2adb310..c5eb014 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -6,6 +6,7 @@
+ 
+ #include "ggml-opt.h"
+ #include "ggml.h"
++#include "ngram-policy.h"
+ 
+ #include <set>
+ #include <sstream>
+@@ -369,6 +370,10 @@ struct common_params_speculative_ngram_cache {
+ struct common_params_speculative {
+     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
+ 
++    // SDT fork: n-gram drafting is off for normal chat by default.
++    // The caller must explicitly select code-edit work or user opt-in.
++    common_ngram_mode ngram_mode = common_ngram_mode::off;
++
+     // used by Simple, MTP, Eagle3, etc. - all methods that require some kind of draft model
+     common_params_speculative_draft draft;
+ 
 diff --git a/common/ngram-adaptive.h b/common/ngram-adaptive.h
 new file mode 100644
-index 0000000..cda15cf
+index 0000000..9a63334
 --- /dev/null
 +++ b/common/ngram-adaptive.h
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,156 @@
 +#pragma once
 +
 +// Adaptive gate for n-gram speculative drafting (SDT fork).
 +//
 +// Drafting is only a win when the verify round produces enough
 +// accepted tokens to pay for its wider batch. On the Phone 2a
-+// (2026-12-29) ngram-map-k n=3 m=4 accepted 5 of 16 drafted tokens
-+// and decode went 8.0 -> 7.6 tok/s, so an always-on draft can be a
-+// net loss in fresh chat even though it wins on code/editing.
++// (2026-12-29) ngram-map-k n=3 m=4 accepted 5 of 16 and then 2 of
++// 12 drafted tokens, with decode 7.6 and 7.5 tok/s against 8.0
++// tok/s without n-gram. Normal chat therefore defaults to off in
++// ngram-policy.h; this gate only runs after code/edit classification
++// or explicit user opt-in.
 +//
 +// This gate probes for a few draft rounds, estimates the gain, and
 +// then either keeps drafting or switches off for a cooldown before
@@ -158,8 +205,69 @@ index 0000000..cda15cf
 +        return state != mode::off;
 +    }
 +};
+diff --git a/common/ngram-policy.h b/common/ngram-policy.h
+new file mode 100644
+index 0000000..907c04c
+--- /dev/null
++++ b/common/ngram-policy.h
+@@ -0,0 +1,55 @@
++#pragma once
++
++// Default-off policy for n-gram speculative drafting (SDT fork).
++//
++// Phone 2a measurements on 2026-12-29 showed normal chat losing
++// speed with ngram-map-k n=3 m=4: acceptance was 5/16 and then
++// 2/12, with decode 7.6 and 7.5 tok/s against 8.0 tok/s without
++// n-gram. The adaptive gate did not prove a win in normal chat, so
++// selecting an n-gram type is no longer enough to enable drafting.
++//
++// The caller must explicitly declare one of these modes:
++// - off: normal chat default; no n-gram implementation is created.
++// - code-edit: the caller classified this work as code or editing.
++// - on: the user explicitly enabled n-gram drafting.
++//
++// This policy only controls whether drafts are proposed. Drafted
++// tokens are still verified by the target model, so enabling it
++// does not change the target distribution.
++
++#include <string>
++
++enum class common_ngram_mode {
++    off,
++    code_edit,
++    on,
++};
++
++inline bool common_ngram_mode_enabled(common_ngram_mode mode) {
++    return mode == common_ngram_mode::code_edit || mode == common_ngram_mode::on;
++}
++
++inline const char * common_ngram_mode_name(common_ngram_mode mode) {
++    switch (mode) {
++        case common_ngram_mode::off:       return "off";
++        case common_ngram_mode::code_edit: return "code-edit";
++        case common_ngram_mode::on:        return "on";
++    }
++    return "off";
++}
++
++inline bool common_ngram_mode_from_name(const std::string & name, common_ngram_mode & mode) {
++    if (name == "off") {
++        mode = common_ngram_mode::off;
++        return true;
++    }
++    if (name == "code-edit") {
++        mode = common_ngram_mode::code_edit;
++        return true;
++    }
++    if (name == "on") {
++        mode = common_ngram_mode::on;
++        return true;
++    }
++    return false;
++}
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 5b26597..dba8ff5 100644
+index 5b26597..92cf25d 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -4,6 +4,7 @@
@@ -291,6 +399,71 @@ index 5b26597..dba8ff5 100644
          common_ngram_map_accept(config[seq_id], n_accepted);
      }
  
+@@ -2198,19 +2248,29 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
+                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
+                 break;
+             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
+-                n_max = std::max(n_max, (int32_t) spec->ngram_simple.size_m);
++                if (common_ngram_mode_enabled(spec->ngram_mode)) {
++                    n_max = std::max(n_max, (int32_t) spec->ngram_simple.size_m);
++                }
+                 break;
+             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
+-                n_max = std::max(n_max, (int32_t) spec->ngram_map_k.size_m);
++                if (common_ngram_mode_enabled(spec->ngram_mode)) {
++                    n_max = std::max(n_max, (int32_t) spec->ngram_map_k.size_m);
++                }
+                 break;
+             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
+-                n_max = std::max(n_max, (int32_t) spec->ngram_map_k4v.size_m);
++                if (common_ngram_mode_enabled(spec->ngram_mode)) {
++                    n_max = std::max(n_max, (int32_t) spec->ngram_map_k4v.size_m);
++                }
+                 break;
+             case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
+-                n_max = std::max(n_max, std::max(0, spec->ngram_mod.n_max));
++                if (common_ngram_mode_enabled(spec->ngram_mode)) {
++                    n_max = std::max(n_max, std::max(0, spec->ngram_mod.n_max));
++                }
+                 break;
+             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+-                n_max = std::max(n_max, (int32_t) 8);
++                if (common_ngram_mode_enabled(spec->ngram_mode)) {
++                    n_max = std::max(n_max, (int32_t) 8);
++                }
+                 break;
+             case COMMON_SPECULATIVE_TYPE_NONE:
+             case COMMON_SPECULATIVE_TYPE_COUNT:
+@@ -2236,11 +2296,24 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+ 
+ 
+ 
+-        bool has_ngram_cache   = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_CACHE));
+-        bool has_ngram_simple  = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE));
+-        bool has_ngram_map_k   = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K));
+-        bool has_ngram_map_k4v = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V));
+-        bool has_ngram_mod     = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MOD));
++        const bool ngram_enabled = common_ngram_mode_enabled(params.ngram_mode);
++        const bool ngram_requested =
++            (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_CACHE)) ||
++            (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE)) ||
++            (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K)) ||
++            (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V)) ||
++            (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MOD));
++
++        if (ngram_requested && !ngram_enabled) {
++            SPC_WRN("%s", "n-gram speculative decoding is off by default for normal chat; "
++                           "use --spec-ngram-mode code-edit or --spec-ngram-mode on to enable it\n");
++        }
++
++        bool has_ngram_cache   = ngram_enabled && (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_CACHE));
++        bool has_ngram_simple  = ngram_enabled && (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE));
++        bool has_ngram_map_k   = ngram_enabled && (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K));
++        bool has_ngram_map_k4v = ngram_enabled && (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V));
++        bool has_ngram_mod     = ngram_enabled && (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MOD));
+ 
+         // when adding a new type - update here the logic above
+         static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 10);
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
 index b02fd48..bfcb47f 100644
 --- a/ggml/include/ggml.h
@@ -4729,3 +4902,23 @@ index 0000000..7d01243
 +// Convert an SDT GGUF file (v1 or v2) to ggml-native GGUF bytes.
 +// Throws std::runtime_error on any corrupt input.
 +std::vector<uint8_t> sdt_gguf_convert_to_buffer(const std::string & fname);
+diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
+index 775f50b..4a7ed83 100644
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -77,6 +77,7 @@ json task_params::to_json(bool only_metrics) const {
+             {"generation_prompt",         chat_parser_params.generation_prompt},
+             {"samplers",                  samplers},
+             {"speculative.types",         common_speculative_type_name_str(speculative.types)},
++            {"speculative.ngram_mode",    common_ngram_mode_name(speculative.ngram_mode)},
+             {"timings_per_token",         timings_per_token},
+             {"post_sampling_probs",       post_sampling_probs},
+             {"backend_sampling",          sampling.backend_sampling},
+@@ -134,6 +135,7 @@ json task_params::to_json(bool only_metrics) const {
+         {"generation_prompt",         chat_parser_params.generation_prompt},
+         {"samplers",                  samplers},
+         {"speculative.types",         common_speculative_type_name_str(speculative.types)},
++        {"speculative.ngram_mode",    common_ngram_mode_name(speculative.ngram_mode)},
+         {"timings_per_token",         timings_per_token},
+         {"post_sampling_probs",       post_sampling_probs},
+         {"backend_sampling",          sampling.backend_sampling},

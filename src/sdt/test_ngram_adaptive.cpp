@@ -19,6 +19,7 @@
 // phone speed measurement.
 
 #include "../../3rdparty/llama.cpp/common/ngram-adaptive.h"
+#include "../../3rdparty/llama.cpp/common/ngram-policy.h"
 
 #include <cmath>
 #include <cstdio>
@@ -71,6 +72,25 @@ static sim_result simulate(const std::vector<int> & accepted, int m, int rounds)
 }
 
 int main() {
+    // Normal chat policy: off unless code/edit or explicit opt-in.
+    {
+        common_ngram_mode mode = common_ngram_mode::on;
+        check(common_ngram_mode_from_name("off", mode) &&
+              mode == common_ngram_mode::off &&
+              !common_ngram_mode_enabled(mode),
+              "policy: off parses and disables n-gram");
+        check(common_ngram_mode_from_name("code-edit", mode) &&
+              mode == common_ngram_mode::code_edit &&
+              common_ngram_mode_enabled(mode),
+              "policy: code-edit parses and enables n-gram");
+        check(common_ngram_mode_from_name("on", mode) &&
+              mode == common_ngram_mode::on &&
+              common_ngram_mode_enabled(mode),
+              "policy: on parses and enables n-gram");
+        check(!common_ngram_mode_from_name("chat", mode),
+              "policy: unknown mode is rejected");
+    }
+
     const int rounds = 2000;
 
     // Phone run: 5 accepted of 16 drafted at m=4 (1.25/round).

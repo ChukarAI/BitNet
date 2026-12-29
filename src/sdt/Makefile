@@ -50,7 +50,7 @@ $(BUILD)/test_llama_load: test_llama_load.cpp $(OBJS) $(LLAMA_LIBS)
 		-I$(LLAMA_DIR)/common test_llama_load.cpp $(OBJS) $(LLAMA_LIBS) \
 		-Wl,-rpath,$(abspath $(LLAMA_BUILD)/bin) -o $@ -lpthread -ldl
 
-$(BUILD)/test_ngram_adaptive: test_ngram_adaptive.cpp ../../3rdparty/llama.cpp/common/ngram-adaptive.h
+$(BUILD)/test_ngram_adaptive: test_ngram_adaptive.cpp ../../3rdparty/llama.cpp/common/ngram-adaptive.h ../../3rdparty/llama.cpp/common/ngram-policy.h
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) test_ngram_adaptive.cpp -o $@
 
