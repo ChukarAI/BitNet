@@ -544,10 +544,20 @@ index a8e18c7..fb8676b 100644
  void ggml_compute_forward_mean(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_argmax(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cpu/quants.c b/ggml/src/ggml-cpu/quants.c
-index 603f51c..3257a84 100644
+index 603f51c..bcc3f37 100644
 --- a/ggml/src/ggml-cpu/quants.c
 +++ b/ggml/src/ggml-cpu/quants.c
-@@ -207,7 +207,1309 @@ void ggml_vec_dot_q4_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
+@@ -13,6 +13,9 @@
+ #include <float.h>
+ #include <stdlib.h> // for qsort
+ #include <stdio.h>  // for GGML_ASSERT
++#if defined(__ARM_NEON)
++#include <alloca.h>
++#endif
+ 
+ #define GROUP_MAX_EPS 1e-15f
+ #define GROUP_MAX_EPS_IQ3_XXS 1e-8f
+@@ -207,7 +210,1355 @@ void ggml_vec_dot_q4_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
      *s = sumf;
  }
  
@@ -1347,6 +1357,18 @@ index 603f51c..3257a84 100644
 +        const int8x16_t t1 = { -1,-1,-1, 0, 0, 0, 1, 1, 1, 0,0,0,0,0,0,0 };
 +        const int8x16_t t2 = { -1, 0, 1,-1, 0, 1,-1, 0, 1, 0,0,0,0,0,0,0 };
 +        const uint8x16_t m15 = vdupq_n_u8(0x0F);
++        // dy depends only on the activation, not the weight row:
++        // convert once per token/chunk instead of once per row.
++        const int64_t nk = nb * 4;
++        if (nk > 4096) return false;
++        float * dy_arr = (float *) alloca((size_t) (n_tokens * nk) * sizeof(float));
++        for (int64_t t = 0; t < n_tokens; ++t) {
++            const block_q8_0 * y = (const block_q8_0 *)
++                ((const char *) wdata + (tok_start + t) * q8_row_size);
++            for (int64_t j = 0; j < nk; ++j) {
++                dy_arr[t * nk + j] = GGML_CPU_FP16_TO_FP32(y[j].d);
++            }
++        }
 +        for (int64_t ir0 = ir0_start; ir0 < ir0_end; ++ir0) {
 +            const block_sdt_n9 * x = (const block_sdt_n9 *) ((const char *) src0 + ir0 * nb01);
 +            float32x4_t acc[8];
@@ -1376,7 +1398,7 @@ index 603f51c..3257a84 100644
 +                        d2 = ggml_vdotq_s32(d2, c2hi, qhi);
 +                        float32x4_t tmp = vmulq_n_f32(vcvtq_f32_s32(d1), a1);
 +                        tmp = vfmaq_n_f32(tmp, vcvtq_f32_s32(d2), a2);
-+                        acc[t] = vfmaq_n_f32(acc[t], tmp, GGML_CPU_FP16_TO_FP32(y->d));
++                        acc[t] = vfmaq_n_f32(acc[t], tmp, dy_arr[t * nk + ib*4 + k]);
 +                    }
 +                }
 +            }
@@ -1398,6 +1420,22 @@ index 603f51c..3257a84 100644
 +            0,-6,-4,-2,0,-6,-4,-2,0,-6,-4,-2,0,-6,-4,-2 };
 +        const uint8x16_t m15 = vdupq_n_u8(0x0F);
 +        const int8x16_t m8 = vdupq_n_s8(8);
++        // dy and sum(q) depend only on the activation: compute
++        // once per token/chunk instead of once per weight row
++        // (the head has 151936 rows sharing 64 chunks).
++        const int64_t nk = nb * 4;
++        if (nk > 4096) return false;
++        float * dy_arr = (float *) alloca((size_t) (n_tokens * nk) * sizeof(float));
++        float32x4_t * sum_arr = (float32x4_t *) alloca((size_t) (n_tokens * nk) * sizeof(float32x4_t));
++        for (int64_t t = 0; t < n_tokens; ++t) {
++            const block_q8_0 * y = (const block_q8_0 *)
++                ((const char *) wdata + (tok_start + t) * q8_row_size);
++            for (int64_t j = 0; j < nk; ++j) {
++                dy_arr[t * nk + j] = GGML_CPU_FP16_TO_FP32(y[j].d);
++                sum_arr[t * nk + j] = vcvtq_f32_s32(
++                    vsetq_lane_s32(sdt_sum_q32(y[j].qs), vdupq_n_s32(0), 0));
++            }
++        }
 +        for (int64_t ir0 = ir0_start; ir0 < ir0_end; ++ir0) {
 +            const char * x = (const char *) src0 + ir0 * nb01;
 +            float32x4_t acc[8];
@@ -1433,9 +1471,8 @@ index 603f51c..3257a84 100644
 +                        d = ggml_vdotq_s32(d, clo, vld1q_s8(y->qs));
 +                        d = ggml_vdotq_s32(d, chi, vld1q_s8(y->qs + 16));
 +                        float32x4_t tmp = vmulq_n_f32(vcvtq_f32_s32(d), scale);
-+                        tmp = vfmaq_n_f32(tmp,
-+                            vcvtq_f32_s32(vsetq_lane_s32(sdt_sum_q32(y->qs), vdupq_n_s32(0), 0)), mn);
-+                        acc[t] = vfmaq_n_f32(acc[t], tmp, GGML_CPU_FP16_TO_FP32(y->d));
++                        tmp = vfmaq_n_f32(tmp, sum_arr[t * nk + ib*4 + k], mn);
++                        acc[t] = vfmaq_n_f32(acc[t], tmp, dy_arr[t * nk + ib*4 + k]);
 +                    }
 +                }
 +            }
@@ -1558,7 +1595,8 @@ index 603f51c..3257a84 100644
 +#define SDT_K_LOOP
 +#endif
 +static void sdt_n9_pair(int64_t nb, const block_sdt_n9 * x0, const block_sdt_n9 * x1,
-+                        const block_q8_0 * y, float * out0, float * out1) {
++                        const block_q8_0 * y, const float * dy_arr,
++                        float * out0, float * out1) {
 +    const int8x16_t t1 = { -1,-1,-1, 0, 0, 0, 1, 1, 1, 0,0,0,0,0,0,0 };
 +    const int8x16_t t2 = { -1, 0, 1,-1, 0, 1,-1, 0, 1, 0,0,0,0,0,0,0 };
 +    const uint8x16_t m15 = vdupq_n_u8(0x0F);
@@ -1578,7 +1616,7 @@ index 603f51c..3257a84 100644
 +            const int8_t * q = y[ib*4 + k].qs;
 +            const int8x16_t qlo = vld1q_s8(q);
 +            const int8x16_t qhi = vld1q_s8(q + 16);
-+            const float dy = GGML_CPU_FP16_TO_FP32(y[ib*4 + k].d);
++            const float dy = dy_arr[ib*4 + k];
 +            const uint8x16_t p0 = vld1q_u8(x0[ib].qs + k*16);
 +            const uint8x16_t lo0 = vandq_u8(p0, m15);
 +            const uint8x16_t hi0 = vshrq_n_u8(p0, 4);
@@ -1610,7 +1648,8 @@ index 603f51c..3257a84 100644
 +}
 +
 +static void sdt_v6p_pair(int64_t nb, const block_sdt_v6p * x0, const block_sdt_v6p * x1,
-+                         const block_q8_0 * y, float * out0, float * out1) {
++                         const block_q8_0 * y, const float * dy_arr,
++                         const float32x4_t * sum_arr, float * out0, float * out1) {
 +    const uint8x16_t sel = (uint8x16_t) {
 +        0,0,1,2,3,3,4,5,6,6,7,8,9,9,10,11 };
 +    const int8x16_t sh = (int8x16_t) {
@@ -1630,8 +1669,8 @@ index 603f51c..3257a84 100644
 +            const int8_t * q = y[ib*4 + k].qs;
 +            const int8x16_t qlo = vld1q_s8(q);
 +            const int8x16_t qhi = vld1q_s8(q + 16);
-+            const float dy = GGML_CPU_FP16_TO_FP32(y[ib*4 + k].d);
-+            const int32_t sum_q = sdt_sum_q32(q);
++            const float dy = dy_arr[ib*4 + k];
++            const float32x4_t sumv = sum_arr[ib*4 + k];
 +            int32x4_t d0 = vdupq_n_s32(0);
 +            d0 = ggml_vdotq_s32(d0, vreinterpretq_s8_u8(sdt_extract16_c(x0[ib].qs + k*24, sel, sh)), qlo);
 +            d0 = ggml_vdotq_s32(d0, vreinterpretq_s8_u8(sdt_extract16_c(x0[ib].qs + k*24 + 12, sel, sh)), qhi);
@@ -1639,10 +1678,10 @@ index 603f51c..3257a84 100644
 +            d1 = ggml_vdotq_s32(d1, vreinterpretq_s8_u8(sdt_extract16_c(x1[ib].qs + k*24, sel, sh)), qlo);
 +            d1 = ggml_vdotq_s32(d1, vreinterpretq_s8_u8(sdt_extract16_c(x1[ib].qs + k*24 + 12, sel, sh)), qhi);
 +            float32x4_t tmp0 = vmulq_n_f32(vcvtq_f32_s32(d0), sc0);
-+            tmp0 = vfmaq_n_f32(tmp0, vcvtq_f32_s32(vsetq_lane_s32(sum_q, vdupq_n_s32(0), 0)), mn0);
++            tmp0 = vfmaq_n_f32(tmp0, sumv, mn0);
 +            acc0 = vfmaq_n_f32(acc0, tmp0, dy);
 +            float32x4_t tmp1 = vmulq_n_f32(vcvtq_f32_s32(d1), sc1);
-+            tmp1 = vfmaq_n_f32(tmp1, vcvtq_f32_s32(vsetq_lane_s32(sum_q, vdupq_n_s32(0), 0)), mn1);
++            tmp1 = vfmaq_n_f32(tmp1, sumv, mn1);
 +            acc1 = vfmaq_n_f32(acc1, tmp1, dy);
 +        }
 +    }
@@ -1651,7 +1690,8 @@ index 603f51c..3257a84 100644
 +}
 +
 +static void sdt_i4_pair(int64_t nb, const block_sdt_i4 * x0, const block_sdt_i4 * x1,
-+                        const block_q8_0 * y, float * out0, float * out1) {
++                        const block_q8_0 * y, const float * dy_arr,
++                        const float32x4_t * sum_arr, float * out0, float * out1) {
 +    const uint8x16_t m15 = vdupq_n_u8(0x0F);
 +    const int8x16_t m8 = vdupq_n_s8(8);
 +    float32x4_t acc0 = vdupq_n_f32(0.0f);
@@ -1669,8 +1709,8 @@ index 603f51c..3257a84 100644
 +            const int8_t * q = y[ib*4 + k].qs;
 +            const int8x16_t qlo = vld1q_s8(q);
 +            const int8x16_t qhi = vld1q_s8(q + 16);
-+            const float dy = GGML_CPU_FP16_TO_FP32(y[ib*4 + k].d);
-+            const int32_t sum_q = sdt_sum_q32(q);
++            const float dy = dy_arr[ib*4 + k];
++            const float32x4_t sumv = sum_arr[ib*4 + k];
 +            const uint8x16_t p0 = vld1q_u8(x0[ib].qs + k*16);
 +            int32x4_t d0 = vdupq_n_s32(0);
 +            d0 = ggml_vdotq_s32(d0, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(p0, m15)), m8), qlo);
@@ -1680,10 +1720,10 @@ index 603f51c..3257a84 100644
 +            d1 = ggml_vdotq_s32(d1, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(p1, m15)), m8), qlo);
 +            d1 = ggml_vdotq_s32(d1, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p1, 4)), m8), qhi);
 +            float32x4_t tmp0 = vmulq_n_f32(vcvtq_f32_s32(d0), sc0);
-+            tmp0 = vfmaq_n_f32(tmp0, vcvtq_f32_s32(vsetq_lane_s32(sum_q, vdupq_n_s32(0), 0)), mn0);
++            tmp0 = vfmaq_n_f32(tmp0, sumv, mn0);
 +            acc0 = vfmaq_n_f32(acc0, tmp0, dy);
 +            float32x4_t tmp1 = vmulq_n_f32(vcvtq_f32_s32(d1), sc1);
-+            tmp1 = vfmaq_n_f32(tmp1, vcvtq_f32_s32(vsetq_lane_s32(sum_q, vdupq_n_s32(0), 0)), mn1);
++            tmp1 = vfmaq_n_f32(tmp1, sumv, mn1);
 +            acc1 = vfmaq_n_f32(acc1, tmp1, dy);
 +        }
 +    }
@@ -1693,7 +1733,8 @@ index 603f51c..3257a84 100644
 +
 +static void sdt_v6p_quad(int64_t nb, const block_sdt_v6p * x0, const block_sdt_v6p * x1,
 +                         const block_sdt_v6p * x2, const block_sdt_v6p * x3,
-+                         const block_q8_0 * y, float * out) {
++                         const block_q8_0 * y, const float * dy_arr,
++                         const float32x4_t * sum_arr, float * out) {
 +    const uint8x16_t sel = (uint8x16_t) {
 +        0,0,1,2,3,3,4,5,6,6,7,8,9,9,10,11 };
 +    const int8x16_t sh = (int8x16_t) {
@@ -1717,9 +1758,8 @@ index 603f51c..3257a84 100644
 +            const int8_t * q = y[ib*4 + k].qs;
 +            const int8x16_t qlo = vld1q_s8(q);
 +            const int8x16_t qhi = vld1q_s8(q + 16);
-+            const float dy = GGML_CPU_FP16_TO_FP32(y[ib*4 + k].d);
-+            const float32x4_t sumv = vcvtq_f32_s32(
-+                vsetq_lane_s32(sdt_sum_q32(q), vdupq_n_s32(0), 0));
++            const float dy = dy_arr[ib*4 + k];
++            const float32x4_t sumv = sum_arr[ib*4 + k];
 +            for (int r = 0; r < 4; ++r) {
 +                const uint8_t * qs = xs[r][ib].qs + k*24;
 +                const uint8x16_t wlo = vld1q_u8(qs);
@@ -1748,7 +1788,8 @@ index 603f51c..3257a84 100644
 +
 +static void sdt_i4_quad(int64_t nb, const block_sdt_i4 * x0, const block_sdt_i4 * x1,
 +                        const block_sdt_i4 * x2, const block_sdt_i4 * x3,
-+                        const block_q8_0 * y, float * out) {
++                        const block_q8_0 * y, const float * dy_arr,
++                        const float32x4_t * sum_arr, float * out) {
 +    const uint8x16_t m15 = vdupq_n_u8(0x0F);
 +    const int8x16_t m8 = vdupq_n_s8(8);
 +    float32x4_t acc[4] = { vdupq_n_f32(0.0f), vdupq_n_f32(0.0f),
@@ -1768,9 +1809,8 @@ index 603f51c..3257a84 100644
 +            const int8_t * q = y[ib*4 + k].qs;
 +            const int8x16_t qlo = vld1q_s8(q);
 +            const int8x16_t qhi = vld1q_s8(q + 16);
-+            const float dy = GGML_CPU_FP16_TO_FP32(y[ib*4 + k].d);
-+            const float32x4_t sumv = vcvtq_f32_s32(
-+                vsetq_lane_s32(sdt_sum_q32(q), vdupq_n_s32(0), 0));
++            const float dy = dy_arr[ib*4 + k];
++            const float32x4_t sumv = sum_arr[ib*4 + k];
 +            for (int r = 0; r < 4; ++r) {
 +                const uint8x16_t p = vld1q_u8(xs[r][ib].qs + k*16);
 +                int32x4_t d = vdupq_n_s32(0);
@@ -1799,6 +1839,22 @@ index 603f51c..3257a84 100644
 +    if (ne00 % SDT_BLCK_SIZE != 0) return false;
 +    const int64_t nb = ne00 / SDT_BLCK_SIZE;
 +    const block_q8_0 * y = wdata;
++    // dy and sum(q) depend only on the activation row: compute
++    // once here instead of once per row pair/quad. Exact: same
++    // values, only hoisted. Cap keeps alloca bounded; wider
++    // rows fall back to the generic vec_dot path.
++    const int64_t nk = nb * 4;
++    if (nk > 4096) return false;
++    float * dy_arr = (float *) alloca((size_t) nk * sizeof(float));
++    float32x4_t * sum_arr = (float32x4_t *) alloca((size_t) nk * sizeof(float32x4_t));
++    const bool need_sum = (type == GGML_TYPE_SDT_V6P || type == GGML_TYPE_SDT_I4);
++    for (int64_t j = 0; j < nk; ++j) {
++        dy_arr[j] = GGML_CPU_FP16_TO_FP32(y[j].d);
++        if (need_sum) {
++            sum_arr[j] = vcvtq_f32_s32(
++                vsetq_lane_s32(sdt_sum_q32(y[j].qs), vdupq_n_s32(0), 0));
++        }
++    }
 +    int64_t ir0 = ir0_start;
 +    if (type == GGML_TYPE_SDT_V6P || type == GGML_TYPE_SDT_I4) {
 +        for (; ir0 + 3 < ir0_end; ir0 += 4) {
@@ -1808,13 +1864,13 @@ index 603f51c..3257a84 100644
 +                             (const block_sdt_v6p *) (r0 + nb01),
 +                             (const block_sdt_v6p *) (r0 + 2 * nb01),
 +                             (const block_sdt_v6p *) (r0 + 3 * nb01),
-+                             y, dst + ir0);
++                             y, dy_arr, sum_arr, dst + ir0);
 +            } else {
 +                sdt_i4_quad(nb, (const block_sdt_i4 *) r0,
 +                            (const block_sdt_i4 *) (r0 + nb01),
 +                            (const block_sdt_i4 *) (r0 + 2 * nb01),
 +                            (const block_sdt_i4 *) (r0 + 3 * nb01),
-+                            y, dst + ir0);
++                            y, dy_arr, sum_arr, dst + ir0);
 +            }
 +        }
 +    }
@@ -1824,15 +1880,15 @@ index 603f51c..3257a84 100644
 +        switch (type) {
 +            case GGML_TYPE_SDT_N9:
 +                sdt_n9_pair(nb, (const block_sdt_n9 *) r0, (const block_sdt_n9 *) r1,
-+                            y, dst + ir0, dst + ir0 + 1);
++                            y, dy_arr, dst + ir0, dst + ir0 + 1);
 +                break;
 +            case GGML_TYPE_SDT_V6P:
 +                sdt_v6p_pair(nb, (const block_sdt_v6p *) r0, (const block_sdt_v6p *) r1,
-+                             y, dst + ir0, dst + ir0 + 1);
++                             y, dy_arr, sum_arr, dst + ir0, dst + ir0 + 1);
 +                break;
 +            case GGML_TYPE_SDT_I4:
 +                sdt_i4_pair(nb, (const block_sdt_i4 *) r0, (const block_sdt_i4 *) r1,
-+                            y, dst + ir0, dst + ir0 + 1);
++                            y, dy_arr, sum_arr, dst + ir0, dst + ir0 + 1);
 +                break;
 +            default:
 +                return false;
@@ -1858,7 +1914,7 @@ index 603f51c..3257a84 100644
  void ggml_vec_dot_q4_1_q8_1_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
      const int qk = QK8_1;
      const int nb = n / qk;
-@@ -1486,20 +2788,118 @@ static void ggml_vec_dot_i2_i8_s_1x1(int n, float * s, size_t bs, const void * v
+@@ -1486,20 +2837,118 @@ static void ggml_vec_dot_i2_i8_s_1x1(int n, float * s, size_t bs, const void * v
          int sumi = hsum_i32_8(accu);
          s[row] = (float)sumi;
      }
@@ -1913,8 +1969,7 @@ index 603f51c..3257a84 100644
 +                    acc[C] = vdotq_s32(acc[C], w1, vld1q_s8(yc[C] + b * 128 + OFF + 16)); \
 +                } \
 +            } while (0)
- #else
--    // Scalar fallback
++#else
 +#define GGML_I2S_NEON_KC(SHIFT, OFF, C) do { \
 +                if (col + (C) < nrc) { \
 +                    const int8x16_t w0 = vreinterpretq_s8_u8(vandq_u8(vshlq_u8(p0, vdupq_n_s8(-(SHIFT))), mask)); \
@@ -1961,7 +2016,8 @@ index 603f51c..3257a84 100644
 +            s[(col + c) * bs] = (float)sum;
 +        }
 +    }
-+#else
+ #else
+-    // Scalar fallback
 +    // Scalar fallback: same ACT_PARALLEL semantics and raw-code
 +    // interleaved layout as the NEON path above.
      const uint8_t * x = (const uint8_t *)vx;
