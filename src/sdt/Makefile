@@ -13,7 +13,7 @@ SRCS := sdt_kernel.cpp sdt_gguf.cpp sdt_kernel_simd.cpp sdt_kernel_neon.cpp \
 AVX2_SRC := sdt_kernel_avx2.cpp
 OBJS := $(addprefix $(BUILD)/,$(SRCS:.cpp=.o)) $(BUILD)/sdt_kernel_avx2.o
 
-all: $(BUILD)/test_sdt $(BUILD)/sdt_check $(BUILD)/bench_sdt $(BUILD)/test_tucy_loader $(BUILD)/test_tucy_graph
+all: $(BUILD)/test_sdt $(BUILD)/sdt_check $(BUILD)/bench_sdt $(BUILD)/test_tucy_loader $(BUILD)/test_tucy_graph $(BUILD)/test_ngram_adaptive
 
 $(BUILD)/%.o: %.cpp sdt_kernel.h sdt_gguf.h sdt_kernel_simd.h sdt_kernel_lut.h q4k_baseline.h
 	@mkdir -p $(BUILD)
@@ -50,8 +50,13 @@ $(BUILD)/test_llama_load: test_llama_load.cpp $(OBJS) $(LLAMA_LIBS)
 		-I$(LLAMA_DIR)/common test_llama_load.cpp $(OBJS) $(LLAMA_LIBS) \
 		-Wl,-rpath,$(abspath $(LLAMA_BUILD)/bin) -o $@ -lpthread -ldl
 
+$(BUILD)/test_ngram_adaptive: test_ngram_adaptive.cpp ../../3rdparty/llama.cpp/common/ngram-adaptive.h
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) test_ngram_adaptive.cpp -o $@
+
 test: all
 	./$(BUILD)/test_sdt
+	./$(BUILD)/test_ngram_adaptive
 
 bench: $(BUILD)/bench_sdt
 	./$(BUILD)/bench_sdt
