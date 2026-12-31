@@ -13,7 +13,7 @@ SRCS := sdt_kernel.cpp sdt_gguf.cpp sdt_kernel_simd.cpp sdt_kernel_neon.cpp \
 AVX2_SRC := sdt_kernel_avx2.cpp
 OBJS := $(addprefix $(BUILD)/,$(SRCS:.cpp=.o)) $(BUILD)/sdt_kernel_avx2.o
 
-all: $(BUILD)/test_sdt $(BUILD)/sdt_check $(BUILD)/bench_sdt $(BUILD)/test_tucy_loader $(BUILD)/test_tucy_graph $(BUILD)/test_ngram_adaptive $(BUILD)/tucy_phone_test
+all: $(BUILD)/test_sdt $(BUILD)/sdt_check $(BUILD)/bench_sdt $(BUILD)/test_tucy_loader $(BUILD)/test_tucy_graph $(BUILD)/test_ngram_adaptive $(BUILD)/tucy_phone_test $(BUILD)/tucy_chat $(BUILD)/test_tucy_tokenizer
 
 $(BUILD)/%.o: %.cpp sdt_kernel.h sdt_gguf.h sdt_kernel_simd.h sdt_kernel_lut.h q4k_baseline.h
 	@mkdir -p $(BUILD)
@@ -77,3 +77,11 @@ $(BUILD)/test_tucy_graph: test_tucy_graph.cpp tucy_graph.cpp tucy_graph.h tucy_l
 $(BUILD)/tucy_phone_test: tucy_phone_test.cpp tucy_graph.cpp tucy_graph.h tucy_loader.cpp tucy_loader.h
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) tucy_phone_test.cpp tucy_graph.cpp tucy_loader.cpp -pthread -o $@
+
+$(BUILD)/tucy_chat: tucy_chat.cpp tucy_graph.cpp tucy_graph.h tucy_loader.cpp tucy_loader.h tucy_tokenizer.cpp tucy_tokenizer.h
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) tucy_chat.cpp tucy_graph.cpp tucy_loader.cpp tucy_tokenizer.cpp -pthread -o $@
+
+$(BUILD)/test_tucy_tokenizer: test_tucy_tokenizer.cpp tucy_tokenizer.cpp tucy_tokenizer.h
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) test_tucy_tokenizer.cpp tucy_tokenizer.cpp -o $@
