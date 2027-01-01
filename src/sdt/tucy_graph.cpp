@@ -155,10 +155,17 @@ float weight_at(const Tensor & t, uint64_t idx) {
 }
 
 // Exact int16-activation dot, fast form. The activation q (per-32
-// absmax/32767, unchanged) is split exactly as
-//   q = 256 * qa + (qb + 128),  qa = q >> 8,  qb = (q & 0xFF) - 128
+// absmax, int16) is split exactly as
+//   q = 256 * qa + qb,  qa = (q + 128) >> 8,  qb = (int8) q
 // with qa, qb int8, so on NEON dot(code, q) is two sdot per 16
-// codes plus the scalar correction 128 * sum(code) per chunk.
+// codes and no sum(code) correction. That needs |q| <= 32511 so
+// qa stays in int8 (q = 32767 would give qa = 128), so the NEON
+// path quantizes with dy = absmax/32511 instead of /32767: the
+// same int16 quantization class, 0.8% fewer levels, verified by
+// the fixture max_err. The previous split (qb offset by 128)
+// paid eight horizontal reductions plus scalar double correction
+// terms per 128-weight group on every row. x86 keeps /32767 and
+// the madd path, so x86 results are bit-identical to before.
 // The previous form widened codes to int16 and used smlal with a
 // stack roundtrip and a horizontal reduction per chunk: measured
 // on the phone at 0.2 tok/s decode (loop2), far under the traffic
@@ -169,48 +176,94 @@ float weight_at(const Tensor & t, uint64_t idx) {
 // compiled with it; the scalar fallback uses table decode, never
 // division, for the N9 pair index.
 
-// Persistent worker pool: quant_linear is called hundreds of times
-// per token, so spawning a thread per call (the old form) paid
-// thread creation on every matrix. Workers park on a condition
-// variable; dispatch is serialized so concurrent callers cannot
-// interleave jobs.
+// Persistent worker pool: quant_linear is called 467 times per
+// decode token (loop2), so dispatch latency is on the serial
+// path. Workers spin briefly on an atomic generation counter
+// (the next matrix follows within microseconds during decode)
+// and park on a condition variable after that, so an idle pool
+// does not burn a core. Dispatch is serialized so concurrent
+// callers cannot interleave jobs; the job object is written
+// before the release-store that bumps the generation, and a
+// worker reads it only after the matching acquire-load, once
+// its previous job is done.
 struct QuantPool {
     std::mutex m;
     std::condition_variable cv_start, cv_done;
     std::function<void(int)> job;
-    int generation = 0;
-    int done = 0;
-    int active = 0;  // workers taking part in the current job
+    std::atomic<int64_t> generation{0};
+    std::atomic<int> done{0};
+    std::atomic<int> active{0};  // workers in the current job
     std::vector<std::thread> threads;
     ~QuantPool() {
         {
             std::lock_guard<std::mutex> lk(m);
-            generation = -1;
+            generation.store(-1, std::memory_order_release);
         }
         cv_start.notify_all();
         for (auto & th : threads) th.join();
+    }
+    static void spin_pause() {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        __asm__ volatile("yield");
+#else
+        std::this_thread::yield();
+#endif
     }
     void ensure(int extra) {
         while ((int) threads.size() < extra) {
             int idx = (int) threads.size() + 1;  // worker slot
             threads.emplace_back([this, idx] {
-                int seen = 0;
+                int64_t seen = 0;
                 for (;;) {
-                    std::function<void(int)> j;
-                    {
-                        std::unique_lock<std::mutex> lk(m);
-                        cv_start.wait(lk, [&] {
-                            return generation < 0
-                                || (generation != seen && idx <= active);
-                        });
-                        if (generation < 0) return;
-                        seen = generation;
-                        j = job;
+                    int64_t gen = generation.load(std::memory_order_acquire);
+                    if (gen < 0) return;
+                    if (gen == seen || idx > active.load(std::memory_order_relaxed)) {
+                        // Spin, then park. The predicate is
+                        // rechecked under the mutex, and dispatch
+                        // notifies after bumping the generation,
+                        // so no wakeup is lost.
+                        bool ready = false;
+                        for (int spin = 0; spin < 6000; spin++) {
+                            // Yield periodically: pure spinning
+                            // starves the dispatching thread when
+                            // cores are contended (measured a-proj
+                            // 8x slower under VM load); on the
+                            // phone the two decode threads are
+                            // pinned to separate big cores.
+                            if ((spin & 63) == 63)
+                                std::this_thread::yield();
+                            else
+                                spin_pause();
+                            gen = generation.load(
+                                std::memory_order_acquire);
+                            if (gen < 0) return;
+                            if (gen != seen && idx <= active.load(std::memory_order_relaxed)) {
+                                ready = true;
+                                break;
+                            }
+                        }
+                        if (!ready) {
+                            std::unique_lock<std::mutex> lk(m);
+                            cv_start.wait(lk, [&] {
+                                int64_t g = generation.load(
+                                    std::memory_order_acquire);
+                                return g < 0
+                                    || (g != seen && idx <= active.load(std::memory_order_relaxed));
+                            });
+                            gen = generation.load(
+                                std::memory_order_acquire);
+                            if (gen < 0) return;
+                        }
                     }
+                    seen = gen;
+                    std::function<void(int)> j = job;
                     j(idx);
-                    {
+                    if (done.fetch_add(1, std::memory_order_acq_rel) + 1
+                            >= active.load(std::memory_order_relaxed)) {
                         std::lock_guard<std::mutex> lk(m);
-                        if (++done >= active) cv_done.notify_one();
+                        cv_done.notify_one();
                     }
                 }
             });
@@ -224,21 +277,35 @@ void run_parallel(int workers, const std::function<void(int)> & job) {
     std::lock_guard<std::mutex> dispatch(dispatch_m);
     if (workers <= 1) { job(0); return; }
     pool.ensure(workers - 1);
+    pool.job = job;
+    pool.active.store(workers - 1, std::memory_order_relaxed);
+    pool.done.store(0, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lk(pool.m);
-        pool.job = job;
-        pool.done = 0;
-        pool.active = workers - 1;
-        pool.generation++;
+        pool.generation.fetch_add(1, std::memory_order_release);
     }
     pool.cv_start.notify_all();
     std::exception_ptr main_err;
     try { job(0); } catch (...) { main_err = std::current_exception(); }
-    {
-        std::unique_lock<std::mutex> lk(pool.m);
-        pool.cv_done.wait(lk, [&] { return pool.done >= pool.active; });
-        pool.job = nullptr;
+    // Spin briefly for the workers, then park.
+    for (int spin = 0; spin < 6000; spin++) {
+        if (pool.done.load(std::memory_order_acquire)
+                >= pool.active.load(std::memory_order_relaxed))
+            break;
+        if ((spin & 63) == 63)
+            std::this_thread::yield();
+        else
+            QuantPool::spin_pause();
     }
+    if (pool.done.load(std::memory_order_acquire)
+            < pool.active.load(std::memory_order_relaxed)) {
+        std::unique_lock<std::mutex> lk(pool.m);
+        pool.cv_done.wait(lk, [&] {
+            return pool.done.load(std::memory_order_acquire)
+                >= pool.active.load(std::memory_order_relaxed);
+        });
+    }
+    pool.job = nullptr;
     if (main_err) std::rethrow_exception(main_err);
 }
 
@@ -287,6 +354,120 @@ float dot_f32(const float * a, const float * b, int64_t n) {
 #endif
 }
 
+// Vector exp for silu/sigmoid elementwise paths (conv output and
+// GDP gate: 34 visits x 14336 values per decode token, scalar
+// expf measured ~11 ns/value on x86). Polynomial range-reduced
+// exp, argument clamped to [-80, 80] where silu/sigmoid are
+// already saturated at float precision; max relative error vs
+// expf over [-30, 30] is measured in the round-2 harness
+// (degree-6 polynomial, float rounding level), far under the
+// int16 activation
+// quantization noise. Scalar fallback keeps libm expf.
+#if defined(TUCY_NEON_DOT) || (defined(__AVX2__) && defined(__FMA__))
+inline float exp_poly_coeff(int i) {
+    static const float c[7] = {1.0f, 1.0f, 0.5f, 1.0f / 6.0f,
+                               1.0f / 24.0f, 1.0f / 120.0f,
+                               1.0f / 720.0f};
+    return c[i];
+}
+#endif
+#ifdef TUCY_NEON_DOT
+float32x4_t exp_f32x4(float32x4_t x) {
+    float32x4_t xc = vmaxq_f32(vminq_f32(x, vdupq_n_f32(80.0f)),
+                               vdupq_n_f32(-80.0f));
+    // FMAX/FMIN return the non-NaN operand; keep NaN visible
+    // instead of silently saturating sigmoid(NaN) to ~0.
+    x = vbslq_f32(vceqq_f32(x, x), xc, x);
+    // k = round(x / ln2), r = x - k*ln2_hi - k*ln2_lo
+    float32x4_t k = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(1.4426950408889634f)));
+    float32x4_t r = vfmsq_f32(x, k, vdupq_n_f32(0.6931471824645996f));
+    r = vfmsq_f32(r, k, vdupq_n_f32(-1.904654299957672e-09f));
+    float32x4_t p = vdupq_n_f32(exp_poly_coeff(6));
+    for (int i = 5; i >= 0; i--)
+        p = vfmaq_f32(vdupq_n_f32(exp_poly_coeff(i)), p, r);
+    // 2^k via exponent bits; k in [-116, 116] after the clamp.
+    int32x4_t e = vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(k),
+                                         vdupq_n_s32(127)), 23);
+    return vmulq_f32(p, vreinterpretq_f32_s32(e));
+}
+#elif defined(__AVX2__) && defined(__FMA__)
+__m256 exp_ps256(__m256 x) {
+    // Operand order keeps NaN: MINPS/MAXPS return the second
+    // operand when either is NaN.
+    x = _mm256_max_ps(_mm256_set1_ps(-80.0f),
+                      _mm256_min_ps(_mm256_set1_ps(80.0f), x));
+    __m256 k = _mm256_round_ps(
+        _mm256_mul_ps(x, _mm256_set1_ps(1.4426950408889634f)),
+        _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r = _mm256_fnmadd_ps(k, _mm256_set1_ps(0.6931471824645996f), x);
+    r = _mm256_fnmadd_ps(k, _mm256_set1_ps(-1.904654299957672e-09f), r);
+    __m256 p = _mm256_set1_ps(exp_poly_coeff(6));
+    for (int i = 5; i >= 0; i--)
+        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(exp_poly_coeff(i)));
+    __m256i e = _mm256_slli_epi32(
+        _mm256_add_epi32(_mm256_cvtps_epi32(k),
+                         _mm256_set1_epi32(127)), 23);
+    return _mm256_mul_ps(p, _mm256_castsi256_ps(e));
+}
+#endif
+
+// In-place silu over n values: y = x / (1 + exp(-x)).
+void silu_inplace(float * v, int64_t n) {
+    int64_t i = 0;
+#ifdef TUCY_NEON_DOT
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t x = vld1q_f32(v + i);
+        float32x4_t d = vaddq_f32(vdupq_n_f32(1.0f),
+                                   exp_f32x4(vnegq_f32(x)));
+        vst1q_f32(v + i, vdivq_f32(x, d));
+    }
+#elif defined(__AVX2__) && defined(__FMA__)
+    for (; i + 8 <= n; i += 8) {
+        __m256 x = _mm256_loadu_ps(v + i);
+        __m256 d = _mm256_add_ps(_mm256_set1_ps(1.0f),
+                                 exp_ps256(_mm256_sub_ps(
+                                     _mm256_setzero_ps(), x)));
+        _mm256_storeu_ps(v + i, _mm256_div_ps(x, d));
+    }
+#endif
+    for (; i < n; i++) v[i] = silu(v[i]);
+}
+
+// In-place sigmoid over n values: y = 1 / (1 + exp(-x)).
+void sigmoid_inplace(float * v, int64_t n) {
+    int64_t i = 0;
+#ifdef TUCY_NEON_DOT
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t x = vld1q_f32(v + i);
+        float32x4_t d = vaddq_f32(vdupq_n_f32(1.0f),
+                                   exp_f32x4(vnegq_f32(x)));
+        vst1q_f32(v + i, vdivq_f32(vdupq_n_f32(1.0f), d));
+    }
+#elif defined(__AVX2__) && defined(__FMA__)
+    for (; i + 8 <= n; i += 8) {
+        __m256 x = _mm256_loadu_ps(v + i);
+        __m256 d = _mm256_add_ps(_mm256_set1_ps(1.0f),
+                                 exp_ps256(_mm256_sub_ps(
+                                     _mm256_setzero_ps(), x)));
+        _mm256_storeu_ps(v + i, _mm256_div_ps(_mm256_set1_ps(1.0f), d));
+    }
+#endif
+    for (; i < n; i++) v[i] = sigmoid(v[i]);
+}
+
+// In-place exp over n values (attention softmax).
+void exp_inplace(float * v, int64_t n) {
+    int64_t i = 0;
+#ifdef TUCY_NEON_DOT
+    for (; i + 4 <= n; i += 4)
+        vst1q_f32(v + i, exp_f32x4(vld1q_f32(v + i)));
+#elif defined(__AVX2__) && defined(__FMA__)
+    for (; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(v + i, exp_ps256(_mm256_loadu_ps(v + i)));
+#endif
+    for (; i < n; i++) v[i] = std::exp(v[i]);
+}
+
 }  // namespace
 
 std::vector<float> quant_linear(const Tensor & t,
@@ -327,18 +508,45 @@ std::vector<float> quant_linear(const Tensor & t,
         return y;
     }
 
-    // int16 activations: per-32 absmax/32767, dy and sum(q) hoisted
-    // once per call and shared by every row. Rounding is 256x finer
+    // int16 activations: per-32 absmax, dy and sum(q) hoisted once
+    // per call and shared by every row. Rounding is 256x finer
     // than Q8_0, so logits stay at reference precision (fixture
     // max_err reported in the test), unlike an 8-bit activation.
+    // 467 calls per decode token (loop2) re-quantize 1.56M
+    // activation values on the serial path, so the quantizer is
+    // vectorized (identical q values: round-to-nearest-even and
+    // clamp are exact in both forms) and its buffers are
+    // thread_local scratch instead of five allocations per call.
+    // Scratch is per calling thread and quant_linear never nests,
+    // so concurrent callers do not share it.
     int64_t nchunk = in / 32;
-    std::vector<float> dy((size_t) seq * nchunk);
-    std::vector<int32_t> sumq((size_t) seq * nchunk);
-    std::vector<double> sumx((size_t) seq, 0.0);
+    struct QuantScratch {
+        std::vector<float> dy;
+        std::vector<int32_t> sumq;
+        std::vector<double> sumx;
+        std::vector<int8_t> qa, qb;
+        std::vector<int16_t> q;
+    };
+    thread_local QuantScratch scratch;
+    scratch.dy.resize((size_t) seq * nchunk);
+    scratch.sumq.resize((size_t) seq * nchunk);
+    scratch.sumx.assign((size_t) seq, 0.0);
 #ifdef TUCY_NEON_DOT
-    std::vector<int8_t> qa((size_t) seq * in), qb((size_t) seq * in);
+    scratch.qa.resize((size_t) seq * in);
+    scratch.qb.resize((size_t) seq * in);
 #else
-    std::vector<int16_t> q((size_t) seq * in);
+    scratch.q.resize((size_t) seq * in);
+#endif
+    std::vector<float> & dy = scratch.dy;
+    std::vector<int32_t> & sumq = scratch.sumq;
+    std::vector<double> & sumx = scratch.sumx;
+#ifdef TUCY_NEON_DOT
+    std::vector<int8_t> & qa = scratch.qa;
+    std::vector<int8_t> & qb = scratch.qb;
+    const float qmax = 32511.0f;  // qa = (q+128)>>8 stays int8
+#else
+    std::vector<int16_t> & q = scratch.q;
+    const float qmax = 32767.0f;
 #endif
     for (int64_t s = 0; s < seq; s++) {
         const float * xr = &x[(size_t) s * in];
@@ -346,8 +554,31 @@ std::vector<float> quant_linear(const Tensor & t,
         for (int64_t c = 0; c < nchunk; c++) {
             const float * xc = xr + c * 32;
             float mx = 0;
+#ifdef TUCY_NEON_DOT
+            {
+                float32x4_t m = vdupq_n_f32(0);
+                for (int i = 0; i < 32; i += 4)
+                    m = vmaxq_f32(m, vabsq_f32(vld1q_f32(xc + i)));
+                mx = vmaxvq_f32(m);
+            }
+#elif defined(__AVX2__)
+            {
+                __m256 m = _mm256_setzero_ps();
+                const __m256 absmask = _mm256_castsi256_ps(
+                    _mm256_set1_epi32(0x7FFFFFFF));
+                for (int i = 0; i < 32; i += 8)
+                    m = _mm256_max_ps(m, _mm256_and_ps(
+                        _mm256_loadu_ps(xc + i), absmask));
+                __m128 m128 = _mm_max_ps(_mm256_castps256_ps128(m),
+                                         _mm256_extractf128_ps(m, 1));
+                m128 = _mm_max_ps(m128, _mm_shuffle_ps(m128, m128, 0x4E));
+                m128 = _mm_max_ps(m128, _mm_shuffle_ps(m128, m128, 0xB1));
+                mx = _mm_cvtss_f32(m128);
+            }
+#else
             for (int i = 0; i < 32; i++) mx = std::max(mx, std::fabs(xc[i]));
-            float d = mx / 32767.0f;
+#endif
+            float d = mx / qmax;
             dy[(size_t) s * nchunk + c] = d;
             int32_t sq = 0;
             if (d == 0) {
@@ -360,19 +591,74 @@ std::vector<float> quant_linear(const Tensor & t,
 #endif
             } else {
                 float inv = 1.0f / d;
+#ifdef TUCY_NEON_DOT
+                int8_t * qar = &qa[(size_t) s * in + c * 32];
+                int8_t * qbr = &qb[(size_t) s * in + c * 32];
+                int32x4_t vsq = vdupq_n_s32(0);
+                for (int i = 0; i < 32; i += 8) {
+                    int32x4_t q0, q1;
+                    float32x4_t v0 = vrndnq_f32(vmulq_n_f32(
+                        vld1q_f32(xc + i), inv));
+                    float32x4_t v1 = vrndnq_f32(vmulq_n_f32(
+                        vld1q_f32(xc + i + 4), inv));
+                    v0 = vmaxq_f32(vminq_f32(v0, vdupq_n_f32(qmax)),
+                                   vdupq_n_f32(-qmax));
+                    v1 = vmaxq_f32(vminq_f32(v1, vdupq_n_f32(qmax)),
+                                   vdupq_n_f32(-qmax));
+                    q0 = vcvtq_s32_f32(v0);
+                    q1 = vcvtq_s32_f32(v1);
+                    vsq = vaddq_s32(vsq, vaddq_s32(q0, q1));
+                    int16x8_t qa16 = vcombine_s16(
+                        vmovn_s32(vshrq_n_s32(
+                            vaddq_s32(q0, vdupq_n_s32(128)), 8)),
+                        vmovn_s32(vshrq_n_s32(
+                            vaddq_s32(q1, vdupq_n_s32(128)), 8)));
+                    int16x8_t qb16 = vcombine_s16(vmovn_s32(q0),
+                                                  vmovn_s32(q1));
+                    vst1_s8(qar + i, vmovn_s16(qa16));
+                    vst1_s8(qbr + i, vmovn_s16(qb16));
+                }
+                sq = vaddvq_s32(vsq);
+#elif defined(__AVX2__)
+                int16_t * qr = &q[(size_t) s * in + c * 32];
+                __m256i vsq = _mm256_setzero_si256();
+                const __m256 vinv = _mm256_set1_ps(inv);
+                const __m256 vmaxv = _mm256_set1_ps(qmax);
+                const __m256 vminv = _mm256_set1_ps(-qmax);
+                for (int i = 0; i < 32; i += 16) {
+                    __m256i iv[2];
+                    for (int h = 0; h < 2; h++) {
+                        __m256 v = _mm256_round_ps(
+                            _mm256_mul_ps(
+                                _mm256_loadu_ps(xc + i + h * 8), vinv),
+                            _MM_FROUND_TO_NEAREST_INT
+                                | _MM_FROUND_NO_EXC);
+                        v = _mm256_max_ps(_mm256_min_ps(v, vmaxv), vminv);
+                        iv[h] = _mm256_cvtps_epi32(v);
+                        vsq = _mm256_add_epi32(vsq, iv[h]);
+                    }
+                    // packs_epi32 interleaves 128-bit lanes:
+                    // [a0..3, b0..3, a4..7, b4..7]; permute to
+                    // [a0..7, b0..7] before storing 16 int16.
+                    __m256i pk = _mm256_packs_epi32(iv[0], iv[1]);
+                    pk = _mm256_permute4x64_epi64(pk, 0xD8);
+                    _mm256_storeu_si256((__m256i *) (qr + i), pk);
+                }
+                __m128i sq128 = _mm_add_epi32(
+                    _mm256_castsi256_si128(vsq),
+                    _mm256_extracti128_si256(vsq, 1));
+                sq128 = _mm_hadd_epi32(sq128, sq128);
+                sq128 = _mm_hadd_epi32(sq128, sq128);
+                sq = _mm_cvtsi128_si32(sq128);
+#else
                 for (int i = 0; i < 32; i++) {
                     float v = std::nearbyint(xc[i] * inv);
-                    v = std::max(-32767.0f, std::min(32767.0f, v));
+                    v = std::max(-qmax, std::min(qmax, v));
                     int32_t qv = (int32_t) v;
                     sq += qv;
-#ifdef TUCY_NEON_DOT
-                    qa[(size_t) s * in + c * 32 + i] = (int8_t) (qv >> 8);
-                    qb[(size_t) s * in + c * 32 + i] =
-                        (int8_t) ((qv & 0xFF) - 128);
-#else
                     q[(size_t) s * in + c * 32 + i] = (int16_t) qv;
-#endif
                 }
+#endif
             }
             sumq[(size_t) s * nchunk + c] = sq;
         }
@@ -380,10 +666,34 @@ std::vector<float> quant_linear(const Tensor & t,
 
     const uint8_t * r = t.resident.data();
     int64_t groups_per_row = in / 128;
-    auto gp = [&](const uint8_t * blk, int off) {
+    [[maybe_unused]] auto gp = [&](const uint8_t * blk, int off) {
         uint16_t h;
         std::memcpy(&h, blk + off, 2);
         return fp16_to_f32(h);
+    };
+    // Both fp16 group params (scale/min or a1/a2) in one hardware
+    // conversion where available; exact same values as gp().
+    auto gp2 = [&](const uint8_t * blk, int off, float & p0, float & p1) {
+#ifdef TUCY_NEON_DOT
+        uint32_t bits;
+        std::memcpy(&bits, blk + off, 4);
+        float32x4_t f = vcvt_f32_f16(
+            vreinterpret_f16_u16(vcreate_u16(bits)));
+        p0 = vgetq_lane_f32(f, 0);
+        p1 = vgetq_lane_f32(f, 1);
+#elif defined(__AVX2__) && defined(__F16C__)
+        // 4-byte load only: the group params are the last 4 bytes
+        // of the block, and the final I8 block ends the resident
+        // buffer (an 8-byte load overreads it; ASAN-caught).
+        uint32_t bits;
+        std::memcpy(&bits, blk + off, 4);
+        __m128 f = _mm_cvtph_ps(_mm_cvtsi32_si128((int32_t) bits));
+        p0 = _mm_cvtss_f32(f);
+        p1 = _mm_cvtss_f32(_mm_shuffle_ps(f, f, 1));
+#else
+        p0 = gp(blk, off);
+        p1 = gp(blk, off + 2);
+#endif
     };
 #ifdef TUCY_NEON_DOT
     static const int8_t t1_tab[16] =
@@ -419,7 +729,6 @@ std::vector<float> quant_linear(const Tensor & t,
             float p0 = 0, p1 = 0;
 #ifdef TUCY_NEON_DOT
             int8x16_t ca[8], cb[8];
-            int sum_a[4] = {0, 0, 0, 0}, sum_b[4] = {0, 0, 0, 0};
             if (t.kind == Kind::N9) {
                 const uint8_t * blk = r + flat_g * 68;
                 __builtin_prefetch(blk + 68 * 8, 0, 0);
@@ -432,7 +741,7 @@ std::vector<float> quant_linear(const Tensor & t,
                     ca[k*2+1] = vqtbl1q_s8(vt1, hi);
                     cb[k*2+1] = vqtbl1q_s8(vt2, hi);
                 }
-                p0 = gp(blk, 64); p1 = gp(blk, 66);
+                gp2(blk, 64, p0, p1);
             } else if (t.kind == Kind::I4) {
                 const uint8_t * blk = r + flat_g * 68;
                 __builtin_prefetch(blk + 68 * 8, 0, 0);
@@ -443,18 +752,13 @@ std::vector<float> quant_linear(const Tensor & t,
                     ca[k*2+1] = vsubq_s8(
                         vreinterpretq_s8_u8(vshrq_n_u8(b, 4)), veight);
                 }
-                p0 = gp(blk, 64); p1 = gp(blk, 66);
+                gp2(blk, 64, p0, p1);
             } else {  // I8: codes already signed in resident
                 const uint8_t * blk = r + flat_g * 132;
                 __builtin_prefetch(blk + 132 * 8, 0, 0);
                 for (int k = 0; k < 8; k++)
                     ca[k] = vld1q_s8((const int8_t *) blk + k * 16);
-                p0 = gp(blk, 128); p1 = gp(blk, 130);
-            }
-            for (int c = 0; c < 4; c++) {
-                sum_a[c] = vaddlvq_s8(ca[c*2]) + vaddlvq_s8(ca[c*2+1]);
-                if (t.kind == Kind::N9)
-                    sum_b[c] = vaddlvq_s8(cb[c*2]) + vaddlvq_s8(cb[c*2+1]);
+                gp2(blk, 128, p0, p1);
             }
             for (int64_t s = 0; s < seq; s++) {
                 const int8_t * qar = &qa[(size_t) s * in + g * 128];
@@ -474,11 +778,9 @@ std::vector<float> quant_linear(const Tensor & t,
                                    vld1q_s8(qbr + c * 32 + 16));
                     int32x4_t dot = vmlaq_n_s32(db, da, 256);
                     facc = vfmaq_n_f32(facc, vcvtq_f32_s32(dot), d * p0);
-                    corr += (double) d * (128.0 * p0 * sum_a[c]
-                        + (t.kind == Kind::N9
-                               ? 0.0
-                               : (double) p1
-                                     * sumq[(size_t) s * nchunk + chunk]));
+                    if (t.kind != Kind::N9)
+                        corr += (double) d * p1
+                              * sumq[(size_t) s * nchunk + chunk];
                     if (t.kind == Kind::N9) {
                         int32x4_t ea = vdotq_s32(vdupq_n_s32(0),
                             cb[c*2], vld1q_s8(qar + c * 32));
@@ -491,7 +793,6 @@ std::vector<float> quant_linear(const Tensor & t,
                         int32x4_t dot2 = vmlaq_n_s32(eb, ea, 256);
                         facc = vfmaq_n_f32(facc, vcvtq_f32_s32(dot2),
                                            d * p1);
-                        corr += (double) d * 128.0 * p1 * sum_b[c];
                     }
                 }
                 acc[(size_t) s] += (double) vaddvq_f32(facc) + corr;
@@ -518,7 +819,7 @@ std::vector<float> quant_linear(const Tensor & t,
                     cb[k] = _mm256_set_m128i(_mm_shuffle_epi8(vt2, hi),
                                              _mm_shuffle_epi8(vt2, lo));
                 }
-                p0 = gp(blk, 64); p1 = gp(blk, 66);
+                gp2(blk, 64, p0, p1);
             } else if (t.kind == Kind::I4) {
                 const uint8_t * blk = r + flat_g * 68;
                 __builtin_prefetch(blk + 68 * 8, 0, 0);
@@ -532,14 +833,14 @@ std::vector<float> quant_linear(const Tensor & t,
                         _mm_and_si128(_mm_srli_epi16(b, 4), vmask), veight);
                     ca[k] = _mm256_set_m128i(hi, lo);
                 }
-                p0 = gp(blk, 64); p1 = gp(blk, 66);
+                gp2(blk, 64, p0, p1);
             } else {
                 const uint8_t * blk = r + flat_g * 132;
                 __builtin_prefetch(blk + 132 * 8, 0, 0);
                 for (int k = 0; k < 4; k++)
                     ca[k] = _mm256_loadu_si256(
                         (const __m256i *) (blk + k * 32));
-                p0 = gp(blk, 128); p1 = gp(blk, 130);
+                gp2(blk, 128, p0, p1);
             }
             auto dot32 = [&](__m256i code, const int16_t * qr) {
                 __m256i lo = _mm256_madd_epi16(
@@ -596,7 +897,7 @@ std::vector<float> quant_linear(const Tensor & t,
                         code_b[k*32 + 16 + i] = t2_tab[b >> 4];
                     }
                 pb = code_b;
-                p0 = gp(blk, 64); p1 = gp(blk, 66);
+                gp2(blk, 64, p0, p1);
             } else if (t.kind == Kind::I4) {
                 const uint8_t * blk = r + flat_g * 68;
                 for (int k = 0; k < 4; k++)
@@ -605,11 +906,11 @@ std::vector<float> quant_linear(const Tensor & t,
                         code_a[k*32 + i]      = (int8_t) ((b & 0xF) - 8);
                         code_a[k*32 + 16 + i] = (int8_t) ((b >> 4) - 8);
                     }
-                p0 = gp(blk, 64); p1 = gp(blk, 66);
+                gp2(blk, 64, p0, p1);
             } else {
                 const uint8_t * blk = r + flat_g * 132;
                 pa = (const int8_t *) blk;
-                p0 = gp(blk, 128); p1 = gp(blk, 130);
+                gp2(blk, 128, p0, p1);
             }
             for (int64_t s = 0; s < seq; s++) {
                 const int16_t * qr = &q[(size_t) s * in + g * 128];
@@ -638,9 +939,209 @@ std::vector<float> quant_linear(const Tensor & t,
             y[(size_t) s * out + o] = (float) acc[(size_t) s];
     }
     };
+    // Decode (seq == 1) two rows at a time, chunk by chunk: the
+    // activation loads and dy are shared by both rows and code
+    // registers stay small (the group-at-a-time form above holds
+    // 16 code vectors for N9, leaving no room for a second row).
+    // Per-row accumulation order is unchanged, so x86 results are
+    // bit-identical to the single-row path.
+#if defined(TUCY_NEON_DOT) || defined(__AVX2__)
+    auto run_decode1 = [&](int64_t o_begin, int64_t o_end) {
+        const int64_t stride = t.kind == Kind::I8 ? 132 : 68;
+        const int64_t poff = t.kind == Kind::I8 ? 128 : 64;
+#ifdef __AVX2__
+        alignas(16) static const int8_t t1_tab[16] =
+            {-1,-1,-1,0,0,0,1,1,1,0,0,0,0,0,0,0};
+        alignas(16) static const int8_t t2_tab[16] =
+            {-1,0,1,-1,0,1,-1,0,1,0,0,0,0,0,0,0};
+        const __m128i avt1 = _mm_load_si128((const __m128i *) t1_tab);
+        const __m128i avt2 = _mm_load_si128((const __m128i *) t2_tab);
+        const __m128i avmask = _mm_set1_epi8(0xF);
+        const __m128i aveight = _mm_set1_epi8(8);
+#endif
+        auto decode_rows = [&](auto rows_ic, int64_t o) {
+            constexpr int ROWS = decltype(rows_ic)::value;
+            double accr[2];
+            for (int row = 0; row < ROWS; row++) {
+                float beta = 0;
+                if (t.kind == Kind::N9) {
+                    uint64_t groups = t.n_codes / 128;
+                    uint16_t bh;
+                    std::memcpy(&bh,
+                                r + groups * 68 + (uint64_t) (o + row) * 2,
+                                2);
+                    beta = fp16_to_f32(bh);
+                }
+                accr[row] = (bias ? (*bias)[(size_t) (o + row)] : 0.0)
+                          + (double) beta * sumx[0];
+            }
+            for (int64_t g = 0; g < groups_per_row; g++) {
+                const uint8_t * blk[2];
+                float p0[2], p1[2];
+                double corr[2] = {0, 0};
+                for (int row = 0; row < ROWS; row++) {
+                    blk[row] = r + ((uint64_t) (o + row) * groups_per_row
+                                    + g) * stride;
+                    __builtin_prefetch(blk[row] + stride * 8, 0, 0);
+                    gp2(blk[row], (int) poff, p0[row], p1[row]);
+                }
+#ifdef TUCY_NEON_DOT
+                float32x4_t facc[2] = {vdupq_n_f32(0), vdupq_n_f32(0)};
+                const int8_t * qar = &qa[(size_t) g * 128];
+                const int8_t * qbr = &qb[(size_t) g * 128];
+                for (int c = 0; c < 4; c++) {
+                    int64_t chunk = g * 4 + c;
+                    float d = dy[(size_t) chunk];
+                    int8x16_t qa0 = vld1q_s8(qar + c * 32);
+                    int8x16_t qa1 = vld1q_s8(qar + c * 32 + 16);
+                    int8x16_t qb0 = vld1q_s8(qbr + c * 32);
+                    int8x16_t qb1 = vld1q_s8(qbr + c * 32 + 16);
+                    for (int row = 0; row < ROWS; row++) {
+                        int8x16_t ca0, ca1, cb0, cb1;
+                        if (t.kind == Kind::N9) {
+                            uint8x16_t b = vld1q_u8(blk[row] + c * 16);
+                            uint8x16_t lo = vandq_u8(b, vmask);
+                            uint8x16_t hi = vshrq_n_u8(b, 4);
+                            ca0 = vqtbl1q_s8(vt1, lo);
+                            cb0 = vqtbl1q_s8(vt2, lo);
+                            ca1 = vqtbl1q_s8(vt1, hi);
+                            cb1 = vqtbl1q_s8(vt2, hi);
+                        } else if (t.kind == Kind::I4) {
+                            uint8x16_t b = vld1q_u8(blk[row] + c * 16);
+                            ca0 = vsubq_s8(vreinterpretq_s8_u8(
+                                               vandq_u8(b, vmask)),
+                                           veight);
+                            ca1 = vsubq_s8(vreinterpretq_s8_u8(
+                                               vshrq_n_u8(b, 4)),
+                                           veight);
+                            cb0 = cb1 = ca0;
+                        } else {
+                            ca0 = vld1q_s8((const int8_t *) blk[row]
+                                           + c * 32);
+                            ca1 = vld1q_s8((const int8_t *) blk[row]
+                                           + c * 32 + 16);
+                            cb0 = cb1 = ca0;
+                        }
+                        int32x4_t da = vdotq_s32(vdotq_s32(
+                            vdupq_n_s32(0), ca0, qa0), ca1, qa1);
+                        int32x4_t db = vdotq_s32(vdotq_s32(
+                            vdupq_n_s32(0), ca0, qb0), ca1, qb1);
+                        int32x4_t dot = vmlaq_n_s32(db, da, 256);
+                        facc[row] = vfmaq_n_f32(
+                            facc[row], vcvtq_f32_s32(dot), d * p0[row]);
+                        if (t.kind == Kind::N9) {
+                            int32x4_t ea = vdotq_s32(vdotq_s32(
+                                vdupq_n_s32(0), cb0, qa0), cb1, qa1);
+                            int32x4_t eb = vdotq_s32(vdotq_s32(
+                                vdupq_n_s32(0), cb0, qb0), cb1, qb1);
+                            int32x4_t dot2 = vmlaq_n_s32(eb, ea, 256);
+                            facc[row] = vfmaq_n_f32(
+                                facc[row], vcvtq_f32_s32(dot2),
+                                d * p1[row]);
+                        } else {
+                            corr[row] += (double) d * p1[row]
+                                       * sumq[(size_t) chunk];
+                        }
+                    }
+                }
+                for (int row = 0; row < ROWS; row++)
+                    accr[row] += (double) vaddvq_f32(facc[row])
+                               + corr[row];
+#else  // AVX2
+                __m256 facc[2] = {_mm256_setzero_ps(),
+                                  _mm256_setzero_ps()};
+                const int16_t * qr = &q[(size_t) g * 128];
+                for (int c = 0; c < 4; c++) {
+                    int64_t chunk = g * 4 + c;
+                    float d = dy[(size_t) chunk];
+                    __m256i qlo = _mm256_loadu_si256(
+                        (const __m256i *) (qr + c * 32));
+                    __m256i qhi = _mm256_loadu_si256(
+                        (const __m256i *) (qr + c * 32 + 16));
+                    auto dot32 = [&](__m256i code) {
+                        __m256i lo = _mm256_madd_epi16(
+                            _mm256_cvtepi8_epi16(
+                                _mm256_castsi256_si128(code)), qlo);
+                        __m256i hi = _mm256_madd_epi16(
+                            _mm256_cvtepi8_epi16(
+                                _mm256_extracti128_si256(code, 1)), qhi);
+                        return _mm256_add_epi32(lo, hi);
+                    };
+                    for (int row = 0; row < ROWS; row++) {
+                        __m256i ca, cb;
+                        if (t.kind == Kind::N9) {
+                            __m128i b = _mm_loadu_si128(
+                                (const __m128i *) (blk[row] + c * 16));
+                            __m128i lo = _mm_and_si128(b, avmask);
+                            __m128i hi = _mm_and_si128(
+                                _mm_srli_epi16(b, 4), avmask);
+                            ca = _mm256_set_m128i(
+                                _mm_shuffle_epi8(avt1, hi),
+                                _mm_shuffle_epi8(avt1, lo));
+                            cb = _mm256_set_m128i(
+                                _mm_shuffle_epi8(avt2, hi),
+                                _mm_shuffle_epi8(avt2, lo));
+                        } else if (t.kind == Kind::I4) {
+                            __m128i b = _mm_loadu_si128(
+                                (const __m128i *) (blk[row] + c * 16));
+                            __m128i lo = _mm_sub_epi8(
+                                _mm_and_si128(b, avmask), aveight);
+                            __m128i hi = _mm_sub_epi8(
+                                _mm_and_si128(_mm_srli_epi16(b, 4),
+                                              avmask),
+                                aveight);
+                            ca = _mm256_set_m128i(hi, lo);
+                            cb = ca;
+                        } else {
+                            ca = _mm256_loadu_si256(
+                                (const __m256i *) (blk[row] + c * 32));
+                            cb = ca;
+                        }
+                        facc[row] = _mm256_add_ps(facc[row],
+                            _mm256_mul_ps(
+                                _mm256_cvtepi32_ps(dot32(ca)),
+                                _mm256_set1_ps(d * p0[row])));
+                        if (t.kind == Kind::N9) {
+                            facc[row] = _mm256_add_ps(facc[row],
+                                _mm256_mul_ps(
+                                    _mm256_cvtepi32_ps(dot32(cb)),
+                                    _mm256_set1_ps(d * p1[row])));
+                        } else {
+                            corr[row] += (double) d * p1[row]
+                                       * sumq[(size_t) chunk];
+                        }
+                    }
+                }
+                for (int row = 0; row < ROWS; row++) {
+                    __m128 s128 = _mm_add_ps(
+                        _mm256_castps256_ps128(facc[row]),
+                        _mm256_extractf128_ps(facc[row], 1));
+                    s128 = _mm_hadd_ps(s128, s128);
+                    s128 = _mm_hadd_ps(s128, s128);
+                    accr[row] += (double) _mm_cvtss_f32(s128)
+                               + corr[row];
+                }
+#endif
+            }
+            for (int row = 0; row < ROWS; row++)
+                y[(size_t) (o + row)] = (float) accr[row];
+        };
+        int64_t o = o_begin;
+        for (; o + 1 < o_end; o += 2)
+            decode_rows(std::integral_constant<int, 2>{}, o);
+        if (o < o_end)
+            decode_rows(std::integral_constant<int, 1>{}, o);
+    };
+#endif
+    auto run_range = [&](int64_t o_begin, int64_t o_end) {
+#if defined(TUCY_NEON_DOT) || defined(__AVX2__)
+        if (seq == 1) { run_decode1(o_begin, o_end); return; }
+#endif
+        run_rows(o_begin, o_end);
+    };
     int workers = std::min<int64_t>(quant_threads(), out);
     if (workers <= 1 || out < 64) {
-        run_rows(0, out);
+        run_range(0, out);
     } else {
         std::vector<std::exception_ptr> errors((size_t) workers);
         int64_t chunk = (out + workers - 1) / workers;
@@ -648,7 +1149,7 @@ std::vector<float> quant_linear(const Tensor & t,
             int64_t begin = w * chunk;
             int64_t end = std::min(out, begin + chunk);
             if (begin >= end) return;
-            try { run_rows(begin, end); }
+            try { run_range(begin, end); }
             catch (...) { errors[(size_t) w] = std::current_exception(); }
         });
         for (auto & e : errors) if (e) std::rethrow_exception(e);
@@ -661,9 +1162,12 @@ namespace {
 void rms_norm(const float * x, const float * w, float * y, int64_t n,
               double eps) {
     double ss = dot_f32(x, x, n);
-    double inv = 1.0 / std::sqrt(ss / (double) n + eps);
-    for (int64_t i = 0; i < n; i++)
-        y[i] = (float) (x[i] * inv * (w ? w[i] : 1.0f));
+    float inv = (float) (1.0 / std::sqrt(ss / (double) n + eps));
+    if (w) {
+        for (int64_t i = 0; i < n; i++) y[i] = x[i] * inv * w[i];
+    } else {
+        for (int64_t i = 0; i < n; i++) y[i] = x[i] * inv;
+    }
 }
 
 std::string layer_prefix(int64_t i) {
@@ -698,16 +1202,79 @@ void HkvCache::append(const float * k, const float * v, int64_t n) {
     size_t base = hot_k.size();
     hot_k.resize(base + (size_t) n * hd);
     hot_v.resize(base + (size_t) n * hd);
-    for (int64_t i = 0; i < n * hd; i++) {
-        hot_k[base + i] = f32_to_bf16(k[i]);
-        hot_v[base + i] = f32_to_bf16(v[i]);
-    }
+    // Vector bf16 pack with exactly f32_to_bf16 rounding
+    // (round-to-nearest-even on the dropped bits, NaN quieted).
+    auto pack_bf16 = [](const float * src, uint16_t * dst, int64_t cnt) {
+        int64_t i = 0;
+#ifdef TUCY_NEON_DOT
+        for (; i + 8 <= cnt; i += 8) {
+            uint16x8_t out;
+            for (int h = 0; h < 2; h++) {
+                uint32x4_t u = vreinterpretq_u32_f32(
+                    vld1q_f32(src + i + h * 4));
+                uint32x4_t add = vaddq_u32(
+                    vdupq_n_u32(0x7FFF),
+                    vandq_u32(vshrq_n_u32(u, 16), vdupq_n_u32(1)));
+                uint32x4_t r = vshrq_n_u32(vaddq_u32(u, add), 16);
+                uint32x4_t nan = vandq_u32(
+                    vceqq_u32(vandq_u32(vshrq_n_u32(u, 23),
+                                        vdupq_n_u32(0xFF)),
+                              vdupq_n_u32(0xFF)),
+                    vtstq_u32(u, vdupq_n_u32(0x7FFFFF)));
+                uint32x4_t nanr = vorrq_u32(vshrq_n_u32(u, 16),
+                                            vdupq_n_u32(0x40));
+                r = vbslq_u32(nan, nanr, r);
+                if (h == 0) out = vcombine_u16(vmovn_u32(r),
+                                               vmovn_u32(r));
+                else out = vcombine_u16(vget_low_u16(out),
+                                        vmovn_u32(r));
+            }
+            vst1q_u16(dst + i, out);
+        }
+#elif defined(__AVX2__)
+        for (; i + 4 <= cnt; i += 4) {
+            __m128i u = _mm_castps_si128(_mm_loadu_ps(src + i));
+            __m128i add = _mm_add_epi32(
+                _mm_set1_epi32(0x7FFF),
+                _mm_and_si128(_mm_srli_epi32(u, 16),
+                              _mm_set1_epi32(1)));
+            __m128i r = _mm_srli_epi32(_mm_add_epi32(u, add), 16);
+            __m128i nan = _mm_and_si128(
+                _mm_cmpeq_epi32(
+                    _mm_and_si128(_mm_srli_epi32(u, 23),
+                                  _mm_set1_epi32(0xFF)),
+                    _mm_set1_epi32(0xFF)),
+                _mm_cmpgt_epi32(
+                    _mm_and_si128(u, _mm_set1_epi32(0x7FFFFF)),
+                    _mm_setzero_si128()));
+            __m128i nanr = _mm_or_si128(_mm_srli_epi32(u, 16),
+                                        _mm_set1_epi32(0x40));
+            r = _mm_or_si128(_mm_and_si128(nan, nanr),
+                             _mm_andnot_si128(nan, r));
+            _mm_storel_epi64((__m128i *) (dst + i),
+                             _mm_packus_epi32(r, r));
+        }
+#endif
+        for (; i < cnt; i++) dst[i] = f32_to_bf16(src[i]);
+    };
+    pack_bf16(k, hot_k.data() + base, n * hd);
+    pack_bf16(v, hot_v.data() + base, n * hd);
     int64_t excess = hot_len() - hot;
     if (excess <= 0) return;
     // Archive oldest excess positions from bf16 hot values.
     auto archive = [&](const std::vector<uint16_t> & src,
                        std::vector<int8_t> & codes,
                        std::vector<uint16_t> & scales) {
+        // Pre-sized output and vector code computation. Division
+        // stays IEEE-exact (vdivq/div_ps) and rounding stays
+        // nearest-even, so archived codes are identical to the
+        // scalar form; only push_back-per-element and scalar
+        // division per element are gone. This runs once per
+        // token per attention cache in decode.
+        size_t code_base = codes.size();
+        size_t scale_base = scales.size();
+        codes.resize(code_base + (size_t) excess * kv_heads * head_dim);
+        scales.resize(scale_base + (size_t) excess * kv_heads);
         for (int64_t p = 0; p < excess; p++)
             for (int64_t h = 0; h < kv_heads; h++) {
                 const uint16_t * vec = &src[((size_t) p * kv_heads + h) * head_dim];
@@ -718,11 +1285,53 @@ void HkvCache::append(const float * k, const float * v, int64_t n) {
                 uint16_t s16 = f32_to_fp16(scale32);
                 if (fp16_to_f32(s16) < 6e-8f) s16 = f32_to_fp16(6e-8f);
                 float scale = fp16_to_f32(s16);
-                scales.push_back(s16);
-                for (int64_t d = 0; d < head_dim; d++) {
+                scales[scale_base + (size_t) p * kv_heads + h] = s16;
+                int8_t * dst = &codes[code_base
+                    + ((size_t) p * kv_heads + h) * head_dim];
+                int64_t d = 0;
+#ifdef TUCY_NEON_DOT
+                for (; d + 8 <= head_dim; d += 8) {
+                    uint16x8_t b = vld1q_u16(vec + d);
+                    float32x4_t v0 = vreinterpretq_f32_u32(
+                        vshll_n_u16(vget_low_u16(b), 16));
+                    float32x4_t v1 = vreinterpretq_f32_u32(
+                        vshll_n_u16(vget_high_u16(b), 16));
+                    float32x4_t c0 = vrndnq_f32(
+                        vdivq_f32(v0, vdupq_n_f32(scale)));
+                    float32x4_t c1 = vrndnq_f32(
+                        vdivq_f32(v1, vdupq_n_f32(scale)));
+                    c0 = vmaxq_f32(vminq_f32(c0, vdupq_n_f32(127.0f)),
+                                   vdupq_n_f32(-127.0f));
+                    c1 = vmaxq_f32(vminq_f32(c1, vdupq_n_f32(127.0f)),
+                                   vdupq_n_f32(-127.0f));
+                    int16x8_t c16 = vcombine_s16(
+                        vmovn_s32(vcvtq_s32_f32(c0)),
+                        vmovn_s32(vcvtq_s32_f32(c1)));
+                    vst1_s8(dst + d, vmovn_s16(c16));
+                }
+#elif defined(__AVX2__)
+                for (; d + 8 <= head_dim; d += 8) {
+                    __m256i u = _mm256_slli_epi32(
+                        _mm256_cvtepu16_epi32(
+                            _mm_loadu_si128((const __m128i *) (vec + d))),
+                        16);
+                    __m256 c = _mm256_round_ps(
+                        _mm256_div_ps(_mm256_castsi256_ps(u),
+                                      _mm256_set1_ps(scale)),
+                        _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                    c = _mm256_max_ps(
+                        _mm256_min_ps(c, _mm256_set1_ps(127.0f)),
+                        _mm256_set1_ps(-127.0f));
+                    alignas(32) int32_t tmp[8];
+                    _mm256_store_si256((__m256i *) tmp,
+                                       _mm256_cvtps_epi32(c));
+                    for (int j = 0; j < 8; j++) dst[d + j] = (int8_t) tmp[j];
+                }
+#endif
+                for (; d < head_dim; d++) {
                     float c = std::nearbyint(bf16_to_f32(vec[d]) / scale);
                     c = std::max(-127.0f, std::min(127.0f, c));
-                    codes.push_back((int8_t) c);
+                    dst[d] = (int8_t) c;
                 }
             }
     };
@@ -732,27 +1341,67 @@ void HkvCache::append(const float * k, const float * v, int64_t n) {
     hot_v.erase(hot_v.begin(), hot_v.begin() + (size_t) excess * hd);
 }
 
-void HkvCache::read_k(int64_t pos, int64_t h, float * out) const {
-    if (pos < cold_len()) {
-        const int8_t * c = &cold_k[((size_t) pos * kv_heads + h) * head_dim];
-        float s = fp16_to_f32(cold_k_scale[(size_t) pos * kv_heads + h]);
-        for (int64_t d = 0; d < head_dim; d++) out[d] = c[d] * s;
+namespace {
+// Exact dequantized head vector: cold int8*scale or hot bf16.
+void hkv_read(const HkvCache & kv, bool is_k, int64_t pos, int64_t h,
+              float * out) {
+    int64_t hd = kv.head_dim;
+    if (pos < kv.cold_len()) {
+        const int8_t * c = &(is_k ? kv.cold_k : kv.cold_v)
+            [((size_t) pos * kv.kv_heads + h) * hd];
+        float s = fp16_to_f32((is_k ? kv.cold_k_scale : kv.cold_v_scale)
+                                  [(size_t) pos * kv.kv_heads + h]);
+        int64_t d = 0;
+#ifdef TUCY_NEON_DOT
+        for (; d + 8 <= hd; d += 8) {
+            int8x8_t cb = vld1_s8(c + d);
+            int16x8_t c16 = vmovl_s8(cb);
+            float32x4_t v0 = vmulq_n_f32(
+                vcvtq_f32_s32(vmovl_s16(vget_low_s16(c16))), s);
+            float32x4_t v1 = vmulq_n_f32(
+                vcvtq_f32_s32(vmovl_s16(vget_high_s16(c16))), s);
+            vst1q_f32(out + d, v0);
+            vst1q_f32(out + d + 4, v1);
+        }
+#elif defined(__AVX2__)
+        for (; d + 8 <= hd; d += 8) {
+            __m256i ci = _mm256_cvtepi8_epi32(
+                _mm_loadl_epi64((const __m128i *) (c + d)));
+            _mm256_storeu_ps(out + d, _mm256_mul_ps(
+                _mm256_cvtepi32_ps(ci), _mm256_set1_ps(s)));
+        }
+#endif
+        for (; d < hd; d++) out[d] = c[d] * s;
     } else {
-        const uint16_t * b =
-            &hot_k[((size_t) (pos - cold_len()) * kv_heads + h) * head_dim];
-        for (int64_t d = 0; d < head_dim; d++) out[d] = bf16_to_f32(b[d]);
+        const uint16_t * b = &(is_k ? kv.hot_k : kv.hot_v)
+            [((size_t) (pos - kv.cold_len()) * kv.kv_heads + h) * hd];
+        int64_t d = 0;
+#ifdef TUCY_NEON_DOT
+        for (; d + 8 <= hd; d += 8) {
+            uint16x8_t bb = vld1q_u16(b + d);
+            vst1q_f32(out + d, vreinterpretq_f32_u32(
+                          vshll_n_u16(vget_low_u16(bb), 16)));
+            vst1q_f32(out + d + 4, vreinterpretq_f32_u32(
+                          vshll_n_u16(vget_high_u16(bb), 16)));
+        }
+#elif defined(__AVX2__)
+        for (; d + 8 <= hd; d += 8) {
+            __m256i u = _mm256_slli_epi32(
+                _mm256_cvtepu16_epi32(
+                    _mm_loadu_si128((const __m128i *) (b + d))), 16);
+            _mm256_storeu_ps(out + d, _mm256_castsi256_ps(u));
+        }
+#endif
+        for (; d < hd; d++) out[d] = bf16_to_f32(b[d]);
     }
 }
+}  // namespace
+
+void HkvCache::read_k(int64_t pos, int64_t h, float * out) const {
+    hkv_read(*this, true, pos, h, out);
+}
 void HkvCache::read_v(int64_t pos, int64_t h, float * out) const {
-    if (pos < cold_len()) {
-        const int8_t * c = &cold_v[((size_t) pos * kv_heads + h) * head_dim];
-        float s = fp16_to_f32(cold_v_scale[(size_t) pos * kv_heads + h]);
-        for (int64_t d = 0; d < head_dim; d++) out[d] = c[d] * s;
-    } else {
-        const uint16_t * b =
-            &hot_v[((size_t) (pos - cold_len()) * kv_heads + h) * head_dim];
-        for (int64_t d = 0; d < head_dim; d++) out[d] = bf16_to_f32(b[d]);
-    }
+    hkv_read(*this, false, pos, h, out);
 }
 
 // ---- Graph -------------------------------------------------------
@@ -807,7 +1456,8 @@ Cache Graph::make_cache(int64_t loops) const {
     return c;
 }
 
-std::vector<float> Graph::conditioner(double progress, double budget) const {
+const std::vector<float> & Graph::conditioner(double progress,
+                                              double budget) const {
     auto key = std::make_tuple(progress, budget, fast_);
     auto cit = conditioner_cache_.find(key);
     if (cit != conditioner_cache_.end()) return cit->second;
@@ -825,19 +1475,24 @@ std::vector<float> Graph::conditioner(double progress, double budget) const {
     embed(budget, x.data() + d);
     std::string b0n = "model.loop_conditioner.mlp.0.bias";
     auto h = lin("model.loop_conditioner.mlp.0.weight", x, 1, 2 * d, d, &b0n);
-    for (auto & v : h) v = silu(v);
+    silu_inplace(h.data(), (int64_t) h.size());
     std::string b2n = "model.loop_conditioner.mlp.2.bias";
     auto out = lin("model.loop_conditioner.mlp.2.weight", h, 1, d, d, &b2n);
-    conditioner_cache_[key] = out;
-    return out;
+    return conditioner_cache_.emplace(key, std::move(out)).first->second;
 }
 
+// Returns pointers into the fp32 conditioning cache (precomputed
+// path, the phone path) or into cond_owned_ (computed path).
+// The old form copied 3*hidden+rank floats and allocated four
+// vectors on every conditioned layer visit (62 per decode token
+// at loop2). Pointers stay valid until the next cond_vectors
+// call on this graph; run_layer uses them within the visit.
 void Graph::cond_vectors(int64_t layer, int64_t loops, int64_t loop_idx,
                          const std::vector<float> & cond,
-                         std::vector<float> & scale,
-                         std::vector<float> & shift,
-                         std::vector<float> & adapter_gate,
-                         std::vector<float> & branch_gate) const {
+                         const std::vector<float> *& scale,
+                         const std::vector<float> *& shift,
+                         const std::vector<float> *& adapter_gate,
+                         const std::vector<float> *& branch_gate) const {
     int64_t h = cfg_.hidden, r = cfg_.adapter_rank;
     auto key = std::make_tuple(layer, loops, loop_idx);
     auto it = precomp_.find(key);
@@ -855,10 +1510,10 @@ void Graph::cond_vectors(int64_t layer, int64_t loops, int64_t loop_idx,
             }
             cit = cond_f32_.emplace(key, std::move(v)).first;
         }
-        scale = cit->second[0];
-        shift = cit->second[1];
-        adapter_gate = cit->second[2];
-        branch_gate = cit->second[3];
+        scale = &cit->second[0];
+        shift = &cit->second[1];
+        adapter_gate = &cit->second[2];
+        branch_gate = &cit->second[3];
         return;
     }
     std::string pre = layer_prefix(layer) + "loop_conditioning.";
@@ -867,12 +1522,16 @@ void Graph::cond_vectors(int64_t layer, int64_t loops, int64_t loop_idx,
         return lin(pre + name + ".weight", cond, 1, cfg_.cond_hidden,
                    out, &bn);
     };
-    scale = head("gamma_head", h);
-    for (auto & v : scale) v += 1.0f;
-    shift = head("beta_head", h);
-    adapter_gate = head("adapter_gate", r);
-    branch_gate = head("gate_head", h);
-    for (auto & v : branch_gate) v += 1.0f;
+    cond_owned_[0] = head("gamma_head", h);
+    for (auto & v : cond_owned_[0]) v += 1.0f;
+    cond_owned_[1] = head("beta_head", h);
+    cond_owned_[2] = head("adapter_gate", r);
+    cond_owned_[3] = head("gate_head", h);
+    for (auto & v : cond_owned_[3]) v += 1.0f;
+    scale = &cond_owned_[0];
+    shift = &cond_owned_[1];
+    adapter_gate = &cond_owned_[2];
+    branch_gate = &cond_owned_[3];
 }
 
 uint64_t Graph::precompute_conditioning() {
@@ -899,10 +1558,10 @@ uint64_t Graph::precompute_conditioning() {
                 // loop_idx = t for recurrent and loops-1 for output.
                 bool recurrent = layer < cfg_.n_input + cfg_.n_recurrent;
                 if (!recurrent && t != loops - 1) continue;
-                std::vector<float> s, sh, ag, bg;
+                const std::vector<float> *s, *sh, *ag, *bg;
                 cond_vectors(layer, loops, t, cond, s, sh, ag, bg);
                 std::vector<uint16_t> p;
-                for (auto * v : {&s, &sh, &ag, &bg})
+                for (auto * v : {s, sh, ag, bg})
                     for (float f : *v) p.push_back(f32_to_fp16(f));
                 bytes += 2 * p.size();
                 precomp_[std::make_tuple(layer, loops, t)] = std::move(p);
@@ -970,20 +1629,21 @@ std::vector<float> Graph::run_layer(int64_t layer,
         rms_norm(&x[(size_t) s * H], norm_w.data(), &h[(size_t) s * H], H,
                  cfg_.rms_eps);
 
-    std::vector<float> branch_gate;
+    const std::vector<float> * branch_gate = nullptr;
     if (cond) {
-        std::vector<float> scale, shift, agate;
+        const std::vector<float> *scale, *shift, *agate;
         cond_vectors(layer, loops, loop_idx, *cond, scale, shift, agate,
                      branch_gate);
         for (int64_t s = 0; s < seq; s++)
             for (int64_t i = 0; i < H; i++)
                 h[(size_t) s * H + i] =
-                    scale[(size_t) i] * h[(size_t) s * H + i] + shift[(size_t) i];
+                    (*scale)[(size_t) i] * h[(size_t) s * H + i]
+                    + (*shift)[(size_t) i];
         auto low = lin(pre + "loop_conditioning.down_proj.weight", h, seq,
                        H, cfg_.adapter_rank);
         for (int64_t s = 0; s < seq; s++)
             for (int64_t i = 0; i < cfg_.adapter_rank; i++)
-                low[(size_t) s * cfg_.adapter_rank + i] *= agate[(size_t) i];
+                low[(size_t) s * cfg_.adapter_rank + i] *= (*agate)[(size_t) i];
         auto adapt = lin(pre + "loop_conditioning.up_proj.weight", low, seq,
                          cfg_.adapter_rank, H);
         for (size_t i = 0; i < h.size(); i++) h[i] += adapt[i];
@@ -1005,33 +1665,68 @@ std::vector<float> Graph::run_layer(int64_t layer,
         auto & kv = cache.attn[std::make_pair(layer, loop_idx)];
         if (kv.kv_heads == 0) { kv.hot = cfg_.hkv_hot; kv.kv_heads = kvh; kv.head_dim = hd; }
         int64_t past = kv.length();
-        int64_t total = past + seq;
         std::vector<float> att((size_t) seq * qh * hd, 0.0f);
-        std::vector<float> kvec((size_t) hd), vvec((size_t) hd);
-        double scale = 1.0 / std::sqrt((double) hd);
+        // Dequantize past K/V once per visit. The old form called
+        // read_k/read_v per (query head, position): with GQA 24/8
+        // every KV vector was dequantized 3x for scores and 3x
+        // again for the weighted sum, plus a scores allocation
+        // per head. Values are identical; only the repetition
+        // and the double softmax arithmetic are gone.
+        thread_local std::vector<float> k_all, v_all, scores;
+        // Dequant-once scratch is past*kvh*hd floats x2, retained
+        // thread_local; above 8192 past positions (64 MB) fall
+        // back to per-head reads with O(head_dim) memory.
+        const bool dequant_once = past <= 8192;
+        if (dequant_once) {
+            k_all.resize((size_t) past * kvh * hd);
+            v_all.resize((size_t) past * kvh * hd);
+            for (int64_t p = 0; p < past; p++)
+                for (int64_t h = 0; h < kvh; h++) {
+                    kv.read_k(p, h, &k_all[((size_t) p * kvh + h) * hd]);
+                    kv.read_v(p, h, &v_all[((size_t) p * kvh + h) * hd]);
+                }
+        }
+        scores.resize((size_t) past + seq);
+        float scale = (float) (1.0 / std::sqrt((double) hd));
         for (int64_t s = 0; s < seq; s++)
             for (int64_t head = 0; head < qh; head++) {
                 int64_t kv_head = head / (qh / kvh);
                 const float * qv = &q[((size_t) s * qh + head) * hd];
-                std::vector<double> scores((size_t) past + s + 1);
-                for (int64_t p = 0; p < past + s + 1; p++) {
+                int64_t npos = past + s + 1;
+                thread_local std::vector<float> kvec, vvec;
+                kvec.resize((size_t) hd);
+                vvec.resize((size_t) hd);
+                for (int64_t p = 0; p < npos; p++) {
                     const float * kp;
-                    if (p < past) { kv.read_k(p, kv_head, kvec.data()); kp = kvec.data(); }
-                    else kp = &k[((size_t) (p - past) * kvh + kv_head) * hd];
+                    if (p < past && dequant_once)
+                        kp = &k_all[((size_t) p * kvh + kv_head) * hd];
+                    else if (p < past) {
+                        kv.read_k(p, kv_head, kvec.data());
+                        kp = kvec.data();
+                    } else
+                        kp = &k[((size_t) (p - past) * kvh + kv_head) * hd];
                     scores[(size_t) p] = dot_f32(qv, kp, hd) * scale;
                 }
-                double mx = *std::max_element(scores.begin(), scores.end());
-                double sum = 0;
-                for (auto & sc : scores) { sc = std::exp(sc - mx); sum += sc; }
+                float mx = *std::max_element(scores.begin(),
+                                             scores.begin() + npos);
+                for (int64_t p = 0; p < npos; p++) scores[(size_t) p] -= mx;
+                exp_inplace(scores.data(), npos);
+                float sum = 0;
+                for (int64_t p = 0; p < npos; p++) sum += scores[(size_t) p];
+                float inv_sum = 1.0f / sum;
                 float * out = &att[((size_t) s * qh + head) * hd];
-                for (int64_t p = 0; p < past + s + 1; p++) {
+                for (int64_t p = 0; p < npos; p++) {
                     const float * vp;
-                    if (p < past) { kv.read_v(p, kv_head, vvec.data()); vp = vvec.data(); }
-                    else vp = &v[((size_t) (p - past) * kvh + kv_head) * hd];
-                    double wt = scores[(size_t) p] / sum;
-                    for (int64_t d = 0; d < hd; d++) out[d] += (float) (wt * vp[d]);
+                    if (p < past && dequant_once)
+                        vp = &v_all[((size_t) p * kvh + kv_head) * hd];
+                    else if (p < past) {
+                        kv.read_v(p, kv_head, vvec.data());
+                        vp = vvec.data();
+                    } else
+                        vp = &v[((size_t) (p - past) * kvh + kv_head) * hd];
+                    float wt = scores[(size_t) p] * inv_sum;
+                    for (int64_t d = 0; d < hd; d++) out[d] += wt * vp[d];
                 }
-                (void) total;
             }
         kv.append(k.data(), v.data(), seq);
         y = lin(pre + "mixer.o_proj.weight", att, seq, qh * hd, H);
@@ -1055,27 +1750,53 @@ std::vector<float> Graph::run_layer(int64_t layer,
         if (st.conv.empty()) st.conv.assign((size_t) keep * conv_dim, 0.0f);
         if (st.state.empty()) st.state.assign((size_t) hv * dv * dk, 0.0f);
         // Depthwise conv1d kernel K over [conv_state | mixed], silu.
-        const auto & conv_w = w(pre + "mixer.conv1d.weight");  // [conv_dim][1][K]
+        // Weights are cached transposed to [K][conv_dim] so each
+        // tap is a contiguous float FMA stream; the old form was a
+        // scalar double loop over strided rows plus scalar expf
+        // silu (measured 0.21 ms per GDP visit on x86).
+        auto cw_it = conv_wt_.find(pre);
+        if (cw_it == conv_wt_.end()) {
+            const auto & conv_w = w(pre + "mixer.conv1d.weight");
+            std::vector<float> wt((size_t) cfg_.conv_kernel * conv_dim);
+            for (int64_t c = 0; c < conv_dim; c++)
+                for (int64_t j = 0; j < cfg_.conv_kernel; j++)
+                    wt[(size_t) j * conv_dim + c] =
+                        conv_w[(size_t) c * cfg_.conv_kernel + j];
+            cw_it = conv_wt_.emplace(pre, std::move(wt)).first;
+        }
+        const std::vector<float> & conv_wt = cw_it->second;
         std::vector<float> conv_in((size_t) (keep + seq) * conv_dim);
         std::memcpy(conv_in.data(), st.conv.data(), sizeof(float) * keep * conv_dim);
         std::memcpy(conv_in.data() + (size_t) keep * conv_dim, mixed.data(),
                     sizeof(float) * seq * conv_dim);
-        std::vector<float> conv((size_t) seq * conv_dim);
-        for (int64_t s = 0; s < seq; s++)
-            for (int64_t c = 0; c < conv_dim; c++) {
-                double acc = 0;
-                for (int64_t j = 0; j < cfg_.conv_kernel; j++)
-                    acc += (double) conv_w[(size_t) c * cfg_.conv_kernel + j]
-                         * conv_in[(size_t) (s + j) * conv_dim + c];
-                conv[(size_t) s * conv_dim + c] = silu((float) acc);
+        std::vector<float> conv((size_t) seq * conv_dim, 0.0f);
+        for (int64_t s = 0; s < seq; s++) {
+            float * dst = &conv[(size_t) s * conv_dim];
+            for (int64_t j = 0; j < cfg_.conv_kernel; j++) {
+                const float * wrow = &conv_wt[(size_t) j * conv_dim];
+                const float * src = &conv_in[(size_t) (s + j) * conv_dim];
+                for (int64_t c = 0; c < conv_dim; c++)
+                    dst[c] += wrow[c] * src[c];
             }
+            silu_inplace(dst, conv_dim);
+        }
         std::memcpy(st.conv.data(),
                     conv_in.data() + (size_t) seq * conv_dim,
                     sizeof(float) * keep * conv_dim);
 
         auto a_proj = lin(pre + "mixer.a_proj.weight", h, seq, H, hv);
         auto b_proj = lin(pre + "mixer.b_proj.weight", h, seq, H, m * hv);
-        const auto & a_log = w(pre + "mixer.A_log");
+        sigmoid_inplace(b_proj.data(), (int64_t) b_proj.size());
+        auto ea_it = exp_alog_.find(pre);
+        if (ea_it == exp_alog_.end()) {
+            const auto & a_log = w(pre + "mixer.A_log");
+            std::vector<float> ea((size_t) hv);
+            for (int64_t head = 0; head < hv; head++)
+                ea[(size_t) head] = (float) std::exp(
+                    std::min((double) a_log[(size_t) head], 80.0));
+            ea_it = exp_alog_.emplace(pre, std::move(ea)).first;
+        }
+        const std::vector<float> & exp_a_log = ea_it->second;
         const auto & dt_bias = w(pre + "mixer.dt_bias");
         int64_t repeat = hv / hk;
         std::vector<float> out((size_t) seq * vd);
@@ -1085,44 +1806,46 @@ std::vector<float> Graph::run_layer(int64_t layer,
             const float * k_flat = cv + m * vd;
             const float * q_flat = cv + m * vd + m * kd;
             // l2norm k per (step, key head), q per key head * dk^-0.5
-            std::vector<float> kn((size_t) m * hk * dk), qn((size_t) hk * dk);
+            thread_local std::vector<float> kn, qn;
+            kn.resize((size_t) m * hk * dk);
+            qn.resize((size_t) hk * dk);
             for (int64_t step = 0; step < m; step++)
                 for (int64_t head = 0; head < hk; head++) {
                     const float * src = k_flat + (step * hk + head) * dk;
-                    double ss = 0;
-                    for (int64_t d = 0; d < dk; d++) ss += (double) src[d] * src[d];
-                    double inv = 1.0 / std::sqrt(ss + 1e-6);
-                    for (int64_t d = 0; d < dk; d++)
-                        kn[((size_t) step * hk + head) * dk + d] = (float) (src[d] * inv);
+                    float inv = (float) (1.0 / std::sqrt(
+                        (double) dot_f32(src, src, dk) + 1e-6));
+                    float * dst = &kn[((size_t) step * hk + head) * dk];
+                    for (int64_t d = 0; d < dk; d++) dst[d] = src[d] * inv;
                 }
             for (int64_t head = 0; head < hk; head++) {
                 const float * src = q_flat + head * dk;
-                double ss = 0;
-                for (int64_t d = 0; d < dk; d++) ss += (double) src[d] * src[d];
-                double inv = 1.0 / std::sqrt(ss + 1e-6) / std::sqrt((double) dk);
-                for (int64_t d = 0; d < dk; d++)
-                    qn[(size_t) head * dk + d] = (float) (src[d] * inv);
+                float inv = (float) (1.0 / std::sqrt(
+                    (double) dot_f32(src, src, dk) + 1e-6)
+                    / std::sqrt((double) dk));
+                float * dst = &qn[(size_t) head * dk];
+                for (int64_t d = 0; d < dk; d++) dst[d] = src[d] * inv;
             }
             // decay once before writes
             for (int64_t head = 0; head < hv; head++) {
-                double decay = std::exp(
-                    -std::exp(std::min((double) a_log[(size_t) head], 80.0))
-                    * softplus(a_proj[(size_t) s * hv + head] + dt_bias[(size_t) head]));
+                float decay = (float) std::exp(
+                    -(double) exp_a_log[(size_t) head]
+                    * softplus(a_proj[(size_t) s * hv + head]
+                               + dt_bias[(size_t) head]));
                 float * state = &st.state[(size_t) head * dv * dk];
-                for (int64_t i = 0; i < dv * dk; i++) state[i] *= (float) decay;
+                for (int64_t i = 0; i < dv * dk; i++) state[i] *= decay;
             }
             for (int64_t step = 0; step < m; step++)
                 for (int64_t head = 0; head < hv; head++) {
                     int64_t kh = head / repeat;
                     const float * kt = &kn[((size_t) step * hk + kh) * dk];
                     const float * vt = v_flat + (step * hv + head) * dv;
-                    float beta = sigmoid(b_proj[((size_t) s * m + step) * hv + head]);
+                    float beta = b_proj[((size_t) s * m + step) * hv + head];
                     float * state = &st.state[(size_t) head * dv * dk];
                     for (int64_t i = 0; i < dv; i++) {
                         float pred = dot_f32(state + i * dk, kt, dk);
-                        double delta = beta * (vt[i] - pred);
+                        float delta = beta * (vt[i] - pred);
                         for (int64_t j = 0; j < dk; j++)
-                            state[i * dk + j] += (float) (delta * kt[j]);
+                            state[i * dk + j] += delta * kt[j];
                     }
                 }
             for (int64_t head = 0; head < hv; head++) {
@@ -1135,8 +1858,9 @@ std::vector<float> Graph::run_layer(int64_t layer,
             }
         }
         auto z = lin(pre + "mixer.z_proj.weight", h, seq, H, vd);
+        silu_inplace(z.data(), (int64_t) z.size());
         std::vector<float> gated((size_t) seq * vd);
-        for (size_t i = 0; i < gated.size(); i++) gated[i] = out[i] * silu(z[i]);
+        for (size_t i = 0; i < gated.size(); i++) gated[i] = out[i] * z[i];
         // grouped RMS norm no affine (hk groups), then norm weight
         const auto & norm_w2 = w(pre + "mixer.norm.weight");
         std::vector<float> normed((size_t) seq * vd);
@@ -1153,10 +1877,10 @@ std::vector<float> Graph::run_layer(int64_t layer,
         fail("unknown layer type " + type);
     }
 
-    if (!branch_gate.empty())
+    if (branch_gate)
         for (int64_t s = 0; s < seq; s++)
             for (int64_t i = 0; i < H; i++)
-                y[(size_t) s * H + i] *= branch_gate[(size_t) i];
+                y[(size_t) s * H + i] *= (*branch_gate)[(size_t) i];
     for (size_t i = 0; i < y.size(); i++) y[i] += x[i];
     return y;
 }
@@ -1195,9 +1919,9 @@ std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
         h = run_layer(i, h, seq, loops, 0, nullptr, cache);
     std::vector<float> input_h = h, state = h;
     double budget = (double) std::min(loops, cfg_.max_loops) / cfg_.max_loops;
-    std::vector<std::vector<float>> conds;
+    std::vector<const std::vector<float> *> conds;
     for (int64_t t = 0; t < loops; t++)
-        conds.push_back(conditioner((double) (t + 1) / loops, budget));
+        conds.push_back(&conditioner((double) (t + 1) / loops, budget));
 
     const auto & seam_norm_w = w("model.loop_seam.entry_norm.weight");
     std::string su_proj_bn = "model.state_update.proj.bias";
@@ -1216,7 +1940,7 @@ std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
                     std::string("model.loop_seam.") + name + ".bias";
                 return lin(std::string("model.loop_seam.") + name
                                + ".weight",
-                           conds[(size_t) loop], 1, cfg_.cond_hidden, H,
+                           *conds[(size_t) loop], 1, cfg_.cond_hidden, H,
                            &bn);
             };
             std::array<std::vector<float>, 4> v;
@@ -1244,14 +1968,20 @@ std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
             }
         }
         for (int64_t i = cfg_.n_input; i < cfg_.n_input + cfg_.n_recurrent; i++)
-            x = run_layer(i, x, seq, loops, loop, &conds[(size_t) loop], cache);
+            x = run_layer(i, x, seq, loops, loop, conds[(size_t) loop], cache);
         // state update
         auto proj = lin("model.state_update.proj.weight", loop_input, seq, H, H, &su_proj_bn);
+        sigmoid_inplace(proj.data(), (int64_t) proj.size());
+        if (softplus_alpha_.empty()) {
+            softplus_alpha_.resize((size_t) H);
+            for (int64_t i = 0; i < H; i++)
+                softplus_alpha_[(size_t) i] = softplus(su_alpha[(size_t) i]);
+        }
         std::vector<float> proposal(state.size());
         for (int64_t s = 0; s < seq; s++)
             for (int64_t i = 0; i < H; i++) {
                 size_t idx = (size_t) s * H + i;
-                float beta = sigmoid(proj[idx]) * softplus(su_alpha[(size_t) i]);
+                float beta = proj[idx] * softplus_alpha_[(size_t) i];
                 proposal[idx] = state[idx] + beta * (x[idx] - state[idx]);
             }
         float base = loop == 0 ? 1.0f : 0.0f;
@@ -1264,7 +1994,7 @@ std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
     }
     h = state;
     for (int64_t i = cfg_.n_input + cfg_.n_recurrent; i < cfg_.n_layers(); i++)
-        h = run_layer(i, h, seq, loops, loops - 1, &conds.back(), cache);
+        h = run_layer(i, h, seq, loops, loops - 1, conds.back(), cache);
     cache.positions += seq;
     if (logits == 2) return {};
     const auto & norm_f = w("model.norm_f.weight");

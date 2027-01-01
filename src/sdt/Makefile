@@ -72,7 +72,8 @@ $(BUILD)/test_tucy_loader: test_tucy_loader.cpp tucy_loader.cpp tucy_loader.h
 
 # Tucy quant kernels need the dot-product path compiled in: NEON
 # sdot on arm64 (armv8.2-a+dotprod+fp16, the Phone 2a big cores;
-# little A510 also has dotprod), AVX2 madd on x86_64. Without
+# little A510 also has dotprod), AVX2 madd + F16C group-param
+# conversion on x86_64. Without
 # these flags tucy_graph.cpp falls back to scalar code and decode
 # collapses (phone measured 0.2 tok/s). Any out-of-tree build of
 # libtucy_chat.so must use the same flags.
@@ -80,7 +81,7 @@ TUCY_ARCH := $(shell uname -m)
 ifeq ($(TUCY_ARCH),aarch64)
 TUCY_FLAGS := -O3 -march=armv8.2-a+dotprod+fp16
 else ifeq ($(TUCY_ARCH),x86_64)
-TUCY_FLAGS := -O3 -mavx2 -mfma
+TUCY_FLAGS := -O3 -mavx2 -mfma -mf16c
 else
 TUCY_FLAGS := -O3
 endif

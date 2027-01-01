@@ -205,6 +205,14 @@ class Graph {
                      std::vector<float>> conditioner_cache_;
     mutable std::map<std::tuple<int64_t, int64_t, bool>,
                      std::array<std::vector<float>, 4>> seam_cache_;
+    // Owned storage for cond_vectors on the non-precomputed path,
+    // transposed conv1d weights per layer ([kernel][conv_dim]),
+    // and softplus(state_update.base_alpha_raw), a per-channel
+    // constant that was recomputed with exp+log1p per token.
+    mutable std::array<std::vector<float>, 4> cond_owned_;
+    mutable std::map<std::string, std::vector<float>> conv_wt_;
+    mutable std::map<std::string, std::vector<float>> exp_alog_;
+    mutable std::vector<float> softplus_alpha_;
 
     // Dequantized tensor by name. Small tensors (norms, biases,
     // conv, a_log: n_codes <= 1M) are dequantized once and cached;
@@ -220,14 +228,18 @@ class Graph {
                            const std::vector<float> & x, int64_t seq,
                            int64_t in, int64_t out,
                            const std::string * bias_name = nullptr) const;
-    std::vector<float> conditioner(double progress, double budget) const;
+    const std::vector<float> & conditioner(double progress,
+                                           double budget) const;
     // Conditioning vectors for a layer: scale, shift, adapter_gate,
-    // branch_gate (fp32). Uses precomputed fp16 when available.
+    // branch_gate (fp32), as pointers into caches (no per-visit
+    // copy). Uses precomputed fp16 when available. Pointers stay
+    // valid until the next cond_vectors call on this graph.
     void cond_vectors(int64_t layer, int64_t loops, int64_t loop_idx,
                       const std::vector<float> & cond,
-                      std::vector<float> & scale, std::vector<float> & shift,
-                      std::vector<float> & adapter_gate,
-                      std::vector<float> & branch_gate) const;
+                      const std::vector<float> *& scale,
+                      const std::vector<float> *& shift,
+                      const std::vector<float> *& adapter_gate,
+                      const std::vector<float> *& branch_gate) const;
     std::vector<float> run_layer(int64_t layer, const std::vector<float> & x,
                                  int64_t seq, int64_t loops, int64_t loop_idx,
                                  const std::vector<float> * cond,
