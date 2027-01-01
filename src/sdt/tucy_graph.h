@@ -87,6 +87,11 @@ struct HkvCache {
     std::vector<uint16_t> cold_k_scale, cold_v_scale;  // fp16 bits
     // Hot window: [hot_len][kv_heads][head_dim] bf16 bits.
     std::vector<uint16_t> hot_k, hot_v;
+    // Ring offset into hot_k/hot_v (elements): archiving advances
+    // the offset instead of erasing the front (a 32KiB memmove
+    // per attention visit per decode token). Compaction is
+    // amortized when the dead prefix exceeds the live window.
+    int64_t hot_offset = 0;
 
     int64_t cold_len() const {
         return kv_heads && head_dim
@@ -94,13 +99,15 @@ struct HkvCache {
     }
     int64_t hot_len() const {
         return kv_heads && head_dim
-            ? (int64_t) hot_k.size() / (kv_heads * head_dim) : 0;
+            ? ((int64_t) hot_k.size() - hot_offset)
+                  / (kv_heads * head_dim) : 0;
     }
     int64_t length() const { return cold_len() + hot_len(); }
     uint64_t stored_bytes() const {
         return cold_k.size() + cold_v.size()
             + 2 * (cold_k_scale.size() + cold_v_scale.size())
-            + 2 * (hot_k.size() + hot_v.size());
+            + 2 * (hot_k.size() + hot_v.size()
+                   - 2 * (size_t) hot_offset);
     }
     // Append positions [n][kv_heads][head_dim] fp32, then archive
     // overflow beyond the hot window. Call after attention for
@@ -132,6 +139,25 @@ struct Cache {
 // integer dots (NEON widening multiply-accumulate where
 // available), mirroring the ggml SDT vec_dot block math. Other widths decode codes on the fly in fp32
 // (exact weights, fixture shapes). Throws on shape mismatch.
+// Rollback snapshot for exact speculative verify: GDP conv+state
+// copied (recurrent, cannot truncate), HKV cold/hot sizes plus
+// hot window contents (archive shifts hot into cold, so sizes
+// alone cannot restore). Cold archive bytes are only appended,
+// so truncation restores them exactly.
+struct CacheSnapshot {
+    int64_t loops = 0;
+    int64_t positions = 0;
+    std::map<std::pair<int64_t, int64_t>, GdpState> gdp;
+    struct HkvSnap {
+        int64_t hot = 16, kv_heads = 0, head_dim = 0;
+        size_t cold_k = 0, cold_v = 0;
+        size_t cold_k_scale = 0, cold_v_scale = 0;
+        std::vector<uint16_t> hot_k, hot_v;
+        int64_t hot_offset = 0;
+    };
+    std::map<std::pair<int64_t, int64_t>, HkvSnap> attn;
+};
+
 // Activation transform fused into quant_linear's quantizer, so
 // the elementwise pass over the activation (relu2 on MLP mid,
 // adapter gate on the low-rank vector) and its memory traffic
@@ -144,6 +170,20 @@ enum class ActXform { None, Relu2, ColMul };
 void set_quant_threads(int threads);
 int quant_threads();
 
+// quant_linear execution profile (all callers, cumulative).
+// bytes counts resident weight bytes streamed (groups*stride +
+// N9 beta), ns is wall time inside quant_linear including the
+// activation quantizer; quantize_ns is the quantizer part alone.
+struct QuantStats {
+    uint64_t calls = 0;
+    uint64_t bytes = 0;
+    uint64_t ns = 0;
+    uint64_t quantize_ns = 0;
+    uint64_t decode_calls = 0;   // seq == 1
+    uint64_t prefill_calls = 0;  // seq > 1
+};
+QuantStats quant_stats();
+void reset_quant_stats();
 // Multi-token prefill tile cap for quant_linear (seq >= 2,
 // in % 128 == 0). 0 = the previous row-outer form (each weight
 // block decoded once, applied token by token inside the row).
@@ -194,6 +234,15 @@ struct GraphStats {
     // last reset_stats(); tiles run by other callers in between
     // are included in that delta.
     std::array<uint64_t, 17> prefill_tiles{};
+    // Stage wall times (ns, cumulative since reset_stats).
+    uint64_t layer_ns = 0;
+    uint64_t gdp_ns = 0;
+    uint64_t attn_ns = 0;
+    uint64_t mlp_ns = 0;
+    uint64_t cond_ns = 0;
+    uint64_t embed_ns = 0;
+    uint64_t forward_calls = 0;
+    uint64_t forward_tokens = 0;
 };
 
 std::vector<float> quant_linear(const Tensor & t,
@@ -201,9 +250,41 @@ std::vector<float> quant_linear(const Tensor & t,
                                 int64_t in, int64_t out,
                                 const std::vector<float> * bias);
 
+// Several linears sharing one input: activations are quantized
+// once and reused (GDP v/k/q/a/b/z and attn q/k/v share h).
+// y_out may point into a larger [seq][y_stride] buffer at the
+// spec's column offset, so GDP v/k/q write straight into the
+// conv input layout with no mixed copy. Bit-identical to
+// separate quant_linear calls.
+struct QuantGroupSpec {
+    const Tensor * t;
+    int64_t out;
+    const std::vector<float> * bias = nullptr;
+    float * y_out = nullptr;
+    int64_t y_stride = 0;
+};
+void quant_linear_group(const std::vector<QuantGroupSpec> & specs,
+                        const std::vector<float> & x, int64_t seq,
+                        int64_t in,
+                        std::vector<std::vector<float>> & outs);
+
 class Graph {
   public:
     Graph(const Model & model, Config cfg);
+
+    // Copy every live tensor's resident bytes into one contiguous
+    // 64B-aligned arena in execution visit order (embed, input
+    // layers, recurrent, output, norm_f, lm_head, then the rest),
+    // freeing the per-tensor allocations. Decode streams ~2.76GB
+    // per token at loop2; manifest order scatters that stream
+    // over ~1500 heap allocations, execution order makes it one
+    // sequential stream per pass. Bytes copied exactly; results
+    // bit-identical. Returns arena bytes. Call after
+    // drop_conditioning_heads so dropped heads stay out.
+    uint64_t repack_execution_order(Model & model);
+
+    CacheSnapshot snapshot_cache(const Cache & cache) const;
+    void restore_cache(Cache & cache, const CacheSnapshot & snap) const;
 
     // Fast quantized kernels on (default) or reference dequantize.
     void set_fast_kernels(bool on) { fast_ = on; }
@@ -299,6 +380,12 @@ class Graph {
                            ActXform xform = ActXform::None,
                            const std::vector<float> * col_mul = nullptr)
         const;
+    void lin_group(const std::vector<std::string> & wnames,
+                   const std::vector<int64_t> & outs_dim,
+                   const std::vector<float> & x, int64_t seq, int64_t in,
+                   std::vector<std::vector<float>> & outs,
+                   const std::vector<float *> & y_outs = {},
+                   const std::vector<int64_t> & y_strides = {}) const;
     const std::vector<float> & conditioner(double progress,
                                            double budget) const;
     void warm_loop_caches();

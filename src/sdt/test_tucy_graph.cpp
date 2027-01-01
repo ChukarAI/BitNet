@@ -238,6 +238,53 @@ int main(int argc, char ** argv) {
         t8.resident_bytes = t8.resident.size();
         run_case("quant_linear I8 aligned vs dequant", t8);
 
+        // Grouped linears share one activation quantization and
+        // must be bit-identical to separate calls, including a
+        // strided y_out write into a wider buffer.
+        {
+            std::vector<std::vector<float>> outs;
+            std::vector<float> wide((size_t) SEQ * OUT * 2, -123.0f);
+            tucy::quant_linear_group(
+                {{&tn, OUT, nullptr, wide.data(), OUT * 2},
+                 {&t4, OUT, nullptr, nullptr, 0},
+                 {&t8, OUT, nullptr, nullptr, 0}},
+                x, SEQ, IN, outs);
+            auto sep_n = tucy::quant_linear(tn, x, SEQ, IN, OUT, nullptr);
+            auto sep_4 = tucy::quant_linear(t4, x, SEQ, IN, OUT, nullptr);
+            auto sep_8 = tucy::quant_linear(t8, x, SEQ, IN, OUT, nullptr);
+            double e = 0;
+            for (int64_t s2 = 0; s2 < SEQ; s2++)
+                for (int64_t o = 0; o < OUT; o++)
+                    e = std::max(e, std::fabs(
+                        (double) wide[(size_t) s2 * OUT * 2 + o]
+                        - sep_n[(size_t) s2 * OUT + o]));
+            for (size_t i = 0; i < sep_4.size(); i++)
+                e = std::max(e, std::fabs((double) outs[1][i] - sep_4[i]));
+            for (size_t i = 0; i < sep_8.size(); i++)
+                e = std::max(e, std::fabs((double) outs[2][i] - sep_8[i]));
+            check("quant_linear_group vs separate", e, 0.0);
+            // Small-seq tile (seq 8) vs seq=1 rows, bit-exact.
+            std::vector<float> x8((size_t) 8 * IN);
+            for (size_t i = 0; i < x8.size(); i++)
+                x8[i] = std::sin((double) i * 0.19) * 0.7f;
+            for (tucy::Tensor * tp : {&tn, &t4, &t8}) {
+                auto all8 = tucy::quant_linear(*tp, x8, 8, IN, OUT,
+                                               nullptr);
+                double e8 = 0;
+                for (int64_t s2 = 0; s2 < 8; s2++) {
+                    std::vector<float> one(x8.begin() + s2 * IN,
+                                           x8.begin() + (s2 + 1) * IN);
+                    auto r1 = tucy::quant_linear(*tp, one, 1, IN, OUT,
+                                                 nullptr);
+                    for (int64_t o = 0; o < OUT; o++)
+                        e8 = std::max(e8, std::fabs(
+                            (double) all8[(size_t) s2 * OUT + o]
+                            - r1[(size_t) o]));
+                }
+                check("quant_linear seq8 tile vs seq1 rows", e8, 0.0);
+            }
+        }
+
         // Embedding row lookup equals full dequantize row.
         auto row = tucy::dequantize_row(t4, 3);
         auto full = tucy::dequantize(t4);
@@ -439,6 +486,76 @@ int main(int argc, char ** argv) {
         if (st.conditioning_precomputed_hits != 8 * tokens.size())
             fails++;
         if (st.lm_head_rows != tokens.size()) fails++;
+        graph.set_fast_kernels(false);
+    }
+
+    // Cache snapshot/rollback and arena repack, bit-identical.
+    {
+        graph.set_fast_kernels(true);
+        auto cache_ref = graph.make_cache(2);
+        std::vector<float> ref_tail;
+        for (size_t s2 = 0; s2 < tokens.size(); s2++) {
+            auto lg = graph.forward({tokens[s2]}, cache_ref);
+            if (s2 >= 15) ref_tail = lg;
+        }
+        auto cache_rb = graph.make_cache(2);
+        for (size_t s2 = 0; s2 < 15; s2++)
+            graph.forward({tokens[s2]}, cache_rb);
+        auto snap = graph.snapshot_cache(cache_rb);
+        // Rejected chunk: five wrong tokens, then full rollback.
+        std::vector<int64_t> wrong = {1, 2, 3, 4, 5};
+        graph.forward(wrong, cache_rb, 0);
+        graph.restore_cache(cache_rb, snap);
+        if (cache_rb.positions != 15) fails++;
+        std::vector<float> rb_tail;
+        for (size_t s2 = 15; s2 < tokens.size(); s2++)
+            rb_tail = graph.forward({tokens[s2]}, cache_rb);
+        double e_rb = 0;
+        for (size_t i = 0; i < ref_tail.size(); i++)
+            e_rb = std::max(e_rb, std::fabs((double) rb_tail[i]
+                                            - ref_tail[i]));
+        check("cache rollback vs uninterrupted", e_rb, 0.0);
+
+        // Verify-chunk rollback: chunk forward, restore, same
+        // chunk again must reproduce logits exactly.
+        auto cache_v = graph.make_cache(2);
+        for (size_t s2 = 0; s2 < 10; s2++)
+            graph.forward({tokens[s2]}, cache_v);
+        auto snap_v = graph.snapshot_cache(cache_v);
+        std::vector<int64_t> chunk(tokens.begin() + 10,
+                                   tokens.begin() + 15);
+        auto v1 = graph.forward(chunk, cache_v, 0);
+        graph.restore_cache(cache_v, snap_v);
+        auto v2 = graph.forward(chunk, cache_v, 0);
+        double e_v = 0;
+        for (size_t i = 0; i < v1.size(); i++)
+            e_v = std::max(e_v, std::fabs((double) v1[i] - v2[i]));
+        check("verify chunk rollback", e_v, 0.0);
+
+        // Arena repack: same logits, resident bytes preserved.
+        auto cache_a = graph.make_cache(2);
+        auto before = graph.forward(first5, cache_a, 1);
+        uint64_t resident = model.resident_bytes;
+        uint64_t arena = graph.repack_execution_order(model);
+        std::printf("arena bytes=%llu resident=%llu\n",
+                    (unsigned long long) arena,
+                    (unsigned long long) resident);
+        if (arena < resident) fails++;
+        auto cache_b = graph.make_cache(2);
+        auto after = graph.forward(first5, cache_b, 1);
+        double e_a = 0;
+        for (size_t i = 0; i < before.size(); i++)
+            e_a = std::max(e_a, std::fabs((double) before[i] - after[i]));
+        check("arena repack vs per-tensor", e_a, 0.0);
+        // Second repack (arena to arena) also exact.
+        graph.repack_execution_order(model);
+        auto cache_c = graph.make_cache(2);
+        auto after2 = graph.forward(first5, cache_c, 1);
+        double e_a2 = 0;
+        for (size_t i = 0; i < before.size(); i++)
+            e_a2 = std::max(e_a2, std::fabs((double) before[i]
+                                            - after2[i]));
+        check("arena repack twice", e_a2, 0.0);
         graph.set_fast_kernels(false);
     }
 

@@ -34,6 +34,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <random>
 #include <set>
 #include <string>
@@ -66,6 +67,7 @@ struct Options {
     int64_t loops = 0;  // 0 = from phone_config.json
     int threads = 2;
     int prefill_threads = 0;  // 0 = same as threads
+    int ngram = 0;  // 0 = off; 1..4 draft tokens, greedy only
     int prefill_tile = 0;  // 0 = row-outer (default), 4/8/16 cap
     int max_new = 512;
     double temperature = 0.0;  // package default: greedy
@@ -106,16 +108,23 @@ bool json_int_field(const std::string & path, const char * key,
     return true;
 }
 
-bool pin_big_cores() {
+// Pin to the first n cores in big-first order (Nothing Phone 2a:
+// A715 cores 6,7, then A510 cores 5..0). Decode default stays 2
+// threads on 6,7; --threads 4/6/8 is an opt-in controlled test.
+// Dynamic row blocks in quant_linear let fast cores take more
+// rows, so unequal cores no longer finish at the slowest pace.
+// On any other core count, leave affinity alone.
+bool pin_cores(int n) {
 #if defined(__linux__)
     long online = sysconf(_SC_NPROCESSORS_ONLN);
-    if (online != 8) return false;
+    if (online != 8 || n < 1 || n > 8) return false;
+    static const int order[8] = {6, 7, 5, 4, 3, 2, 1, 0};
     cpu_set_t set;
     CPU_ZERO(&set);
-    CPU_SET(6, &set);
-    CPU_SET(7, &set);
+    for (int i = 0; i < n; i++) CPU_SET(order[i], &set);
     return sched_setaffinity(0, sizeof(set), &set) == 0;
 #else
+    (void) n;
     return false;
 #endif
 }
@@ -328,6 +337,31 @@ struct Sampler {
     explicit Sampler(const Options & o)
         : opt(o), rng(o.seed ? o.seed : std::random_device{}()) {}
 
+    // Greedy pick on a raw logits row with no 512 KiB copy:
+    // masked control ids are skipped and the repetition penalty
+    // is applied on the fly, exactly as the copying form did.
+    int64_t pick_row(const float * logits, int64_t n,
+                     const std::vector<int64_t> & generated) {
+        if (opt.temperature <= 0.0) {
+            std::set<int64_t> seen;
+            if (opt.rep_penalty != 1.0)
+                seen.insert(generated.begin(), generated.end());
+            int64_t best = -1;
+            float best_v = 0;
+            for (int64_t id = 0; id < n; id++) {
+                if (id < 1000 && id != 11 && id != 13) continue;
+                float v = logits[(size_t) id];
+                if (seen.count(id))
+                    v = v > 0 ? v / (float) opt.rep_penalty
+                              : v * (float) opt.rep_penalty;
+                if (best < 0 || v > best_v) { best = id; best_v = v; }
+            }
+            return best;
+        }
+        std::vector<float> copy(logits, logits + n);
+        return pick(std::move(copy), generated);
+    }
+
     int64_t pick(std::vector<float> logits,
                  const std::vector<int64_t> & generated) {
         // Added tokens (ids below 1000 in this package) are
@@ -399,6 +433,12 @@ struct Chat {
     tucy::Cache cache;
     Sampler sampler;
     bool first_turn = true;
+    // Every token fed to the cache (prompt + generated + stop),
+    // the n-gram draft source. Reset clears it with the cache.
+    std::vector<int64_t> history;
+    int64_t ngram_rounds = 0, ngram_drafted = 0, ngram_accepted = 0;
+    int64_t gate_rounds = 0, gate_accepted = 0;
+    int64_t gate_cooldown_until = -1;  // history size
 
     Chat(const Options & o, tucy::Graph & g, const tucy::Tokenizer & t,
          int64_t loops)
@@ -408,6 +448,37 @@ struct Chat {
     void reset(int64_t loops) {
         cache = graph.make_cache(loops);
         first_turn = true;
+        history.clear();
+        ngram_rounds = ngram_drafted = ngram_accepted = 0;
+        gate_rounds = gate_accepted = 0;
+        gate_cooldown_until = -1;
+    }
+
+    // Map-k style draft: last 3 history tokens, most recent
+    // earlier occurrence, following tokens up to k. Stop ids are
+    // never proposed (a draft stop would need cache rollback of
+    // a token that ends the turn).
+    std::vector<int64_t> propose_draft(int k) const {
+        std::vector<int64_t> draft;
+        int64_t n = (int64_t) history.size();
+        if (k <= 0 || n < 7) return draft;
+        int64_t a = history[(size_t) n - 3];
+        int64_t b = history[(size_t) n - 2];
+        int64_t c = history[(size_t) n - 1];
+        for (int64_t e = n - 4; e >= 2; e--) {
+            if (history[(size_t) e - 2] != a
+                    || history[(size_t) e - 1] != b
+                    || history[(size_t) e] != c)
+                continue;
+            for (int64_t i = e + 1;
+                 i < n && (int64_t) draft.size() < k; i++) {
+                int64_t tok = history[(size_t) i];
+                if (tok == 11 || tok == 13) break;
+                draft.push_back(tok);
+            }
+            return draft;
+        }
+        return draft;
     }
 
     // One user turn. on_text receives streamed UTF-8 chunks.
@@ -426,6 +497,7 @@ struct Chat {
         auto p0 = Clock::now();
         std::vector<int64_t> ids = tokenizer.encode(text);
         prompt_tokens = (int64_t) ids.size();
+        history.insert(history.end(), ids.begin(), ids.end());
         // Prefill in chunks: forward returns logits for every
         // position, and only the last row is needed, so a long
         // prompt must not allocate [seq][vocab] floats at once.
@@ -453,27 +525,124 @@ struct Chat {
         std::string stop = "max_new";
         int64_t feed_last = -1;  // token the cache has not seen yet
         auto d0 = Clock::now();
+        // Exact n-gram speculative decode (--ngram K, greedy
+        // only, default off): draft tokens are verified by one
+        // seq=K+1 forward at the same loop count; accepted
+        // prefix + bonus token are exactly what plain greedy
+        // decode would emit (same picks, same repetition-penalty
+        // prefix). On any rejection the cache is rolled back to
+        // the snapshot and only pending+accepted are re-fed, so
+        // no rejected token ever stays in GDP/HKV state.
+        struct Queued { int64_t id; bool in_cache; };
+        std::deque<Queued> queue;
+        int64_t pending_token =
+            sampler.pick_row(last.data(), (int64_t) last.size(),
+                             generated);
+        bool pending_in_cache = false;
         while ((int) generated.size() < opt.max_new) {
-            int64_t next = sampler.pick(last, generated);
+            int64_t next;
+            bool in_cache;
+            if (!queue.empty()) {
+                next = queue.front().id;
+                in_cache = queue.front().in_cache;
+                queue.pop_front();
+            } else {
+                next = pending_token;
+                in_cache = pending_in_cache;
+            }
             if (next == 11 || next == 13) {  // package stop ids
                 stop = "stop_token";
-                feed_last = next;
+                if (!in_cache) feed_last = next;
                 break;
             }
             generated.push_back(next);
+            history.push_back(next);
             pending += tokenizer.decode_one(next);
             std::string emit = take_emittable(pending, false);
             if (!emit.empty()) on_text(emit);
             if ((int) generated.size() >= opt.max_new) {
-                feed_last = next;
+                if (!in_cache) feed_last = next;
                 break;
             }
-            last = graph.forward({next}, cache);
+            if (in_cache) continue;  // next token already queued
+            int64_t remaining = opt.max_new - (int64_t) generated.size();
+            bool gate_open = opt.ngram > 0
+                && opt.temperature <= 0.0 && remaining >= 2
+                && (int64_t) history.size() >= gate_cooldown_until;
+            std::vector<int64_t> draft;
+            if (gate_open) {
+                int k = (int) std::min<int64_t>(opt.ngram,
+                                                remaining - 1);
+                draft = propose_draft(k);
+            }
+            if (draft.empty()) {
+                last = graph.forward({next}, cache);
+                pending_token = sampler.pick_row(
+                    last.data(), (int64_t) last.size(), generated);
+                pending_in_cache = false;
+                continue;
+            }
+            auto snap = graph.snapshot_cache(cache);
+            std::vector<int64_t> chunk;
+            chunk.push_back(next);
+            chunk.insert(chunk.end(), draft.begin(), draft.end());
+            std::vector<float> all = graph.forward(chunk, cache, 0);
+            int64_t vocab = (int64_t) last.size();
+            int64_t accept = 0;
+            int64_t bonus = -1;
+            for (int64_t i = 0; i <= (int64_t) draft.size(); i++) {
+                std::vector<int64_t> prefix = generated;
+                prefix.insert(prefix.end(), draft.begin(),
+                              draft.begin() + (ptrdiff_t) i);
+                int64_t pick = sampler.pick_row(
+                    all.data() + (size_t) i * vocab, vocab, prefix);
+                if (i < (int64_t) draft.size()
+                        && pick == draft[(size_t) i]) {
+                    accept++;
+                } else {
+                    bonus = pick;
+                    break;
+                }
+            }
+            ngram_rounds++;
+            ngram_drafted += (int64_t) draft.size();
+            ngram_accepted += accept;
+            gate_rounds++;
+            gate_accepted += accept;
+            // Adaptive gate: under 0.35 accepted per round over
+            // 12 rounds, verify cost is not paying; disable for
+            // 256 generated tokens, then re-probe.
+            if (gate_rounds >= 12) {
+                if ((double) gate_accepted / gate_rounds < 0.35)
+                    gate_cooldown_until =
+                        (int64_t) history.size() + 256;
+                gate_rounds = 0;
+                gate_accepted = 0;
+            }
+            pending_token = -1;
+            pending_in_cache = true;
+            if (accept == (int64_t) draft.size()) {
+                // Full accept: verify cache is exactly right.
+                for (int64_t tok : draft) queue.push_back({tok, true});
+                queue.push_back({bonus, false});
+            } else {
+                graph.restore_cache(cache, snap);
+                std::vector<int64_t> refeed(chunk.begin(),
+                                            chunk.begin()
+                                                + (ptrdiff_t) accept + 1);
+                graph.forward(refeed, cache, 2);
+                for (int64_t i = 0; i < accept; i++)
+                    queue.push_back({draft[(size_t) i], true});
+                queue.push_back({bonus, false});
+            }
         }
         // The cache must contain the whole conversation: feed the
         // final token (stop id, or last generated token at
         // max_new) so the next turn sees the complete reply.
-        if (feed_last >= 0) graph.forward({feed_last}, cache, 2);  // cache only, no lm_head
+        if (feed_last >= 0) {
+            graph.forward({feed_last}, cache, 2);
+            history.push_back(feed_last);
+        }
         std::string emit = take_emittable(pending, true);
         if (!emit.empty()) on_text(emit);
         auto d1 = Clock::now();
@@ -497,6 +666,8 @@ void usage(const char * argv0) {
         "                     row-outer; tile is opt-in for A/B,\n"
         "                     phone tile speed unmeasured)\n"
         "  --max-new N        max generated tokens per turn (default 512)\n"
+        "  --ngram K          exact n-gram draft verify, K=1..4\n"
+        "                     (default off, greedy only)\n"
         "  --temp T           temperature, 0 = greedy (default 0)\n"
         "  --top-p P --top-k K --rep-penalty R --seed S\n"
         "  --system TEXT      system line (package default if omitted)\n"
@@ -545,6 +716,7 @@ int main(int argc, char ** argv) {
             opt.prefill_tile = (int) v;
         }
         else if (a == "--max-new") opt.max_new = (int) num("--max-new");
+        else if (a == "--ngram") opt.ngram = (int) num("--ngram");
         else if (a == "--temp") opt.temperature = num("--temp");
         else if (a == "--top-p") opt.top_p = num("--top-p");
         else if (a == "--top-k") opt.top_k = (int) num("--top-k");
@@ -572,6 +744,7 @@ int main(int argc, char ** argv) {
     }
     if (opt.threads < 1 || opt.threads > 8 ||
         opt.prefill_threads < 0 || opt.prefill_threads > 16 ||
+        opt.ngram < 0 || opt.ngram > 4 ||
         (opt.prefill_tile != 0 && opt.prefill_tile != 4 &&
          opt.prefill_tile != 8 && opt.prefill_tile != 16) ||
         opt.max_new < 1 ||
@@ -612,8 +785,8 @@ int main(int argc, char ** argv) {
     }
 
     tucy::set_quant_threads(opt.threads);
+    bool pinned = pin_cores(opt.threads);
     tucy::set_prefill_tile(opt.prefill_tile);
-    bool pinned = opt.threads == 2 && pin_big_cores();
 
     try {
         auto t0 = Clock::now();
@@ -629,16 +802,20 @@ int main(int argc, char ** argv) {
         graph.set_fast_kernels(true);
         graph.precompute_conditioning();
         graph.drop_conditioning_heads(model);
+        uint64_t arena_bytes = graph.repack_execution_order(model);
         // Profile baseline: conditioning heads are dropped, so
         // conditioning_head_executions must stay 0 from here.
         graph.reset_stats();
         auto t1 = Clock::now();
         std::fprintf(stderr,
                      "[tucy-chat] loaded in %.1fs, loops=%lld threads=%d%s "
-                     "prefill_tile=%d resident=%llu bytes\n",
+                     "prefill_tile=%d resident=%llu bytes "
+                     "arena=%llu bytes\n",
                      secs(t0, t1), (long long) opt.loops, opt.threads,
-                     pinned ? " pinned=6,7" : "", opt.prefill_tile,
-                     (unsigned long long) model.resident_bytes);
+                     pinned ? " pinned=big-first" : "",
+                     opt.prefill_tile,
+                     (unsigned long long) model.resident_bytes,
+                     (unsigned long long) arena_bytes);
 
         if (opt.jsonl) {
             std::printf("{\"event\":\"loaded\",\"loops\":%lld,"

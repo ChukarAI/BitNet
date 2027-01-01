@@ -69,16 +69,19 @@ std::string ids_json(const std::vector<int64_t> & ids) {
     return out + "]";
 }
 
-bool pin_big_cores() {
+// Big-first pinning (A715 6,7 then A510 5..0): decode default
+// 2 threads; threads=4/6/8 is the controlled beyond-2 test.
+bool pin_cores(int n) {
 #if defined(__linux__)
     long online = sysconf(_SC_NPROCESSORS_ONLN);
-    if (online < 8) return false;
+    if (online != 8 || n < 1 || n > 8) return false;
+    static const int order[8] = {6, 7, 5, 4, 3, 2, 1, 0};
     cpu_set_t set;
     CPU_ZERO(&set);
-    CPU_SET(6, &set);
-    CPU_SET(7, &set);
+    for (int i = 0; i < n; i++) CPU_SET(order[i], &set);
     return sched_setaffinity(0, sizeof(set), &set) == 0;
 #else
+    (void) n;
     return false;
 #endif
 }
@@ -98,7 +101,7 @@ int main(int argc, char ** argv) {
     max_new = std::max(1, std::min(max_new, 128));
     threads = std::max(1, std::min(threads, 8));
     tucy::set_quant_threads(threads);
-    bool pinned = threads == 2 && pin_big_cores();
+    bool pinned = pin_cores(threads);
 
     try {
         auto t0 = Clock::now();
@@ -109,24 +112,28 @@ int main(int argc, char ** argv) {
         graph.set_fast_kernels(true);
         uint64_t precomp = graph.precompute_conditioning();
         uint64_t freed = graph.drop_conditioning_heads(model);
+        uint64_t arena = graph.repack_execution_order(model);
         auto t2 = Clock::now();
         std::printf(
             "{\"event\":\"loaded\",\"load_secs\":%.3f,"
             "\"precompute_secs\":%.3f,\"resident_bytes\":%llu,"
             "\"resident_before_drop\":%llu,\"precompute_bytes\":%llu,"
             "\"conditioning_freed_bytes\":%llu,\"threads\":%d,"
-            "\"pinned_cores_6_7\":%s,\"prompt_tokens\":%zu}\n",
+            "\"pinned_big_first\":%s,\"arena_bytes\":%llu,"
+            "\"prompt_tokens\":%zu}\n",
             secs(t0, t1), secs(t1, t2),
             (unsigned long long) model.resident_bytes,
             (unsigned long long) resident_before,
             (unsigned long long) precomp,
             (unsigned long long) freed, threads,
-            pinned ? "true" : "false", kPrompt.size());
+            pinned ? "true" : "false",
+            (unsigned long long) arena, kPrompt.size());
         std::fflush(stdout);
 
         for (int64_t loops : {1, 2, 4}) {
             auto cache = graph.make_cache(loops);
             graph.reset_stats();
+            tucy::reset_quant_stats();
             auto p0 = Clock::now();
             // Prefill needs only the last position's logits
             // (logits=1): one lm_head row, not seq rows.
@@ -168,6 +175,13 @@ int main(int argc, char ** argv) {
                 "\"conditioner_executions\":%llu,"
                 "\"seam_head_executions\":%llu,"
                 "\"lm_head_rows\":%llu,"
+                "\"layer_ns\":%llu,\"gdp_ns\":%llu,\"attn_ns\":%llu,"
+                "\"mlp_ns\":%llu,\"cond_ns\":%llu,\"embed_ns\":%llu,"
+                "\"forward_calls\":%llu,\"forward_tokens\":%llu,"
+                "\"quant_calls\":%llu,\"quant_bytes\":%llu,"
+                "\"quant_ns\":%llu,\"quantize_ns\":%llu,"
+                "\"quant_decode_calls\":%llu,"
+                "\"quant_prefill_calls\":%llu,"
                 "\"output_ids\":%s}\n",
                 (long long) loops, kPrompt.size(), prefill_secs,
                 prefill_secs > 0 ? kPrompt.size() / prefill_secs : 0.0,
@@ -182,6 +196,20 @@ int main(int argc, char ** argv) {
                 (unsigned long long) graph.stats().conditioner_executions,
                 (unsigned long long) graph.stats().seam_head_executions,
                 (unsigned long long) graph.stats().lm_head_rows,
+                (unsigned long long) graph.stats().layer_ns,
+                (unsigned long long) graph.stats().gdp_ns,
+                (unsigned long long) graph.stats().attn_ns,
+                (unsigned long long) graph.stats().mlp_ns,
+                (unsigned long long) graph.stats().cond_ns,
+                (unsigned long long) graph.stats().embed_ns,
+                (unsigned long long) graph.stats().forward_calls,
+                (unsigned long long) graph.stats().forward_tokens,
+                (unsigned long long) tucy::quant_stats().calls,
+                (unsigned long long) tucy::quant_stats().bytes,
+                (unsigned long long) tucy::quant_stats().ns,
+                (unsigned long long) tucy::quant_stats().quantize_ns,
+                (unsigned long long) tucy::quant_stats().decode_calls,
+                (unsigned long long) tucy::quant_stats().prefill_calls,
                 ids_json(generated).c_str());
             std::fflush(stdout);
         }

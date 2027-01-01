@@ -15,6 +15,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,24 @@ struct Tensor {
     // Canonical resident bytes. For N9 the fp16 beta row vector is
     // appended after the blocks. Empty when loaded with keep=false.
     std::vector<uint8_t> resident;
+    // Execution-order arena view (Graph::repack_execution_order):
+    // when set, resident bytes live in one shared contiguous arena
+    // at arena_off and `resident` is empty. dropped tensors keep
+    // their arena bytes allocated but are unreadable (fail closed).
+    std::shared_ptr<const std::vector<uint8_t>> arena;
+    uint64_t arena_off = 0;
+    bool dropped = false;
+    const uint8_t * data() const {
+        if (dropped) return nullptr;
+        return arena ? arena->data() + arena_off : resident.data();
+    }
+    uint64_t resident_size() const {
+        return arena ? resident_bytes : (uint64_t) resident.size();
+    }
+    bool resident_empty() const {
+        return dropped || (arena ? resident_bytes == 0
+                                  : resident.empty());
+    }
     uint64_t resident_bytes = 0;
     uint64_t n_codes = 0;
 };
