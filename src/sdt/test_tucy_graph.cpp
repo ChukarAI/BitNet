@@ -155,11 +155,11 @@ int main(int argc, char ** argv) {
     check("decode20 precomputed vs numpy", err_pre, 5e-3);
 
     // Stage 3 aligned-width quant_linear vs dequantized reference,
-    // one synthetic tensor per kind (8x256, in % 128 == 0, int16
+    // one synthetic tensor per kind (64x256, in % 128 == 0, int16
     // activation path). fp16 patterns: 2^-7=0x2000, 2^-8=0x1c00,
     // 0.25=0x3400, -0.5=0xb800.
     {
-        const int64_t OUT = 8, IN = 256, SEQ = 3;
+        const int64_t OUT = 64, IN = 256, SEQ = 3;
         std::vector<float> x((size_t) SEQ * IN);
         for (size_t i = 0; i < x.size(); i++)
             x[i] = std::sin((double) i * 0.37) * 0.8f;
@@ -246,6 +246,93 @@ int main(int argc, char ** argv) {
             e = std::max(e, std::fabs((double) row[(size_t) i]
                                       - full[(size_t) 3*IN+i]));
         check("dequantize_row I4 vs full", e, 0.0);
+
+        // Prefill tile microkernel, all three schemes:
+        // OUT=64, IN=256, SEQ 4/8/16/13, caps 4/8/16, with
+        // bias, against cap=0 row-outer (tol 1e-5) and against
+        // the dequantized reference (tol 5e-4). Max over all
+        // SEQ/cap combinations per scheme.
+        if (tucy::prefill_tile() != 0) fails++;
+        tucy::set_prefill_tile(32);
+        if (tucy::prefill_tile() != 16) fails++;
+        tucy::set_prefill_tile(7);
+        if (tucy::prefill_tile() != 4) fails++;
+        tucy::set_prefill_tile(-1);
+        if (tucy::prefill_tile() != 0) fails++;
+        std::printf("prefill_tile default=0 clamp 32->16 7->4 -1->0\n");
+        {
+            std::vector<float> tx((size_t) 16 * IN);
+            for (size_t i = 0; i < tx.size(); i++)
+                tx[i] = std::sin((double) i * 0.37) * 0.8f;
+            std::vector<float> bias((size_t) OUT);
+            for (int64_t o = 0; o < OUT; o++)
+                bias[(size_t) o] = 0.01f * std::sin((double) o * 1.3);
+            struct Case { const char * name; tucy::Tensor * t; };
+            for (Case cs : {Case{"N9", &tn}, Case{"I4", &t4},
+                            Case{"I8", &t8}}) {
+                auto W = tucy::dequantize(*cs.t);
+                double e_cap0 = 0, e_deq = 0;
+                for (int64_t seq : {4, 8, 16, 13}) {
+                    std::vector<float> xs(tx.begin(),
+                                          tx.begin() + seq * IN);
+                    tucy::set_prefill_tile(0);
+                    auto ref = tucy::quant_linear(*cs.t, xs, seq, IN,
+                                                  OUT, &bias);
+                    for (int cap : {4, 8, 16}) {
+                        tucy::set_prefill_tile(cap);
+                        auto got = tucy::quant_linear(*cs.t, xs, seq,
+                                                      IN, OUT, &bias);
+                        for (size_t i = 0; i < got.size(); i++)
+                            e_cap0 = std::max(
+                                e_cap0, std::fabs((double) got[i]
+                                                  - ref[i]));
+                        for (int64_t s = 0; s < seq; s++)
+                            for (int64_t o = 0; o < OUT; o++) {
+                                double acc = bias[(size_t) o];
+                                for (int64_t i = 0; i < IN; i++)
+                                    acc += (double) W[(size_t) o*IN+i]
+                                         * xs[(size_t) s*IN+i];
+                                e_deq = std::max(
+                                    e_deq,
+                                    std::fabs(got[(size_t) s*OUT+o]
+                                              - acc));
+                            }
+                    }
+                }
+                tucy::set_prefill_tile(0);
+                char name[96];
+                std::snprintf(name, sizeof(name),
+                              "tile %s OUT64 IN256 seq4/8/16/13 "
+                              "cap4/8/16 vs cap0", cs.name);
+                check(name, e_cap0, 1e-5);
+                std::snprintf(name, sizeof(name),
+                              "tile %s OUT64 IN256 seq4/8/16/13 "
+                              "cap4/8/16 vs dequant", cs.name);
+                check(name, e_deq, 5e-4);
+            }
+            // Tile decomposition counting: one quant_linear,
+            // seq=13 under cap 8, decomposes 8+4+1 exactly once
+            // (counted per call, not per row block).
+            graph.reset_stats();
+            tucy::set_prefill_tile(8);
+            std::vector<float> xs13(tx.begin(), tx.begin() + 13 * IN);
+            auto got13 = tucy::quant_linear(tn, xs13, 13, IN, OUT,
+                                            &bias);
+            (void) got13;
+            tucy::set_prefill_tile(0);
+            auto st = graph.stats();
+            std::printf("tile count seq13 cap8: [16]=%llu [8]=%llu "
+                        "[4]=%llu [2]=%llu [1]=%llu\n",
+                        (unsigned long long) st.prefill_tiles[16],
+                        (unsigned long long) st.prefill_tiles[8],
+                        (unsigned long long) st.prefill_tiles[4],
+                        (unsigned long long) st.prefill_tiles[2],
+                        (unsigned long long) st.prefill_tiles[1]);
+            for (int i = 0; i < 17; i++) {
+                uint64_t want = (i == 8 || i == 4 || i == 1) ? 1 : 0;
+                if (st.prefill_tiles[(size_t) i] != want) fails++;
+            }
+        }
     }
 
     // Conditioning heads drop: after precompute (above), freeing
@@ -270,6 +357,35 @@ int main(int argc, char ** argv) {
                                 max_err(logits, decode_want, s * cfg.vocab));
         }
         check("decode20 fast after head drop vs numpy", err_drop, 5e-3);
+
+        // Counters after precompute+drop: a prefill forward
+        // with logits=1 runs zero conditioning heads and
+        // exactly one lm_head pass; logits=2 runs no lm_head.
+        graph.reset_stats();
+        auto cache_cnt = graph.make_cache(2);
+        auto lg1 = graph.forward(first5, cache_cnt, 1);
+        auto st1 = graph.stats();
+        std::printf("counters prefill logits=1: conditioning=%llu "
+                    "lm_head=%llu logits_size=%zu\n",
+                    (unsigned long long)
+                        st1.conditioning_head_executions,
+                    (unsigned long long) st1.lm_head_passes,
+                    lg1.size());
+        if (st1.conditioning_head_executions != 0) fails++;
+        if (st1.lm_head_passes != 1) fails++;
+        if ((int64_t) lg1.size() != cfg.vocab) fails++;
+        graph.reset_stats();
+        auto lg2 = graph.forward(first5, cache_cnt, 2);
+        auto st2 = graph.stats();
+        std::printf("counters prefill logits=2: conditioning=%llu "
+                    "lm_head=%llu logits_size=%zu\n",
+                    (unsigned long long)
+                        st2.conditioning_head_executions,
+                    (unsigned long long) st2.lm_head_passes,
+                    lg2.size());
+        if (st2.conditioning_head_executions != 0) fails++;
+        if (st2.lm_head_passes != 0) fails++;
+        if (!lg2.empty()) fails++;
         graph.set_fast_kernels(false);
     }
 

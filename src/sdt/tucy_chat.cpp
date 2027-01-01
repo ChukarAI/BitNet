@@ -66,6 +66,7 @@ struct Options {
     int64_t loops = 0;  // 0 = from phone_config.json
     int threads = 2;
     int prefill_threads = 0;  // 0 = same as threads
+    int prefill_tile = 0;  // 0 = row-outer (default), 4/8/16 cap
     int max_new = 512;
     double temperature = 0.0;  // package default: greedy
     double top_p = 1.0;
@@ -492,6 +493,9 @@ void usage(const char * argv0) {
         "  --threads N        quant worker threads (default 2)\n"
         "  --prefill-threads N  workers for prefill chunks only\n"
         "                     (default: same as --threads)\n"
+        "  --prefill-tile N   prefill tile cap 0/4/8/16 (default 0:\n"
+        "                     row-outer; tile is opt-in for A/B,\n"
+        "                     phone tile speed unmeasured)\n"
         "  --max-new N        max generated tokens per turn (default 512)\n"
         "  --temp T           temperature, 0 = greedy (default 0)\n"
         "  --top-p P --top-k K --rep-penalty R --seed S\n"
@@ -529,6 +533,17 @@ int main(int argc, char ** argv) {
         else if (a == "--loops") opt.loops = (int64_t) num("--loops");
         else if (a == "--threads") opt.threads = (int) num("--threads");
         else if (a == "--prefill-threads") opt.prefill_threads = (int) num("--prefill-threads");
+        else if (a == "--prefill-tile") {
+            double v = num("--prefill-tile");
+            if (v != (double) (int) v ||
+                (v != 0 && v != 4 && v != 8 && v != 16)) {
+                std::fprintf(stderr,
+                             "--prefill-tile must be 0, 4, 8 or 16\n");
+                usage(argv[0]);
+                return 2;
+            }
+            opt.prefill_tile = (int) v;
+        }
         else if (a == "--max-new") opt.max_new = (int) num("--max-new");
         else if (a == "--temp") opt.temperature = num("--temp");
         else if (a == "--top-p") opt.top_p = num("--top-p");
@@ -557,6 +572,8 @@ int main(int argc, char ** argv) {
     }
     if (opt.threads < 1 || opt.threads > 8 ||
         opt.prefill_threads < 0 || opt.prefill_threads > 16 ||
+        (opt.prefill_tile != 0 && opt.prefill_tile != 4 &&
+         opt.prefill_tile != 8 && opt.prefill_tile != 16) ||
         opt.max_new < 1 ||
         opt.max_new > 8192 || opt.temperature < 0 || opt.top_p <= 0 ||
         opt.top_p > 1 || opt.top_k < 0 || opt.rep_penalty <= 0 ||
@@ -595,6 +612,7 @@ int main(int argc, char ** argv) {
     }
 
     tucy::set_quant_threads(opt.threads);
+    tucy::set_prefill_tile(opt.prefill_tile);
     bool pinned = opt.threads == 2 && pin_big_cores();
 
     try {
@@ -617,9 +635,9 @@ int main(int argc, char ** argv) {
         auto t1 = Clock::now();
         std::fprintf(stderr,
                      "[tucy-chat] loaded in %.1fs, loops=%lld threads=%d%s "
-                     "resident=%llu bytes\n",
+                     "prefill_tile=%d resident=%llu bytes\n",
                      secs(t0, t1), (long long) opt.loops, opt.threads,
-                     pinned ? " pinned=6,7" : "",
+                     pinned ? " pinned=6,7" : "", opt.prefill_tile,
                      (unsigned long long) model.resident_bytes);
 
         if (opt.jsonl) {

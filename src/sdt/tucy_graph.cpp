@@ -5,6 +5,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <cmath>
 #include <cstdlib>
@@ -27,6 +28,23 @@
 namespace tucy {
 namespace {
 std::atomic<int> g_quant_threads{0};
+// Prefill tile cap; default 0 (row-outer) on every
+// architecture. See set_prefill_tile in tucy_graph.h for why
+// the tile is opt-in only.
+std::atomic<int> g_prefill_tile{0};
+// Process-wide tile decomposition counts, indexed by tile
+// token count. quant_linear is a free function, so the counts
+// live here and each Graph reports a delta against its own
+// baseline (documented in GraphStats).
+std::atomic<uint64_t> g_prefill_tiles[17] = {};
+
+std::array<uint64_t, 17> prefill_tiles_snapshot() {
+    std::array<uint64_t, 17> out{};
+    for (int i = 0; i < 17; i++)
+        out[(size_t) i] =
+            g_prefill_tiles[i].load(std::memory_order_relaxed);
+    return out;
+}
 }  // namespace
 
 void set_quant_threads(int threads) {
@@ -39,6 +57,14 @@ int quant_threads() {
     n = env ? std::atoi(env) : 1;
     return std::max(1, std::min(n, 16));
 }
+
+void set_prefill_tile(int tile) {
+    // Clamp down to the largest allowed cap not above the
+    // request, so the cap is never exceeded.
+    int cap = tile >= 16 ? 16 : tile >= 8 ? 8 : tile >= 4 ? 4 : 0;
+    g_prefill_tile.store(cap);
+}
+int prefill_tile() { return g_prefill_tile.load(); }
 
 namespace {
 
@@ -534,6 +560,327 @@ void exp_inplace(float * v, int64_t n) {
     for (; i < n; i++) v[i] = std::exp(v[i]);
 }
 
+// Both fp16 group params (scale/min or a1/a2) in one hardware
+// conversion where available; exact same values as two
+// fp16_to_f32 calls. The 4-byte load matters: the params are
+// the last 4 bytes of the block and the final block can end
+// the resident buffer (an 8-byte load overreads it).
+void read_gp2(const uint8_t * blk, int off, float & p0, float & p1) {
+#ifdef TUCY_NEON_DOT
+    uint32_t bits;
+    std::memcpy(&bits, blk + off, 4);
+    float32x4_t f = vcvt_f32_f16(
+        vreinterpret_f16_u16(vcreate_u16(bits)));
+    p0 = vgetq_lane_f32(f, 0);
+    p1 = vgetq_lane_f32(f, 1);
+#elif defined(__AVX2__) && defined(__F16C__)
+    uint32_t bits;
+    std::memcpy(&bits, blk + off, 4);
+    __m128 f = _mm_cvtph_ps(_mm_cvtsi32_si128((int32_t) bits));
+    p0 = _mm_cvtss_f32(f);
+    p1 = _mm_cvtss_f32(_mm_shuffle_ps(f, f, 1));
+#else
+    uint16_t h0, h1;
+    std::memcpy(&h0, blk + off, 2);
+    std::memcpy(&h1, blk + off + 2, 2);
+    p0 = fp16_to_f32(h0);
+    p1 = fp16_to_f32(h1);
+#endif
+}
+
+// ---- Prefill tile microkernel ----------------------------------
+// Multi-token tile form of quant_linear (opt-in, cap via
+// set_prefill_tile; default 0 keeps the row-outer form below).
+// One instantiation computes ROWS output rows for TOKENS tokens:
+// 4x8 main, 4x4 short/remainder, 2x16 test form, 4x2 / 4x1
+// remainder, and 2-row / 1-row forms for leftover output rows.
+// seq is decomposed greedily into 16/8/4/2/1 tiles under the
+// cap, with no padding tokens anywhere.
+//
+// Loop order is group, then 32-wide chunk, then token, then
+// row: the weight codes of one chunk are decoded once per tile
+// and applied to every token in the tile, and each token's
+// activation chunk is loaded once and shared by all ROWS rows.
+// Activations are the existing int16 per-32 quantization with a
+// separate scale per token, quantized once per matmul before
+// dispatch; integer dots are exact. Accumulators are fp32
+// acc[ROWS][TOKENS]; the epilogue is the same formula as the
+// row-outer path (N9: dy * (a1*dot1 + a2*dot2) per chunk plus
+// beta*sum(x) and bias at init; I4/I8: dy * (scale*dot +
+// min*sum(q)) per chunk plus bias), only the accumulation
+// order and width (fp32 here, double there) differ, which the
+// fixture test bounds against cap=0 and against dequantize.
+// seq == 1 never reaches this kernel.
+struct TileCtx {
+    const uint8_t * r;
+    const uint8_t * beta_base;  // N9 fp16 beta per row, else null
+    const float * dy;           // [seq][nchunk] activation scales
+    const int32_t * sumq;       // [seq][nchunk]
+    const double * sumx;        // [seq]
+    const int8_t * qa;          // NEON split activations [seq][in]
+    const int8_t * qb;
+    const int16_t * q;          // AVX2/scalar activations [seq][in]
+    const float * bias;         // [out] or nullptr
+    float * y;                  // [seq][out]
+    int64_t in, out, nchunk, groups_per_row;
+};
+
+alignas(16) const int8_t kT1Tab[16] =
+    {-1,-1,-1,0,0,0,1,1,1,0,0,0,0,0,0,0};
+alignas(16) const int8_t kT2Tab[16] =
+    {-1,0,1,-1,0,1,-1,0,1,0,0,0,0,0,0,0};
+
+template <Kind KIND, int ROWS, int TOKENS>
+void tile_kernel(const TileCtx & ctx, int64_t o, int64_t s0) {
+    constexpr int64_t stride = KIND == Kind::I8 ? 132 : 68;
+    constexpr int poff = KIND == Kind::I8 ? 128 : 64;
+    float acc[ROWS][TOKENS];
+    float beta[ROWS] = {};
+    if constexpr (KIND == Kind::N9) {
+        for (int r = 0; r < ROWS; r++) {
+            uint16_t bh;
+            std::memcpy(&bh, ctx.beta_base + (uint64_t) (o + r) * 2, 2);
+            beta[r] = fp16_to_f32(bh);
+        }
+    }
+    for (int r = 0; r < ROWS; r++)
+        for (int t = 0; t < TOKENS; t++)
+            acc[r][t] = (float) ((ctx.bias ? ctx.bias[o + r] : 0.0f)
+                                 + (double) beta[r]
+                                       * ctx.sumx[s0 + t]);
+    float p0[ROWS] = {}, p1[ROWS] = {};
+#ifdef TUCY_NEON_DOT
+    const int8x16_t vt1 = vld1q_s8(kT1Tab);
+    const int8x16_t vt2 = vld1q_s8(kT2Tab);
+    const uint8x16_t vmask = vdupq_n_u8(0xF);
+    const int8x16_t veight = vdupq_n_s8(8);
+#elif defined(__AVX2__)
+    const __m128i avt1 = _mm_load_si128((const __m128i *) kT1Tab);
+    const __m128i avt2 = _mm_load_si128((const __m128i *) kT2Tab);
+    const __m128i avmask = _mm_set1_epi8(0xF);
+    const __m128i aveight = _mm_set1_epi8(8);
+#endif
+    for (int64_t g = 0; g < ctx.groups_per_row; g++) {
+        const uint8_t * blk[ROWS];
+        for (int r = 0; r < ROWS; r++) {
+            blk[r] = ctx.r + ((uint64_t) (o + r) * ctx.groups_per_row
+                              + (uint64_t) g) * (uint64_t) stride;
+            __builtin_prefetch(blk[r] + stride * 8, 0, 0);
+        }
+        for (int c = 0; c < 4; c++) {
+            int64_t chunk = g * 4 + c;
+            if (c == 0)
+                for (int r = 0; r < ROWS; r++)
+                    read_gp2(blk[r], poff, p0[r], p1[r]);
+            // Decode this 32-wide weight chunk once for the tile.
+#ifdef TUCY_NEON_DOT
+            int8x16_t ca[ROWS][2], cb[ROWS][2];
+            for (int r = 0; r < ROWS; r++) {
+                if constexpr (KIND == Kind::N9) {
+                    uint8x16_t b = vld1q_u8(blk[r] + c * 16);
+                    uint8x16_t lo = vandq_u8(b, vmask);
+                    uint8x16_t hi = vshrq_n_u8(b, 4);
+                    ca[r][0] = vqtbl1q_s8(vt1, lo);
+                    cb[r][0] = vqtbl1q_s8(vt2, lo);
+                    ca[r][1] = vqtbl1q_s8(vt1, hi);
+                    cb[r][1] = vqtbl1q_s8(vt2, hi);
+                } else if constexpr (KIND == Kind::I4) {
+                    uint8x16_t b = vld1q_u8(blk[r] + c * 16);
+                    ca[r][0] = vsubq_s8(vreinterpretq_s8_u8(
+                                            vandq_u8(b, vmask)),
+                                        veight);
+                    ca[r][1] = vsubq_s8(vreinterpretq_s8_u8(
+                                            vshrq_n_u8(b, 4)),
+                                        veight);
+                    cb[r][0] = cb[r][1] = ca[r][0];
+                } else {
+                    ca[r][0] = vld1q_s8((const int8_t *) blk[r]
+                                        + c * 32);
+                    ca[r][1] = vld1q_s8((const int8_t *) blk[r]
+                                        + c * 32 + 16);
+                    cb[r][0] = cb[r][1] = ca[r][0];
+                }
+            }
+            for (int t = 0; t < TOKENS; t++) {
+                // Activation chunk loaded once, shared by rows.
+                const int8_t * qar = ctx.qa + (s0 + t) * ctx.in
+                                   + chunk * 32;
+                const int8_t * qbr = ctx.qb + (s0 + t) * ctx.in
+                                   + chunk * 32;
+                int8x16_t qa0 = vld1q_s8(qar);
+                int8x16_t qa1 = vld1q_s8(qar + 16);
+                int8x16_t qb0 = vld1q_s8(qbr);
+                int8x16_t qb1 = vld1q_s8(qbr + 16);
+                float d = ctx.dy[(s0 + t) * ctx.nchunk + chunk];
+                auto dot32 = [&](int8x16_t c0, int8x16_t c1) {
+                    int32x4_t da = vdotq_s32(
+                        vdotq_s32(vdupq_n_s32(0), c0, qa0), c1, qa1);
+                    int32x4_t db = vdotq_s32(
+                        vdotq_s32(vdupq_n_s32(0), c0, qb0), c1, qb1);
+                    return vaddvq_s32(vmlaq_n_s32(db, da, 256));
+                };
+                for (int r = 0; r < ROWS; r++) {
+                    int32_t da = dot32(ca[r][0], ca[r][1]);
+                    if constexpr (KIND == Kind::N9) {
+                        int32_t db = dot32(cb[r][0], cb[r][1]);
+                        acc[r][t] += d * (p0[r] * (float) da
+                                          + p1[r] * (float) db);
+                    } else {
+                        acc[r][t] += d * (p0[r] * (float) da
+                            + p1[r] * (float) ctx.sumq[
+                                (s0 + t) * ctx.nchunk + chunk]);
+                    }
+                }
+            }
+#elif defined(__AVX2__)
+            __m256i ca[ROWS], cb[ROWS];
+            for (int r = 0; r < ROWS; r++) {
+                if constexpr (KIND == Kind::N9) {
+                    __m128i b = _mm_loadu_si128(
+                        (const __m128i *) (blk[r] + c * 16));
+                    __m128i lo = _mm_and_si128(b, avmask);
+                    __m128i hi = _mm_and_si128(
+                        _mm_srli_epi16(b, 4), avmask);
+                    ca[r] = _mm256_set_m128i(
+                        _mm_shuffle_epi8(avt1, hi),
+                        _mm_shuffle_epi8(avt1, lo));
+                    cb[r] = _mm256_set_m128i(
+                        _mm_shuffle_epi8(avt2, hi),
+                        _mm_shuffle_epi8(avt2, lo));
+                } else if constexpr (KIND == Kind::I4) {
+                    __m128i b = _mm_loadu_si128(
+                        (const __m128i *) (blk[r] + c * 16));
+                    __m128i lo = _mm_sub_epi8(
+                        _mm_and_si128(b, avmask), aveight);
+                    __m128i hi = _mm_sub_epi8(
+                        _mm_and_si128(_mm_srli_epi16(b, 4), avmask),
+                        aveight);
+                    ca[r] = _mm256_set_m128i(hi, lo);
+                    cb[r] = ca[r];
+                } else {
+                    ca[r] = _mm256_loadu_si256(
+                        (const __m256i *) (blk[r] + c * 32));
+                    cb[r] = ca[r];
+                }
+            }
+            for (int t = 0; t < TOKENS; t++) {
+                const int16_t * qr = ctx.q + (s0 + t) * ctx.in
+                                   + chunk * 32;
+                __m256i qlo = _mm256_loadu_si256(
+                    (const __m256i *) qr);
+                __m256i qhi = _mm256_loadu_si256(
+                    (const __m256i *) (qr + 16));
+                float d = ctx.dy[(s0 + t) * ctx.nchunk + chunk];
+                auto dot32 = [&](__m256i code) {
+                    __m256i lo = _mm256_madd_epi16(
+                        _mm256_cvtepi8_epi16(
+                            _mm256_castsi256_si128(code)), qlo);
+                    __m256i hi = _mm256_madd_epi16(
+                        _mm256_cvtepi8_epi16(
+                            _mm256_extracti128_si256(code, 1)), qhi);
+                    __m256i v = _mm256_add_epi32(lo, hi);
+                    __m128i s128 = _mm_add_epi32(
+                        _mm256_castsi256_si128(v),
+                        _mm256_extracti128_si256(v, 1));
+                    s128 = _mm_hadd_epi32(s128, s128);
+                    s128 = _mm_hadd_epi32(s128, s128);
+                    return _mm_cvtsi128_si32(s128);
+                };
+                for (int r = 0; r < ROWS; r++) {
+                    int32_t da = dot32(ca[r]);
+                    if constexpr (KIND == Kind::N9) {
+                        int32_t db = dot32(cb[r]);
+                        acc[r][t] += d * (p0[r] * (float) da
+                                          + p1[r] * (float) db);
+                    } else {
+                        acc[r][t] += d * (p0[r] * (float) da
+                            + p1[r] * (float) ctx.sumq[
+                                (s0 + t) * ctx.nchunk + chunk]);
+                    }
+                }
+            }
+#else
+            int8_t ca[ROWS][32], cb[ROWS][32];
+            for (int r = 0; r < ROWS; r++) {
+                if constexpr (KIND == Kind::N9) {
+                    for (int i = 0; i < 16; i++) {
+                        uint8_t b = blk[r][c * 16 + i];
+                        ca[r][i]      = kT1Tab[b & 0xF];
+                        cb[r][i]      = kT2Tab[b & 0xF];
+                        ca[r][16 + i] = kT1Tab[b >> 4];
+                        cb[r][16 + i] = kT2Tab[b >> 4];
+                    }
+                } else if constexpr (KIND == Kind::I4) {
+                    for (int i = 0; i < 16; i++) {
+                        uint8_t b = blk[r][c * 16 + i];
+                        ca[r][i]      = (int8_t) ((b & 0xF) - 8);
+                        ca[r][16 + i] = (int8_t) ((b >> 4) - 8);
+                    }
+                } else {
+                    std::memcpy(ca[r], blk[r] + c * 32, 32);
+                }
+            }
+            for (int t = 0; t < TOKENS; t++) {
+                const int16_t * qr = ctx.q + (s0 + t) * ctx.in
+                                   + chunk * 32;
+                float d = ctx.dy[(s0 + t) * ctx.nchunk + chunk];
+                for (int r = 0; r < ROWS; r++) {
+                    int32_t da = 0;
+                    for (int i = 0; i < 32; i++)
+                        da += (int32_t) ca[r][i] * qr[i];
+                    if constexpr (KIND == Kind::N9) {
+                        int32_t db = 0;
+                        for (int i = 0; i < 32; i++)
+                            db += (int32_t) cb[r][i] * qr[i];
+                        acc[r][t] += d * (p0[r] * (float) da
+                                          + p1[r] * (float) db);
+                    } else {
+                        acc[r][t] += d * (p0[r] * (float) da
+                            + p1[r] * (float) ctx.sumq[
+                                (s0 + t) * ctx.nchunk + chunk]);
+                    }
+                }
+            }
+#endif
+        }
+    }
+    for (int r = 0; r < ROWS; r++)
+        for (int t = 0; t < TOKENS; t++)
+            ctx.y[(s0 + t) * ctx.out + o + r] = acc[r][t];
+}
+
+// All output rows in [o_begin, o_end) for one token tile:
+// main form (4 rows, or 2 rows for the 16-token test tile),
+// then leftover rows in the 2-row and 1-row forms.
+template <Kind KIND, int TOKENS>
+void tile_rows(const TileCtx & ctx, int64_t o_begin, int64_t o_end,
+               int64_t s0) {
+    constexpr int main_rows = TOKENS == 16 ? 2 : 4;
+    int64_t o = o_begin;
+    for (; o + main_rows <= o_end; o += main_rows)
+        tile_kernel<KIND, main_rows, TOKENS>(ctx, o, s0);
+    for (; o + 2 <= o_end; o += 2)
+        tile_kernel<KIND, 2, TOKENS>(ctx, o, s0);
+    if (o < o_end)
+        tile_kernel<KIND, 1, TOKENS>(ctx, o, s0);
+}
+
+template <Kind KIND>
+void tile_dispatch(
+        const TileCtx & ctx, int64_t o_begin, int64_t o_end,
+        const std::vector<std::pair<int64_t, int>> & tiles) {
+    for (const auto & tile : tiles) {
+        int64_t s0 = tile.first;
+        switch (tile.second) {
+            case 16: tile_rows<KIND, 16>(ctx, o_begin, o_end, s0); break;
+            case 8:  tile_rows<KIND, 8>(ctx, o_begin, o_end, s0); break;
+            case 4:  tile_rows<KIND, 4>(ctx, o_begin, o_end, s0); break;
+            case 2:  tile_rows<KIND, 2>(ctx, o_begin, o_end, s0); break;
+            default: tile_rows<KIND, 1>(ctx, o_begin, o_end, s0); break;
+        }
+    }
+}
+
 }  // namespace
 
 template <ActXform XF>
@@ -801,29 +1148,10 @@ static std::vector<float> quant_linear_xform(
         std::memcpy(&h, blk + off, 2);
         return fp16_to_f32(h);
     };
-    // Both fp16 group params (scale/min or a1/a2) in one hardware
-    // conversion where available; exact same values as gp().
+    // Both fp16 group params in one hardware conversion where
+    // available (read_gp2 above); exact same values as gp().
     auto gp2 = [&](const uint8_t * blk, int off, float & p0, float & p1) {
-#ifdef TUCY_NEON_DOT
-        uint32_t bits;
-        std::memcpy(&bits, blk + off, 4);
-        float32x4_t f = vcvt_f32_f16(
-            vreinterpret_f16_u16(vcreate_u16(bits)));
-        p0 = vgetq_lane_f32(f, 0);
-        p1 = vgetq_lane_f32(f, 1);
-#elif defined(__AVX2__) && defined(__F16C__)
-        // 4-byte load only: the group params are the last 4 bytes
-        // of the block, and the final I8 block ends the resident
-        // buffer (an 8-byte load overreads it; ASAN-caught).
-        uint32_t bits;
-        std::memcpy(&bits, blk + off, 4);
-        __m128 f = _mm_cvtph_ps(_mm_cvtsi32_si128((int32_t) bits));
-        p0 = _mm_cvtss_f32(f);
-        p1 = _mm_cvtss_f32(_mm_shuffle_ps(f, f, 1));
-#else
-        p0 = gp(blk, off);
-        p1 = gp(blk, off + 2);
-#endif
+        read_gp2(blk, off, p0, p1);
     };
 #ifdef TUCY_NEON_DOT
     static const int8_t t1_tab[16] =
@@ -1277,15 +1605,79 @@ static std::vector<float> quant_linear_xform(
             decode_rows(std::integral_constant<int, 1>{}, o);
     };
 #endif
+    // Prefill tile path (opt-in via set_prefill_tile, default
+    // 0 = row-outer below). Greedy decomposition of seq into
+    // 16/8/4/2/1 tiles under the cap, no padding; the
+    // decomposition is counted once per call here, before row
+    // dispatch. Activations were quantized once above and are
+    // shared by every tile and row block of this matmul.
+    const int tile_cap = seq >= 2 ? prefill_tile() : 0;
+    std::vector<std::pair<int64_t, int>> tiles;
+    if (tile_cap > 0) {
+        int64_t s0 = 0, rem = seq;
+        while (rem > 0) {
+            int size = 1;
+            for (int cand : {16, 8, 4, 2, 1})
+                if (cand <= tile_cap && cand <= rem) {
+                    size = cand;
+                    break;
+                }
+            tiles.emplace_back(s0, size);
+            s0 += size;
+            rem -= size;
+        }
+        for (const auto & tile : tiles)
+            g_prefill_tiles[tile.second].fetch_add(
+                1, std::memory_order_relaxed);
+    }
+    TileCtx tile_ctx;
+    tile_ctx.r = r;
+    tile_ctx.beta_base = t.kind == Kind::N9
+        ? r + (t.n_codes / 128) * 68 : nullptr;
+    tile_ctx.dy = dy.data();
+    tile_ctx.sumq = sumq.data();
+    tile_ctx.sumx = sumx.data();
+#ifdef TUCY_NEON_DOT
+    tile_ctx.qa = qa.data();
+    tile_ctx.qb = qb.data();
+    tile_ctx.q = nullptr;
+#else
+    tile_ctx.qa = nullptr;
+    tile_ctx.qb = nullptr;
+    tile_ctx.q = q.data();
+#endif
+    tile_ctx.bias = bias ? bias->data() : nullptr;
+    tile_ctx.y = y.data();
+    tile_ctx.in = in;
+    tile_ctx.out = out;
+    tile_ctx.nchunk = nchunk;
+    tile_ctx.groups_per_row = groups_per_row;
+    auto run_tile_range = [&](int64_t o_begin, int64_t o_end) {
+        switch (t.kind) {
+            case Kind::N9:
+                tile_dispatch<Kind::N9>(tile_ctx, o_begin, o_end,
+                                        tiles);
+                break;
+            case Kind::I4:
+                tile_dispatch<Kind::I4>(tile_ctx, o_begin, o_end,
+                                        tiles);
+                break;
+            default:
+                tile_dispatch<Kind::I8>(tile_ctx, o_begin, o_end,
+                                        tiles);
+                break;
+        }
+    };
     auto run_range = [&](int64_t o_begin, int64_t o_end) {
+        if (tile_cap > 0) { run_tile_range(o_begin, o_end); return; }
 #if defined(TUCY_NEON_DOT) || defined(__AVX2__)
         if (seq == 1) { run_decode1(o_begin, o_end); return; }
 #endif
-        // Prefill keeps the row-outer decode-once form: a tiled
-        // 1-row x 8-token kernel and a 2-row x 2/4-token kernel
-        // were both measured slower on x86 (interleaved A/B,
-        // ratios 0.55-0.85 at seq=32) because code decode and
-        // weight-block re-reads repeat per tile. The prefill
+        // Prefill default (tile cap 0) keeps the row-outer
+        // decode-once form: earlier tiled kernels were measured
+        // slower or level on x86 (real shapes, seq 4..32, load
+        // ~13) and phone tile speed is UNMEASURED, so the tile
+        // above is opt-in for a phone A/B only. The prefill
         // bottleneck is the serial graph stages around the
         // matmul, parallelized in run_layer/forward, plus the
         // activation quantization above.
@@ -1570,6 +1962,21 @@ Graph::Graph(const Model & model, Config cfg) : model_(model), cfg_(cfg) {
     if ((int64_t) cfg_.layer_types.size() != cfg_.n_layers())
         fail("layer_types size != n_layers");
     for (auto & t : model_.tensors) by_name_[t.name] = &t;
+    tile_baseline_ = prefill_tiles_snapshot();
+}
+
+GraphStats Graph::stats() const {
+    GraphStats out = stats_;
+    std::array<uint64_t, 17> now = prefill_tiles_snapshot();
+    for (int i = 0; i < 17; i++)
+        out.prefill_tiles[(size_t) i] =
+            now[(size_t) i] - tile_baseline_[(size_t) i];
+    return out;
+}
+
+void Graph::reset_stats() const {
+    stats_ = GraphStats{};
+    tile_baseline_ = prefill_tiles_snapshot();
 }
 
 const std::vector<float> & Graph::w(const std::string & name) const {
@@ -1595,6 +2002,7 @@ std::vector<float> Graph::lin(const std::string & wname,
                               const std::vector<float> * col_mul) const {
     auto it = by_name_.find(wname);
     if (it == by_name_.end()) fail("missing tensor " + wname);
+    if (wname == "lm_head.weight") stats_.lm_head_passes++;
     const Tensor & t = *it->second;
     std::vector<float> bias_copy;
     const std::vector<float> * bp = nullptr;
@@ -1708,6 +2116,10 @@ void Graph::cond_vectors(int64_t layer, int64_t loops, int64_t loop_idx,
         branch_gate = &cit->second[3];
         return;
     }
+    // Non-precomputed path: four conditioning heads execute
+    // for this visit (gamma/beta/gate/adapter_gate). The
+    // precomputed path above returns without counting, so a
+    // prefill after precompute_conditioning() counts zero.
     std::string pre = layer_prefix(layer) + "loop_conditioning.";
     auto head = [&](const char * name, int64_t out) {
         stats_.conditioning_head_executions++;
@@ -1943,9 +2355,16 @@ std::vector<float> Graph::run_layer(int64_t layer,
         // the start of prefill, while every head sums over all
         // tokens. Serial attention scaled with seq in prefill
         // while the projections around it were parallel.
+        // Online softmax over 64-position blocks: running max
+        // and sum, output rescaled whenever the max grows, so
+        // no full score row is ever materialized (the old form
+        // built scores[past + seq] per head). Causal bound
+        // npos = past + s + 1, GQA kv_head mapping and the
+        // dequant-once K/V above are unchanged; only the
+        // softmax accumulation order differs, at float
+        // rounding level.
         auto attn_heads = [&](int64_t h0, int64_t h1) {
-            thread_local std::vector<float> scores, kvec, vvec;
-            scores.resize((size_t) past + seq);
+            thread_local std::vector<float> kvec, vvec;
             kvec.resize((size_t) hd);
             vvec.resize((size_t) hd);
             for (int64_t head = h0; head < h1; head++)
@@ -1953,37 +2372,57 @@ std::vector<float> Graph::run_layer(int64_t layer,
                 int64_t kv_head = head / (qh / kvh);
                 const float * qv = &q[((size_t) s * qh + head) * hd];
                 int64_t npos = past + s + 1;
-                for (int64_t p = 0; p < npos; p++) {
-                    const float * kp;
-                    if (p < past && dequant_once)
-                        kp = &k_all[((size_t) p * kvh + kv_head) * hd];
-                    else if (p < past) {
-                        kv.read_k(p, kv_head, kvec.data());
-                        kp = kvec.data();
-                    } else
-                        kp = &k[((size_t) (p - past) * kvh + kv_head) * hd];
-                    scores[(size_t) p] = dot_f32(qv, kp, hd) * scale;
-                }
-                float mx = *std::max_element(scores.begin(),
-                                             scores.begin() + npos);
-                for (int64_t p = 0; p < npos; p++) scores[(size_t) p] -= mx;
-                exp_inplace(scores.data(), npos);
-                float sum = 0;
-                for (int64_t p = 0; p < npos; p++) sum += scores[(size_t) p];
-                float inv_sum = 1.0f / sum;
                 float * out = &att[((size_t) s * qh + head) * hd];
-                for (int64_t p = 0; p < npos; p++) {
-                    const float * vp;
-                    if (p < past && dequant_once)
-                        vp = &v_all[((size_t) p * kvh + kv_head) * hd];
-                    else if (p < past) {
-                        kv.read_v(p, kv_head, vvec.data());
-                        vp = vvec.data();
-                    } else
-                        vp = &v[((size_t) (p - past) * kvh + kv_head) * hd];
-                    float wt = scores[(size_t) p] * inv_sum;
-                    for (int64_t d = 0; d < hd; d++) out[d] += wt * vp[d];
+                float mx = -std::numeric_limits<float>::infinity();
+                float sum = 0;
+                float scores[64];
+                for (int64_t b = 0; b < npos; b += 64) {
+                    int64_t bend = std::min(b + 64, npos);
+                    float bmax = -std::numeric_limits<float>::infinity();
+                    for (int64_t p = b; p < bend; p++) {
+                        const float * kp;
+                        if (p < past && dequant_once)
+                            kp = &k_all[((size_t) p * kvh + kv_head) * hd];
+                        else if (p < past) {
+                            kv.read_k(p, kv_head, kvec.data());
+                            kp = kvec.data();
+                        } else
+                            kp = &k[((size_t) (p - past) * kvh
+                                     + kv_head) * hd];
+                        float sc = dot_f32(qv, kp, hd) * scale;
+                        scores[p - b] = sc;
+                        bmax = std::max(bmax, sc);
+                    }
+                    if (bmax > mx) {
+                        if (sum > 0) {
+                            float rescale = std::exp(mx - bmax);
+                            sum *= rescale;
+                            for (int64_t d = 0; d < hd; d++)
+                                out[d] *= rescale;
+                        }
+                        mx = bmax;
+                    }
+                    for (int64_t p = b; p < bend; p++)
+                        scores[p - b] -= mx;
+                    exp_inplace(scores, bend - b);
+                    for (int64_t p = b; p < bend; p++) {
+                        const float * vp;
+                        if (p < past && dequant_once)
+                            vp = &v_all[((size_t) p * kvh + kv_head) * hd];
+                        else if (p < past) {
+                            kv.read_v(p, kv_head, vvec.data());
+                            vp = vvec.data();
+                        } else
+                            vp = &v[((size_t) (p - past) * kvh
+                                     + kv_head) * hd];
+                        float wt = scores[p - b];
+                        sum += wt;
+                        for (int64_t d = 0; d < hd; d++)
+                            out[d] += wt * vp[d];
+                    }
                 }
+                float inv_sum = 1.0f / sum;
+                for (int64_t d = 0; d < hd; d++) out[d] *= inv_sum;
               }
         };
         if (seq * qh >= 48)

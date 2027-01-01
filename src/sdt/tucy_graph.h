@@ -144,32 +144,66 @@ enum class ActXform { None, Relu2, ColMul };
 void set_quant_threads(int threads);
 int quant_threads();
 
+// Multi-token prefill tile cap for quant_linear (seq >= 2,
+// in % 128 == 0). 0 = the previous row-outer form (each weight
+// block decoded once, applied token by token inside the row).
+// 4/8/16 = tile cap: seq is split greedily into tiles of
+// 16/8/4/2/1 tokens under the cap (no padding) and each tile
+// runs a ROWS x TOKENS microkernel (4x8 main, 4x4 short, 2x16
+// test form, 4x2 / 4x1 remainder; leftover output rows use the
+// 2-row and 1-row forms) that decodes each 32-wide weight chunk
+// once per tile and applies it to every token in the tile, with
+// activation loads shared between rows. Values outside
+// {0, 4, 8, 16} are clamped down to the largest allowed cap not
+// above the request (negative and 1..3 become 0, 5..7 become 4,
+// 9..15 become 8, 16 and above become 16), so the cap is never
+// exceeded. seq == 1 never tiles; decode is untouched.
+//
+// Default is 0 on every architecture. The previous x86 bench
+// (real shapes, seq 4..32, load ~13) measured the tile slower
+// than or level with row-outer, and phone tile speed is
+// UNMEASURED, so the tile is opt-in for a phone A/B
+// (tucy_chat --prefill-tile). No phone speed is claimed.
+void set_prefill_tile(int tile);
+int prefill_tile();
+
+// Execution counters for profiling exactness of the prefill
+// path (design doc: conditioning heads must not re-run in
+// prefill, lm_head must run exactly once per prompt).
+struct GraphStats {
+    // gamma/beta/gate/adapter_gate head executions on the
+    // non-precomputed path: 4 per conditioned layer visit.
+    // Zero in forward() once conditioning is precomputed
+    // (precompute_conditioning itself counts its head runs).
+    uint64_t conditioning_head_executions = 0;
+    // lin() calls on lm_head.weight. forward(logits=1) is 1,
+    // forward(logits=2) is 0, forward(logits=0) is 1.
+    uint64_t lm_head_passes = 0;
+    uint64_t conditioning_precomputed_hits = 0;
+    uint64_t conditioner_executions = 0;
+    uint64_t seam_head_executions = 0;
+    // lm_head output rows computed: logits=1 adds 1, logits=2
+    // adds 0, logits=0 adds seq.
+    uint64_t lm_head_rows = 0;
+    // Tile decomposition of each quant_linear call on the tile
+    // path (seq >= 2, cap > 0), counted once per call before
+    // row dispatch, indexed by tile token count (only 1, 2, 4,
+    // 8, 16 are ever nonzero). quant_linear is a free function,
+    // so these are counted in process-wide atomics and each
+    // Graph reports the delta since its construction or its
+    // last reset_stats(); tiles run by other callers in between
+    // are included in that delta.
+    std::array<uint64_t, 17> prefill_tiles{};
+};
+
 std::vector<float> quant_linear(const Tensor & t,
                                 const std::vector<float> & x, int64_t seq,
                                 int64_t in, int64_t out,
                                 const std::vector<float> * bias);
 
-// Execution counters for speed audits. conditioning_head_executions
-// counts gamma/beta/gate/adapter_gate linear calls on the computed
-// path; after precompute_conditioning() + drop_conditioning_heads()
-// it must stay 0 across decode (the 154,468,784 B/token loop2
-// saving is then already taken and must not be counted again).
-// lm_head_rows counts lm_head output rows computed: prefill with
-// logits=1 adds 1, logits=2 adds 0, logits=0 adds seq.
-struct GraphStats {
-    uint64_t conditioning_head_executions = 0;
-    uint64_t conditioning_precomputed_hits = 0;
-    uint64_t conditioner_executions = 0;
-    uint64_t seam_head_executions = 0;
-    uint64_t lm_head_rows = 0;
-};
-
 class Graph {
   public:
     Graph(const Model & model, Config cfg);
-
-    GraphStats stats() const { return stats_; }
-    void reset_stats() { stats_ = GraphStats{}; }
 
     // Fast quantized kernels on (default) or reference dequantize.
     void set_fast_kernels(bool on) { fast_ = on; }
@@ -207,11 +241,19 @@ class Graph {
     std::vector<float> forward(const std::vector<int64_t> & tokens,
                                Cache & cache, int logits = 0) const;
 
+    // Counters (see GraphStats). stats_ is mutable because
+    // forward()/lin()/cond_vectors() are const; the tile counts
+    // come from process-wide atomics minus this graph's
+    // baseline, captured at construction and at reset_stats().
+    GraphStats stats() const;
+    void reset_stats() const;
+
   private:
+    mutable GraphStats stats_;
+    mutable std::array<uint64_t, 17> tile_baseline_{};
     const Model & model_;
     Config cfg_;
     bool fast_ = true;
-    mutable GraphStats stats_;
     std::map<std::string, const Tensor *> by_name_;
     // (layer, loops, loop index) -> fp16 [scale, shift, adapter_gate,
     // branch_gate] concatenated: hidden*3 + adapter_rank values.
