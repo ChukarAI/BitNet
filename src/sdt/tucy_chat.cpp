@@ -65,6 +65,7 @@ struct Options {
     bool jsonl = false;
     int64_t loops = 0;  // 0 = from phone_config.json
     int threads = 2;
+    int prefill_threads = 0;  // 0 = same as threads
     int max_new = 512;
     double temperature = 0.0;  // package default: greedy
     double top_p = 1.0;
@@ -117,6 +118,72 @@ bool pin_big_cores() {
     return false;
 #endif
 }
+
+// Prefill is compute-bound (weights are read once per chunk for
+// every token in it), unlike decode which is traffic-bound on
+// the two big cores. --prefill-threads N (opt-in, default off)
+// widens affinity to every online core and raises the worker
+// count for the prefill chunks only, then restores the exact
+// saved mask and thread count for decode (pool workers apply
+// the dispatching thread's mask to themselves per job, so they
+// re-pin with it). Equal row partitions
+// over unequal cores may not pay on every device, so this stays
+// opt-in until phone-measured; results are identical either
+// way because every parallel stage writes disjoint ranges.
+struct PrefillThreads {
+    int saved_threads;
+    bool active = false;
+#if defined(__linux__)
+    cpu_set_t saved_mask;
+    bool have_mask = false;
+#endif
+    explicit PrefillThreads(int n) : saved_threads(tucy::quant_threads()) {
+        if (n <= 0 || n == saved_threads) return;
+        if (n < saved_threads) {
+            // Fewer prefill workers than decode: no affinity
+            // change needed, just the worker count.
+            tucy::set_quant_threads(n);
+            active = true;
+            return;
+        }
+#if defined(__linux__)
+        // Only widen when the exact mask can be saved and
+        // restored; on any affinity failure keep the decode
+        // mask and worker count unchanged.
+        if (sched_getaffinity(0, sizeof(saved_mask), &saved_mask) != 0)
+            return;
+        have_mask = true;
+        cpu_set_t all = saved_mask;
+        long online = sysconf(_SC_NPROCESSORS_ONLN);
+        for (long c = 0; c < online && c < CPU_SETSIZE; c++)
+            CPU_SET((int) c, &all);
+        if (sched_setaffinity(0, sizeof(all), &all) != 0) {
+            have_mask = false;
+            return;
+        }
+        cpu_set_t cur;
+        if (sched_getaffinity(0, sizeof(cur), &cur) == 0)
+            n = std::min(n, CPU_COUNT(&cur));
+        if (n <= saved_threads) {
+            sched_setaffinity(0, sizeof(saved_mask), &saved_mask);
+            have_mask = false;
+            return;
+        }
+#endif
+        tucy::set_quant_threads(n);
+        active = true;
+    }
+    ~PrefillThreads() {
+        if (!active) return;
+        tucy::set_quant_threads(saved_threads);
+#if defined(__linux__)
+        if (have_mask)
+            sched_setaffinity(0, sizeof(saved_mask), &saved_mask);
+#endif
+    }
+    PrefillThreads(const PrefillThreads &) = delete;
+    PrefillThreads & operator=(const PrefillThreads &) = delete;
+};
 
 std::string json_escape(const std::string & s) {
     std::string out;
@@ -363,6 +430,8 @@ struct Chat {
         // prompt must not allocate [seq][vocab] floats at once.
         std::vector<float> last;
         const size_t kChunk = 64;
+        {
+        PrefillThreads prefill_threads(opt.prefill_threads);
         for (size_t at = 0; at < ids.size(); at += kChunk) {
             size_t n = std::min(kChunk, ids.size() - at);
             std::vector<int64_t> part(ids.begin() + (ptrdiff_t) at,
@@ -375,6 +444,7 @@ struct Chat {
                 graph.forward(part, cache, final_chunk ? 1 : 2);
             if (final_chunk) last = std::move(logits);
         }
+        }  // restore decode threads/affinity before generating
         auto p1 = Clock::now();
 
         std::vector<int64_t> generated;
@@ -420,6 +490,8 @@ void usage(const char * argv0) {
         "  --loops N          recurrent loops (default: phone_config.json\n"
         "                     n_recurrent_loops beside model, else 2)\n"
         "  --threads N        quant worker threads (default 2)\n"
+        "  --prefill-threads N  workers for prefill chunks only\n"
+        "                     (default: same as --threads)\n"
         "  --max-new N        max generated tokens per turn (default 512)\n"
         "  --temp T           temperature, 0 = greedy (default 0)\n"
         "  --top-p P --top-k K --rep-penalty R --seed S\n"
@@ -456,6 +528,7 @@ int main(int argc, char ** argv) {
         if (a == "--tokenizer") opt.tokenizer_path = next_arg("--tokenizer");
         else if (a == "--loops") opt.loops = (int64_t) num("--loops");
         else if (a == "--threads") opt.threads = (int) num("--threads");
+        else if (a == "--prefill-threads") opt.prefill_threads = (int) num("--prefill-threads");
         else if (a == "--max-new") opt.max_new = (int) num("--max-new");
         else if (a == "--temp") opt.temperature = num("--temp");
         else if (a == "--top-p") opt.top_p = num("--top-p");
@@ -482,7 +555,9 @@ int main(int argc, char ** argv) {
         usage(argv[0]);
         return 2;
     }
-    if (opt.threads < 1 || opt.threads > 8 || opt.max_new < 1 ||
+    if (opt.threads < 1 || opt.threads > 8 ||
+        opt.prefill_threads < 0 || opt.prefill_threads > 16 ||
+        opt.max_new < 1 ||
         opt.max_new > 8192 || opt.temperature < 0 || opt.top_p <= 0 ||
         opt.top_p > 1 || opt.top_k < 0 || opt.rep_penalty <= 0 ||
         (opt.loops != 0 && (opt.loops < 1 || opt.loops > 4))) {

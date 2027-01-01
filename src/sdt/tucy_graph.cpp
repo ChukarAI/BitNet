@@ -20,6 +20,9 @@
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 namespace tucy {
 namespace {
@@ -194,6 +197,18 @@ struct QuantPool {
     std::atomic<int> done{0};
     std::atomic<int> active{0};  // workers in the current job
     std::vector<std::thread> threads;
+#if defined(__linux__)
+    // Affinity mask of the dispatching thread for the current
+    // job, written before the generation bump like `job`.
+    // Workers apply it to themselves before running, so a
+    // prefill that widens affinity to every core does not leave
+    // the decode worker unpinned on a little core afterwards:
+    // the next decode dispatch carries the restored big-core
+    // mask and the worker re-pins itself. Cached per worker so
+    // the syscall only runs when the mask actually changes.
+    cpu_set_t job_mask;
+    bool have_job_mask = false;
+#endif
     ~QuantPool() {
         {
             std::lock_guard<std::mutex> lk(m);
@@ -259,6 +274,20 @@ struct QuantPool {
                     }
                     seen = gen;
                     std::function<void(int)> j = job;
+#if defined(__linux__)
+                    if (have_job_mask) {
+                        thread_local cpu_set_t applied;
+                        thread_local bool have_applied = false;
+                        if (!have_applied
+                                || !CPU_EQUAL(&applied, &job_mask)) {
+                            if (sched_setaffinity(0, sizeof(job_mask),
+                                                  &job_mask) == 0) {
+                                applied = job_mask;
+                                have_applied = true;
+                            }
+                        }
+                    }
+#endif
                     j(idx);
                     if (done.fetch_add(1, std::memory_order_acq_rel) + 1
                             >= active.load(std::memory_order_relaxed)) {
@@ -278,6 +307,10 @@ void run_parallel(int workers, const std::function<void(int)> & job) {
     if (workers <= 1) { job(0); return; }
     pool.ensure(workers - 1);
     pool.job = job;
+#if defined(__linux__)
+    pool.have_job_mask =
+        sched_getaffinity(0, sizeof(pool.job_mask), &pool.job_mask) == 0;
+#endif
     pool.active.store(workers - 1, std::memory_order_relaxed);
     pool.done.store(0, std::memory_order_relaxed);
     {
@@ -307,6 +340,39 @@ void run_parallel(int workers, const std::function<void(int)> & job) {
     }
     pool.job = nullptr;
     if (main_err) std::rethrow_exception(main_err);
+}
+
+// Split [0, n) into contiguous ranges over the quant worker pool.
+// Prefill (seq > 1) scales every serial graph stage by seq:
+// activation quantization, GDP state updates, attention, conv and
+// elementwise work were all single-threaded while only the matmul
+// rows were parallel, so prefill ran at decode speed on the phone
+// (32 tokens in 22 s vs decode 1.1 tok/s, loop4). Ranges are
+// disjoint by construction at every call site, and each element
+// keeps its exact serial arithmetic and order, so results are
+// bit-identical; only the thread that computes an element
+// changes. Small n stays serial: dispatch is not free.
+void parallel_ranges(int64_t n, int64_t grain,
+                     const std::function<void(int64_t, int64_t)> & fn) {
+    int workers = quant_threads();
+    if (workers <= 1 || n < grain * 2) { fn(0, n); return; }
+    workers = (int) std::min<int64_t>(workers, (n + grain - 1) / grain);
+    if (workers <= 1) { fn(0, n); return; }
+    std::vector<std::exception_ptr> errors((size_t) workers);
+    int64_t chunk = (n + workers - 1) / workers;
+    // Large elementwise ranges (silu/sigmoid) split on a
+    // multiple of 8 so slice boundaries keep the same
+    // vector/scalar element split as the serial form and
+    // results stay bit-identical at any worker count.
+    if (n >= 8192) chunk = (chunk + 7) & ~7LL;
+    run_parallel(workers, [&](int w) {
+        int64_t begin = w * chunk;
+        int64_t end = std::min(n, begin + chunk);
+        if (begin >= end) return;
+        try { fn(begin, end); }
+        catch (...) { errors[(size_t) w] = std::current_exception(); }
+    });
+    for (auto & e : errors) if (e) std::rethrow_exception(e);
 }
 
 // float dot with vector accumulators (GDP state read/write,
@@ -548,7 +614,14 @@ std::vector<float> quant_linear(const Tensor & t,
     std::vector<int16_t> & q = scratch.q;
     const float qmax = 32767.0f;
 #endif
-    for (int64_t s = 0; s < seq; s++) {
+    // Quantize tokens in parallel in prefill: this loop is
+    // seq * in values on the serial path of every call (loop4
+    // re-quantizes ~2.6M values per token across calls), while
+    // the matmul below already uses every worker. Each token
+    // writes only its own dy/sumq/sumx/qa/qb slice and the
+    // arithmetic is unchanged, so q values are identical.
+    auto quantize_tokens = [&](int64_t s_begin, int64_t s_end) {
+    for (int64_t s = s_begin; s < s_end; s++) {
         const float * xr = &x[(size_t) s * in];
         for (int64_t i = 0; i < in; i++) sumx[(size_t) s] += xr[i];
         for (int64_t c = 0; c < nchunk; c++) {
@@ -663,6 +736,11 @@ std::vector<float> quant_linear(const Tensor & t,
             sumq[(size_t) s * nchunk + c] = sq;
         }
     }
+    };
+    if (seq >= 4 && seq * in >= 32768)
+        parallel_ranges(seq, 2, quantize_tokens);
+    else
+        quantize_tokens(0, seq);
 
     const uint8_t * r = t.resident.data();
     int64_t groups_per_row = in / 128;
@@ -1137,6 +1215,14 @@ std::vector<float> quant_linear(const Tensor & t,
 #if defined(TUCY_NEON_DOT) || defined(__AVX2__)
         if (seq == 1) { run_decode1(o_begin, o_end); return; }
 #endif
+        // Prefill keeps the row-outer decode-once form: a tiled
+        // 1-row x 8-token kernel and a 2-row x 2/4-token kernel
+        // were both measured slower on x86 (interleaved A/B,
+        // ratios 0.55-0.85 at seq=32) because code decode and
+        // weight-block re-reads repeat per tile. The prefill
+        // bottleneck is the serial graph stages around the
+        // matmul, parallelized in run_layer/forward, plus the
+        // activation quantization above.
         run_rows(o_begin, o_end);
     };
     int workers = std::min<int64_t>(quant_threads(), out);
@@ -1625,28 +1711,39 @@ std::vector<float> Graph::run_layer(int64_t layer,
     std::string pre = layer_prefix(layer);
     const auto & norm_w = w(pre + "norm.weight");
     std::vector<float> h((size_t) seq * H);
-    for (int64_t s = 0; s < seq; s++)
-        rms_norm(&x[(size_t) s * H], norm_w.data(), &h[(size_t) s * H], H,
-                 cfg_.rms_eps);
+    parallel_ranges(seq, 4, [&](int64_t s0, int64_t s1) {
+        for (int64_t s = s0; s < s1; s++)
+            rms_norm(&x[(size_t) s * H], norm_w.data(),
+                     &h[(size_t) s * H], H, cfg_.rms_eps);
+    });
 
     const std::vector<float> * branch_gate = nullptr;
     if (cond) {
         const std::vector<float> *scale, *shift, *agate;
         cond_vectors(layer, loops, loop_idx, *cond, scale, shift, agate,
                      branch_gate);
-        for (int64_t s = 0; s < seq; s++)
-            for (int64_t i = 0; i < H; i++)
-                h[(size_t) s * H + i] =
-                    (*scale)[(size_t) i] * h[(size_t) s * H + i]
-                    + (*shift)[(size_t) i];
+        parallel_ranges(seq, 4, [&](int64_t s0, int64_t s1) {
+            for (int64_t s = s0; s < s1; s++)
+                for (int64_t i = 0; i < H; i++)
+                    h[(size_t) s * H + i] =
+                        (*scale)[(size_t) i] * h[(size_t) s * H + i]
+                        + (*shift)[(size_t) i];
+        });
         auto low = lin(pre + "loop_conditioning.down_proj.weight", h, seq,
                        H, cfg_.adapter_rank);
-        for (int64_t s = 0; s < seq; s++)
-            for (int64_t i = 0; i < cfg_.adapter_rank; i++)
-                low[(size_t) s * cfg_.adapter_rank + i] *= (*agate)[(size_t) i];
+        parallel_ranges(seq, 8, [&](int64_t s0, int64_t s1) {
+            for (int64_t s = s0; s < s1; s++)
+                for (int64_t i = 0; i < cfg_.adapter_rank; i++)
+                    low[(size_t) s * cfg_.adapter_rank + i] *=
+                        (*agate)[(size_t) i];
+        });
         auto adapt = lin(pre + "loop_conditioning.up_proj.weight", low, seq,
                          cfg_.adapter_rank, H);
-        for (size_t i = 0; i < h.size(); i++) h[i] += adapt[i];
+        parallel_ranges((int64_t) h.size(), 32768,
+                        [&](int64_t i0, int64_t i1) {
+            for (int64_t i = i0; i < i1; i++)
+                h[(size_t) i] += adapt[(size_t) i];
+        });
     }
 
     const std::string & type = cfg_.layer_types[(size_t) layer];
@@ -1654,7 +1751,13 @@ std::vector<float> Graph::run_layer(int64_t layer,
     if (type == "mlp") {
         auto mid = lin(pre + "mixer.up_proj.weight", h, seq, H,
                        cfg_.intermediate);
-        for (auto & v : mid) { v = std::max(v, 0.0f); v *= v; }
+        parallel_ranges((int64_t) mid.size(), 32768,
+                        [&](int64_t i0, int64_t i1) {
+            for (int64_t i = i0; i < i1; i++) {
+                float v = std::max(mid[(size_t) i], 0.0f);
+                mid[(size_t) i] = v * v;
+            }
+        });
         y = lin(pre + "mixer.down_proj.weight", mid, seq,
                 cfg_.intermediate, H);
     } else if (type == "full_attention") {
@@ -1672,7 +1775,7 @@ std::vector<float> Graph::run_layer(int64_t layer,
         // again for the weighted sum, plus a scores allocation
         // per head. Values are identical; only the repetition
         // and the double softmax arithmetic are gone.
-        thread_local std::vector<float> k_all, v_all, scores;
+        thread_local std::vector<float> k_all, v_all;
         // Dequant-once scratch is past*kvh*hd floats x2, retained
         // thread_local; above 8192 past positions (64 MB) fall
         // back to per-head reads with O(head_dim) memory.
@@ -1680,22 +1783,34 @@ std::vector<float> Graph::run_layer(int64_t layer,
         if (dequant_once) {
             k_all.resize((size_t) past * kvh * hd);
             v_all.resize((size_t) past * kvh * hd);
-            for (int64_t p = 0; p < past; p++)
-                for (int64_t h = 0; h < kvh; h++) {
-                    kv.read_k(p, h, &k_all[((size_t) p * kvh + h) * hd]);
-                    kv.read_v(p, h, &v_all[((size_t) p * kvh + h) * hd]);
-                }
+            parallel_ranges(past, 64, [&](int64_t p0, int64_t p1) {
+                for (int64_t p = p0; p < p1; p++)
+                    for (int64_t h = 0; h < kvh; h++) {
+                        kv.read_k(p, h,
+                                  &k_all[((size_t) p * kvh + h) * hd]);
+                        kv.read_v(p, h,
+                                  &v_all[((size_t) p * kvh + h) * hd]);
+                    }
+            });
         }
-        scores.resize((size_t) past + seq);
         float scale = (float) (1.0 / std::sqrt((double) hd));
-        for (int64_t s = 0; s < seq; s++)
-            for (int64_t head = 0; head < qh; head++) {
+        // Heads are independent and write disjoint att slices;
+        // scores/kvec/vvec are per worker thread. Split by head,
+        // not by (token, head) task: token cost grows with
+        // past+s, so contiguous task ranges are imbalanced at
+        // the start of prefill, while every head sums over all
+        // tokens. Serial attention scaled with seq in prefill
+        // while the projections around it were parallel.
+        auto attn_heads = [&](int64_t h0, int64_t h1) {
+            thread_local std::vector<float> scores, kvec, vvec;
+            scores.resize((size_t) past + seq);
+            kvec.resize((size_t) hd);
+            vvec.resize((size_t) hd);
+            for (int64_t head = h0; head < h1; head++)
+              for (int64_t s = 0; s < seq; s++) {
                 int64_t kv_head = head / (qh / kvh);
                 const float * qv = &q[((size_t) s * qh + head) * hd];
                 int64_t npos = past + s + 1;
-                thread_local std::vector<float> kvec, vvec;
-                kvec.resize((size_t) hd);
-                vvec.resize((size_t) hd);
                 for (int64_t p = 0; p < npos; p++) {
                     const float * kp;
                     if (p < past && dequant_once)
@@ -1727,7 +1842,12 @@ std::vector<float> Graph::run_layer(int64_t layer,
                     float wt = scores[(size_t) p] * inv_sum;
                     for (int64_t d = 0; d < hd; d++) out[d] += wt * vp[d];
                 }
-            }
+              }
+        };
+        if (seq * qh >= 48)
+            parallel_ranges(qh, 3, attn_heads);
+        else
+            attn_heads(0, qh);
         kv.append(k.data(), v.data(), seq);
         y = lin(pre + "mixer.o_proj.weight", att, seq, qh * hd, H);
     } else if (type == "linear_attention") {
@@ -1770,16 +1890,19 @@ std::vector<float> Graph::run_layer(int64_t layer,
         std::memcpy(conv_in.data() + (size_t) keep * conv_dim, mixed.data(),
                     sizeof(float) * seq * conv_dim);
         std::vector<float> conv((size_t) seq * conv_dim, 0.0f);
-        for (int64_t s = 0; s < seq; s++) {
-            float * dst = &conv[(size_t) s * conv_dim];
-            for (int64_t j = 0; j < cfg_.conv_kernel; j++) {
-                const float * wrow = &conv_wt[(size_t) j * conv_dim];
-                const float * src = &conv_in[(size_t) (s + j) * conv_dim];
-                for (int64_t c = 0; c < conv_dim; c++)
-                    dst[c] += wrow[c] * src[c];
+        parallel_ranges(seq, 4, [&](int64_t s0, int64_t s1) {
+            for (int64_t s = s0; s < s1; s++) {
+                float * dst = &conv[(size_t) s * conv_dim];
+                for (int64_t j = 0; j < cfg_.conv_kernel; j++) {
+                    const float * wrow = &conv_wt[(size_t) j * conv_dim];
+                    const float * src =
+                        &conv_in[(size_t) (s + j) * conv_dim];
+                    for (int64_t c = 0; c < conv_dim; c++)
+                        dst[c] += wrow[c] * src[c];
+                }
+                silu_inplace(dst, conv_dim);
             }
-            silu_inplace(dst, conv_dim);
-        }
+        });
         std::memcpy(st.conv.data(),
                     conv_in.data() + (size_t) seq * conv_dim,
                     sizeof(float) * keep * conv_dim);
@@ -1825,63 +1948,85 @@ std::vector<float> Graph::run_layer(int64_t layer,
                 float * dst = &qn[(size_t) head * dk];
                 for (int64_t d = 0; d < dk; d++) dst[d] = src[d] * inv;
             }
-            // decay once before writes
-            for (int64_t head = 0; head < hv; head++) {
-                float decay = (float) std::exp(
-                    -(double) exp_a_log[(size_t) head]
-                    * softplus(a_proj[(size_t) s * hv + head]
-                               + dt_bias[(size_t) head]));
-                float * state = &st.state[(size_t) head * dv * dk];
-                for (int64_t i = 0; i < dv * dk; i++) state[i] *= decay;
-            }
-            for (int64_t step = 0; step < m; step++)
-                for (int64_t head = 0; head < hv; head++) {
-                    int64_t kh = head / repeat;
-                    const float * kt = &kn[((size_t) step * hk + kh) * dk];
-                    const float * vt = v_flat + (step * hv + head) * dv;
-                    float beta = b_proj[((size_t) s * m + step) * hv + head];
+            // Heads are independent: each head's state slice,
+            // decay, three Householder writes and read happen in
+            // the same per-head order as the serial form, on
+            // disjoint state. This was the largest serial stage
+            // in prefill: 56 GDP visits at loop4, each streaming
+            // a 786 KB state per token on one thread while the
+            // projections around it used both workers.
+            parallel_ranges(hv, 24, [&](int64_t h0, int64_t h1) {
+                for (int64_t head = h0; head < h1; head++) {
+                    float decay = (float) std::exp(
+                        -(double) exp_a_log[(size_t) head]
+                        * softplus(a_proj[(size_t) s * hv + head]
+                                   + dt_bias[(size_t) head]));
                     float * state = &st.state[(size_t) head * dv * dk];
-                    for (int64_t i = 0; i < dv; i++) {
-                        float pred = dot_f32(state + i * dk, kt, dk);
-                        float delta = beta * (vt[i] - pred);
-                        for (int64_t j = 0; j < dk; j++)
-                            state[i * dk + j] += delta * kt[j];
+                    for (int64_t i = 0; i < dv * dk; i++)
+                        state[i] *= decay;
+                    int64_t kh = head / repeat;
+                    for (int64_t step = 0; step < m; step++) {
+                        const float * kt =
+                            &kn[((size_t) step * hk + kh) * dk];
+                        const float * vt =
+                            v_flat + (step * hv + head) * dv;
+                        float beta =
+                            b_proj[((size_t) s * m + step) * hv + head];
+                        for (int64_t i = 0; i < dv; i++) {
+                            float pred = dot_f32(state + i * dk, kt, dk);
+                            float delta = beta * (vt[i] - pred);
+                            for (int64_t j = 0; j < dk; j++)
+                                state[i * dk + j] += delta * kt[j];
+                        }
                     }
+                    const float * qt = &qn[(size_t) kh * dk];
+                    for (int64_t i = 0; i < dv; i++)
+                        out[(size_t) s * vd + head * dv + i] =
+                            dot_f32(state + i * dk, qt, dk);
                 }
-            for (int64_t head = 0; head < hv; head++) {
-                int64_t kh = head / repeat;
-                const float * qt = &qn[(size_t) kh * dk];
-                const float * state = &st.state[(size_t) head * dv * dk];
-                for (int64_t i = 0; i < dv; i++)
-                    out[(size_t) s * vd + head * dv + i] =
-                        dot_f32(state + i * dk, qt, dk);
-            }
+            });
         }
         auto z = lin(pre + "mixer.z_proj.weight", h, seq, H, vd);
-        silu_inplace(z.data(), (int64_t) z.size());
+        parallel_ranges((int64_t) z.size(), 32768,
+                        [&](int64_t i0, int64_t i1) {
+            silu_inplace(z.data() + i0, i1 - i0);
+        });
         std::vector<float> gated((size_t) seq * vd);
-        for (size_t i = 0; i < gated.size(); i++) gated[i] = out[i] * z[i];
+        parallel_ranges((int64_t) gated.size(), 32768,
+                        [&](int64_t i0, int64_t i1) {
+            for (int64_t i = i0; i < i1; i++)
+                gated[(size_t) i] = out[(size_t) i] * z[(size_t) i];
+        });
         // grouped RMS norm no affine (hk groups), then norm weight
         const auto & norm_w2 = w(pre + "mixer.norm.weight");
         std::vector<float> normed((size_t) seq * vd);
         int64_t gsz = vd / hk;
-        for (int64_t s = 0; s < seq; s++)
-            for (int64_t g = 0; g < hk; g++)
-                rms_norm(&gated[(size_t) s * vd + g * gsz], nullptr,
-                         &normed[(size_t) s * vd + g * gsz], gsz, cfg_.rms_eps);
-        for (int64_t s = 0; s < seq; s++)
-            for (int64_t i = 0; i < vd; i++)
-                normed[(size_t) s * vd + i] *= norm_w2[(size_t) i];
+        parallel_ranges(seq, 4, [&](int64_t s0, int64_t s1) {
+            for (int64_t s = s0; s < s1; s++) {
+                for (int64_t g = 0; g < hk; g++)
+                    rms_norm(&gated[(size_t) s * vd + g * gsz], nullptr,
+                             &normed[(size_t) s * vd + g * gsz], gsz,
+                             cfg_.rms_eps);
+                for (int64_t i = 0; i < vd; i++)
+                    normed[(size_t) s * vd + i] *= norm_w2[(size_t) i];
+            }
+        });
         y = lin(pre + "mixer.out_proj.weight", normed, seq, vd, H);
     } else {
         fail("unknown layer type " + type);
     }
 
     if (branch_gate)
-        for (int64_t s = 0; s < seq; s++)
-            for (int64_t i = 0; i < H; i++)
-                y[(size_t) s * H + i] *= (*branch_gate)[(size_t) i];
-    for (size_t i = 0; i < y.size(); i++) y[i] += x[i];
+        parallel_ranges(seq, 4, [&](int64_t s0, int64_t s1) {
+            for (int64_t s = s0; s < s1; s++)
+                for (int64_t i = 0; i < H; i++)
+                    y[(size_t) s * H + i] *= (*branch_gate)[(size_t) i];
+        });
+    parallel_ranges((int64_t) y.size(), 32768,
+                    [&](int64_t i0, int64_t i1) {
+        for (int64_t i = i0; i < i1; i++)
+            y[(size_t) i] += x[(size_t) i];
+    });
     return y;
 }
 
@@ -1929,7 +2074,12 @@ std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
 
     for (int64_t loop = 0; loop < loops; loop++) {
         std::vector<float> loop_input(state.size());
-        for (size_t i = 0; i < state.size(); i++) loop_input[i] = state[i] + input_h[i];
+        parallel_ranges((int64_t) state.size(), 32768,
+                        [&](int64_t i0, int64_t i1) {
+            for (int64_t i = i0; i < i1; i++)
+                loop_input[(size_t) i] =
+                    state[(size_t) i] + input_h[(size_t) i];
+        });
         // Seam vectors depend only on (loops, loop): cache them
         // instead of four small linears per token.
         auto seam_key = std::make_tuple(loops, loop, fast_);
@@ -1956,41 +2106,52 @@ std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
         const auto & exit_gate = seam_it->second[3];
         std::vector<float> x = loop_input;
         if (loop > 0) {
-            for (int64_t s = 0; s < seq; s++) {
-                std::vector<float> normed((size_t) H);
-                rms_norm(&loop_input[(size_t) s * H], seam_norm_w.data(),
-                         normed.data(), H, cfg_.rms_eps);
-                for (int64_t i = 0; i < H; i++)
-                    x[(size_t) s * H + i] =
-                        (1.0f + entry_gamma[(size_t) i]) * normed[(size_t) i]
-                        + entry_beta[(size_t) i]
-                        + input_mix[(size_t) i] * input_h[(size_t) s * H + i];
-            }
+            parallel_ranges(seq, 4, [&](int64_t s0, int64_t s1) {
+                thread_local std::vector<float> normed;
+                normed.resize((size_t) H);
+                for (int64_t s = s0; s < s1; s++) {
+                    rms_norm(&loop_input[(size_t) s * H],
+                             seam_norm_w.data(), normed.data(), H,
+                             cfg_.rms_eps);
+                    for (int64_t i = 0; i < H; i++)
+                        x[(size_t) s * H + i] =
+                            (1.0f + entry_gamma[(size_t) i])
+                                * normed[(size_t) i]
+                            + entry_beta[(size_t) i]
+                            + input_mix[(size_t) i]
+                                * input_h[(size_t) s * H + i];
+                }
+            });
         }
         for (int64_t i = cfg_.n_input; i < cfg_.n_input + cfg_.n_recurrent; i++)
             x = run_layer(i, x, seq, loops, loop, conds[(size_t) loop], cache);
         // state update
         auto proj = lin("model.state_update.proj.weight", loop_input, seq, H, H, &su_proj_bn);
-        sigmoid_inplace(proj.data(), (int64_t) proj.size());
+        parallel_ranges((int64_t) proj.size(), 32768,
+                        [&](int64_t i0, int64_t i1) {
+            sigmoid_inplace(proj.data() + i0, i1 - i0);
+        });
         if (softplus_alpha_.empty()) {
             softplus_alpha_.resize((size_t) H);
             for (int64_t i = 0; i < H; i++)
                 softplus_alpha_[(size_t) i] = softplus(su_alpha[(size_t) i]);
         }
-        std::vector<float> proposal(state.size());
-        for (int64_t s = 0; s < seq; s++)
-            for (int64_t i = 0; i < H; i++) {
-                size_t idx = (size_t) s * H + i;
-                float beta = proj[idx] * softplus_alpha_[(size_t) i];
-                proposal[idx] = state[idx] + beta * (x[idx] - state[idx]);
-            }
+        // Proposal and state update fused per element (same
+        // arithmetic, one pass instead of two plus a seq*H
+        // temporary) and parallel over tokens in prefill.
         float base = loop == 0 ? 1.0f : 0.0f;
-        for (int64_t s = 0; s < seq; s++)
-            for (int64_t i = 0; i < H; i++) {
-                size_t idx = (size_t) s * H + i;
-                float gate = base + exit_gate[(size_t) i];
-                state[idx] = state[idx] + gate * (proposal[idx] - state[idx]);
-            }
+        parallel_ranges(seq, 4, [&](int64_t s0, int64_t s1) {
+            for (int64_t s = s0; s < s1; s++)
+                for (int64_t i = 0; i < H; i++) {
+                    size_t idx = (size_t) s * H + i;
+                    float beta = proj[idx] * softplus_alpha_[(size_t) i];
+                    float proposal =
+                        state[idx] + beta * (x[idx] - state[idx]);
+                    float gate = base + exit_gate[(size_t) i];
+                    state[idx] =
+                        state[idx] + gate * (proposal - state[idx]);
+                }
+        });
     }
     h = state;
     for (int64_t i = cfg_.n_input + cfg_.n_recurrent; i < cfg_.n_layers(); i++)
