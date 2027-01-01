@@ -37,6 +37,7 @@
 #include <array>
 #include <cstdint>
 #include <map>
+#include <unordered_map>
 #include <tuple>
 #include <string>
 #include <utility>
@@ -460,7 +461,7 @@ class Graph {
     Config cfg_;
     bool fast_ = true;
     mutable Profile profile_;
-    std::map<std::string, const Tensor *> by_name_;
+    std::unordered_map<std::string, const Tensor *> by_name_;
     // (layer, loops, loop index) -> fp16 [scale, shift, adapter_gate,
     // branch_gate] concatenated: hidden*3 + adapter_rank values.
     std::map<std::tuple<int64_t, int64_t, int64_t>, std::vector<uint16_t>>
@@ -471,7 +472,7 @@ class Graph {
     // (loops, t, fast), seam head vectors per (loops, loop).
     // Conditioner and seam heads depend only on the loop index,
     // never on the token, so per-token recompute was pure waste.
-    mutable std::map<std::string, std::vector<float>> small_w_;
+    mutable std::unordered_map<std::string, std::vector<float>> small_w_;
     mutable std::vector<float> scratch_w_;
     mutable std::map<std::tuple<int64_t, int64_t, int64_t>,
                      std::array<std::vector<float>, 4>> cond_f32_;
@@ -484,8 +485,8 @@ class Graph {
     // and softplus(state_update.base_alpha_raw), a per-channel
     // constant that was recomputed with exp+log1p per token.
     mutable std::array<std::vector<float>, 4> cond_owned_;
-    mutable std::map<std::string, std::vector<float>> conv_wt_;
-    mutable std::map<std::string, std::vector<float>> exp_alog_;
+    mutable std::unordered_map<std::string, std::vector<float>> conv_wt_;
+    mutable std::unordered_map<std::string, std::vector<float>> exp_alog_;
     mutable std::vector<float> softplus_alpha_;
     // Reused hot-path workspace: after a warmup forward at the
     // same seq/loops, forward_into performs no heap allocation

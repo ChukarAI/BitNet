@@ -56,10 +56,15 @@ std::array<uint64_t, 17> prefill_tiles_snapshot() {
             g_prefill_tiles[i].load(std::memory_order_relaxed);
     return out;
 }
+// Bumped when the worker profile or thread count changes so
+// the pool can cache affinity mask + per-worker cores across
+// dispatches (see run_parallel).
+std::atomic<int64_t> g_profile_gen{0};
 }  // namespace
 
 void set_quant_threads(int threads) {
     g_quant_threads.store(std::max(1, std::min(threads, 16)));
+    g_profile_gen.fetch_add(1, std::memory_order_relaxed);
 }
 int quant_threads() {
     int n = g_quant_threads.load();
@@ -130,6 +135,7 @@ void set_quant_worker_profile(std::vector<double> weights,
     }
     if (!weights.empty())
         set_quant_threads((int) weights.size());
+    g_profile_gen.fetch_add(1, std::memory_order_relaxed);
 }
 std::vector<double> quant_worker_weights() {
     std::vector<double> out;
@@ -488,6 +494,8 @@ struct QuantPool {
     bool have_job_mask = false;
     int job_cores[16];
     bool have_job_cores = false;
+    int64_t cached_gen = -1;
+    uint64_t dispatch_count = 0;
 #endif
     QuantPool() {
 #if defined(__linux__)
@@ -600,14 +608,23 @@ void run_parallel(int workers, Job && job) {
         (*static_cast<Job *>(ctx))(w);
     };
 #if defined(__linux__)
-    pool.have_job_mask =
-        sched_getaffinity(0, sizeof(pool.job_mask), &pool.job_mask) == 0;
-    pool.have_job_cores = false;
-    for (int i = 0; i < 16; i++) {
-        pool.job_cores[i] =
-            g_worker_cores[i].load(std::memory_order_relaxed);
-        if (pool.job_cores[i] >= 0) pool.have_job_cores = true;
+    // Refresh the cached mask/cores when the worker profile
+    // changed (prefill widen/restore goes through the setter)
+    // and every 1024 dispatches as a backstop for external
+    // re-pinning; the steady decode path then has no syscall.
+    int64_t gen = g_profile_gen.load(std::memory_order_relaxed);
+    if (gen != pool.cached_gen || (pool.dispatch_count & 1023) == 0) {
+        pool.cached_gen = gen;
+        pool.have_job_mask = sched_getaffinity(
+            0, sizeof(pool.job_mask), &pool.job_mask) == 0;
+        pool.have_job_cores = false;
+        for (int i = 0; i < 16; i++) {
+            pool.job_cores[i] =
+                g_worker_cores[i].load(std::memory_order_relaxed);
+            if (pool.job_cores[i] >= 0) pool.have_job_cores = true;
+        }
     }
+    pool.dispatch_count++;
 #endif
     pool.active.store(workers - 1, std::memory_order_relaxed);
     pool.done.store(0, std::memory_order_relaxed);
@@ -1190,7 +1207,8 @@ struct QuantScratch {
 template <ActXform XF>
 static void quantize_scratch(const std::vector<float> & x, int64_t seq,
                              int64_t in, const float * col_mul,
-                             QuantScratch & scratch) {
+                             QuantScratch & scratch,
+                             bool need_sumx) {
     ProfileScope ascope(ProfileStage::ActivationQuant);
     int64_t nchunk = in / 32;
     scratch.dy.resize((size_t) seq * nchunk);
@@ -1255,8 +1273,13 @@ static void quantize_scratch(const std::vector<float> & x, int64_t seq,
     auto quantize_tokens = [&](int64_t s_begin, int64_t s_end) {
     for (int64_t s = s_begin; s < s_end; s++) {
         const float * xr = &x[(size_t) s * in];
-        for (int64_t i = 0; i < in; i++)
-            sumx[(size_t) s] += xv_scalar(xr[i], i);
+        // sumx feeds only the N9 beta term; I4/I8 (most of the
+        // traffic) never read it, so the serial double loop over
+        // `in` per call is skipped there. N9 keeps the exact
+        // serial double sum, bit-identical.
+        if (need_sumx)
+            for (int64_t i = 0; i < in; i++)
+                sumx[(size_t) s] += xv_scalar(xr[i], i);
         for (int64_t c = 0; c < nchunk; c++) {
             const float * xc = xr + c * 32;
             float mx = 0;
@@ -1478,7 +1501,8 @@ static std::vector<float> quant_linear_xform(
     thread_local QuantScratch owned_scratch;
     if (!pre) {
         uint64_t tq = now_ns();
-        quantize_scratch<XF>(x, seq, in, col_mul, owned_scratch);
+        quantize_scratch<XF>(x, seq, in, col_mul, owned_scratch,
+                             t.kind == Kind::N9);
         g_qs_quantize_ns.fetch_add(now_ns() - tq,
                                    std::memory_order_relaxed);
     }
@@ -1522,6 +1546,24 @@ static std::vector<float> quant_linear_xform(
     auto run_rows = [&](int64_t o_begin, int64_t o_end) {
     thread_local std::vector<double> acc;
     acc.assign((size_t) seq, 0.0);
+    // Per-token vector accumulators persist across groups (one
+    // horizontal reduction per row-token, not per group), same
+    // float-order-only change as the decode kernel. Only while
+    // faccs fits L1 (seq <= 128); larger seq keeps the old
+    // per-group reduction instead of streaming faccs/corrs
+    // through memory for every group.
+    [[maybe_unused]] const bool persist_facc = seq <= 128;
+    thread_local std::vector<double> corrs;
+    corrs.assign(persist_facc ? (size_t) seq : 0, 0.0);
+#ifdef TUCY_NEON_DOT
+    thread_local std::vector<float32x4_t> faccs;
+    faccs.assign(persist_facc ? (size_t) seq : 0, vdupq_n_f32(0));
+#elif defined(__AVX2__)
+    struct alignas(32) Facc256 { __m256 v; };
+    thread_local std::vector<Facc256> faccs;
+    faccs.assign(persist_facc ? (size_t) seq : 0,
+                 Facc256{_mm256_setzero_ps()});
+#endif
     for (int64_t o = o_begin; o < o_end; o++) {
         float beta = 0;
         if (t.kind == Kind::N9) {
@@ -1533,6 +1575,16 @@ static std::vector<float> quant_linear_xform(
         for (int64_t s = 0; s < seq; s++)
             acc[(size_t) s] = (bias ? (*bias)[(size_t) o] : 0.0)
                             + (double) beta * sumx[(size_t) s];
+#if defined(TUCY_NEON_DOT) || defined(__AVX2__)
+        for (int64_t s = 0; persist_facc && s < seq; s++) {
+            corrs[(size_t) s] = 0.0;
+#ifdef TUCY_NEON_DOT
+            faccs[(size_t) s] = vdupq_n_f32(0);
+#else
+            faccs[(size_t) s].v = _mm256_setzero_ps();
+#endif
+        }
+#endif
         for (int64_t g = 0; g < groups_per_row; g++) {
             uint64_t flat_g = (uint64_t) o * groups_per_row + g;
             float p0 = 0, p1 = 0;
@@ -1572,8 +1624,9 @@ static std::vector<float> quant_linear_xform(
             for (int64_t s = 0; s < seq; s++) {
                 const int8_t * qar = &qa[(size_t) s * in + g * 128];
                 const int8_t * qbr = &qb[(size_t) s * in + g * 128];
-                float32x4_t facc = vdupq_n_f32(0);
-                double corr = 0;
+                float32x4_t facc = persist_facc
+                    ? faccs[(size_t) s] : vdupq_n_f32(0);
+                double corr = persist_facc ? corrs[(size_t) s] : 0;
                 for (int c = 0; c < 4; c++) {
                     int64_t chunk = g * 4 + c;
                     float d = dy[(size_t) s * nchunk + chunk];
@@ -1604,7 +1657,13 @@ static std::vector<float> quant_linear_xform(
                                            d * p1);
                     }
                 }
-                acc[(size_t) s] += (double) vaddvq_f32(facc) + corr;
+                if (persist_facc) {
+                    faccs[(size_t) s] = facc;
+                    corrs[(size_t) s] = corr;
+                } else {
+                    acc[(size_t) s] += (double) vaddvq_f32(facc)
+                                     + corr;
+                }
             }
 #elif defined(__AVX2__)
             __m256i ca[4], cb[4];
@@ -1662,8 +1721,9 @@ static std::vector<float> quant_linear_xform(
             };
             for (int64_t s = 0; s < seq; s++) {
                 const int16_t * qr = &q[(size_t) s * in + g * 128];
-                __m256 facc = _mm256_setzero_ps();
-                double corr = 0;
+                __m256 facc = persist_facc
+                    ? faccs[(size_t) s].v : _mm256_setzero_ps();
+                double corr = persist_facc ? corrs[(size_t) s] : 0;
                 for (int c = 0; c < 4; c++) {
                     int64_t chunk = g * 4 + c;
                     float d = dy[(size_t) s * nchunk + chunk];
@@ -1681,11 +1741,18 @@ static std::vector<float> quant_linear_xform(
                               * sumq[(size_t) s * nchunk + chunk];
                     }
                 }
-                __m128 s128 = _mm_add_ps(_mm256_castps256_ps128(facc),
-                                         _mm256_extractf128_ps(facc, 1));
-                s128 = _mm_hadd_ps(s128, s128);
-                s128 = _mm_hadd_ps(s128, s128);
-                acc[(size_t) s] += (double) _mm_cvtss_f32(s128) + corr;
+                if (persist_facc) {
+                    faccs[(size_t) s].v = facc;
+                    corrs[(size_t) s] = corr;
+                } else {
+                    __m128 s128 = _mm_add_ps(
+                        _mm256_castps256_ps128(facc),
+                        _mm256_extractf128_ps(facc, 1));
+                    s128 = _mm_hadd_ps(s128, s128);
+                    s128 = _mm_hadd_ps(s128, s128);
+                    acc[(size_t) s] += (double) _mm_cvtss_f32(s128)
+                                     + corr;
+                }
             }
 #else
             int8_t code_a[128], code_b[128];
@@ -1744,6 +1811,22 @@ static std::vector<float> quant_linear_xform(
             }
 #endif
         }
+#if defined(TUCY_NEON_DOT) || defined(__AVX2__)
+        for (int64_t s = 0; persist_facc && s < seq; s++) {
+#ifdef TUCY_NEON_DOT
+            acc[(size_t) s] += (double) vaddvq_f32(faccs[(size_t) s])
+                             + corrs[(size_t) s];
+#else
+            __m128 s128 = _mm_add_ps(
+                _mm256_castps256_ps128(faccs[(size_t) s].v),
+                _mm256_extractf128_ps(faccs[(size_t) s].v, 1));
+            s128 = _mm_hadd_ps(s128, s128);
+            s128 = _mm_hadd_ps(s128, s128);
+            acc[(size_t) s] += (double) _mm_cvtss_f32(s128)
+                             + corrs[(size_t) s];
+#endif
+        }
+#endif
         for (int64_t s = 0; s < seq; s++)
             yptr[(size_t) s * ystride + o] = (float) acc[(size_t) s];
     }
@@ -1784,10 +1867,22 @@ static std::vector<float> quant_linear_xform(
                 accr[row] = (bias ? (*bias)[(size_t) (o + row)] : 0.0)
                           + (double) beta * sumx[0];
             }
+            // facc/corr persist across groups: one horizontal
+            // reduction per row instead of one per 128-weight
+            // group (24-96 per row). Integer dots stay exact;
+            // only float accumulation order changes, far inside
+            // the exact gate (logits diff <= 0.00025).
+            double corr[4] = {0, 0, 0, 0};
+#ifdef TUCY_NEON_DOT
+            float32x4_t facc[4] = {vdupq_n_f32(0), vdupq_n_f32(0),
+                                    vdupq_n_f32(0), vdupq_n_f32(0)};
+#else
+            __m256 facc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(),
+                              _mm256_setzero_ps(), _mm256_setzero_ps()};
+#endif
             for (int64_t g = 0; g < groups_per_row; g++) {
                 const uint8_t * blk[4];
                 float p0[4], p1[4];
-                double corr[4] = {0, 0, 0, 0};
                 for (int row = 0; row < ROWS; row++) {
                     blk[row] = r + ((uint64_t) (o + row) * groups_per_row
                                     + g) * stride;
@@ -1795,8 +1890,6 @@ static std::vector<float> quant_linear_xform(
                     gp2(blk[row], (int) poff, p0[row], p1[row]);
                 }
 #ifdef TUCY_NEON_DOT
-                float32x4_t facc[4] = {vdupq_n_f32(0), vdupq_n_f32(0),
-                                        vdupq_n_f32(0), vdupq_n_f32(0)};
                 const int8_t * qar = &qa[(size_t) g * 128];
                 const int8_t * qbr = &qb[(size_t) g * 128];
                 for (int c = 0; c < 4; c++) {
@@ -1854,12 +1947,7 @@ static std::vector<float> quant_linear_xform(
                         }
                     }
                 }
-                for (int row = 0; row < ROWS; row++)
-                    accr[row] += (double) vaddvq_f32(facc[row])
-                               + corr[row];
 #else  // AVX2
-                __m256 facc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(),
-                                  _mm256_setzero_ps(), _mm256_setzero_ps()};
                 const int16_t * qr = &q[(size_t) g * 128];
                 for (int c = 0; c < 4; c++) {
                     int64_t chunk = g * 4 + c;
@@ -1922,17 +2010,21 @@ static std::vector<float> quant_linear_xform(
                         }
                     }
                 }
-                for (int row = 0; row < ROWS; row++) {
-                    __m128 s128 = _mm_add_ps(
-                        _mm256_castps256_ps128(facc[row]),
-                        _mm256_extractf128_ps(facc[row], 1));
-                    s128 = _mm_hadd_ps(s128, s128);
-                    s128 = _mm_hadd_ps(s128, s128);
-                    accr[row] += (double) _mm_cvtss_f32(s128)
-                               + corr[row];
-                }
 #endif
             }
+#ifdef TUCY_NEON_DOT
+            for (int row = 0; row < ROWS; row++)
+                accr[row] += (double) vaddvq_f32(facc[row]) + corr[row];
+#else
+            for (int row = 0; row < ROWS; row++) {
+                __m128 s128 = _mm_add_ps(
+                    _mm256_castps256_ps128(facc[row]),
+                    _mm256_extractf128_ps(facc[row], 1));
+                s128 = _mm_hadd_ps(s128, s128);
+                s128 = _mm_hadd_ps(s128, s128);
+                accr[row] += (double) _mm_cvtss_f32(s128) + corr[row];
+            }
+#endif
             for (int row = 0; row < ROWS; row++)
                 yptr[(size_t) (o + row)] = (float) accr[row];
         };
@@ -2208,7 +2300,9 @@ static std::vector<float> quant_linear_xform(
                      std::min<int64_t>(4, seq - s0));
     };
 #endif
+#if defined(TUCY_NEON_DOT) || defined(__AVX2__)
     (void) run_small;  // AVX2 path keeps run_rows (see below)
+#endif
     // Prefill tile path (opt-in via set_prefill_tile, default
     // 0 = row-outer below). Greedy decomposition of seq into
     // 16/8/4/2/1 tiles under the cap, no padding; the
@@ -2396,8 +2490,12 @@ void quant_linear_group(const std::vector<QuantGroupSpec> & specs,
         return;
     }
     thread_local QuantScratch scratch;
+    bool need_sumx = false;
+    for (auto & spec : specs)
+        need_sumx = need_sumx || spec.t->kind == Kind::N9;
     uint64_t tq = now_ns();
-    quantize_scratch<ActXform::None>(x, seq, in, nullptr, scratch);
+    quantize_scratch<ActXform::None>(x, seq, in, nullptr, scratch,
+                                     need_sumx);
     g_qs_quantize_ns.fetch_add(now_ns() - tq,
                                std::memory_order_relaxed);
     for (size_t i = 0; i < specs.size(); i++)
@@ -2713,6 +2811,7 @@ void HkvCache::read_v(int64_t pos, int64_t h, float * out) const {
 Graph::Graph(const Model & model, Config cfg) : model_(model), cfg_(cfg) {
     if ((int64_t) cfg_.layer_types.size() != cfg_.n_layers())
         fail("layer_types size != n_layers");
+    by_name_.reserve(model_.tensors.size() * 2);
     for (auto & t : model_.tensors) by_name_[t.name] = &t;
     tile_baseline_ = prefill_tiles_snapshot();
 }
