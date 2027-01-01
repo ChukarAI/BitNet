@@ -113,6 +113,9 @@ struct HkvCache {
     // overflow beyond the hot window. Call after attention for
     // those positions has been computed.
     void append(const float * k, const float * v, int64_t n);
+    // Reserve capacity for `positions` total positions so decode
+    // appends do not allocate after warmup.
+    void reserve(int64_t positions);
     // Dequantized K or V at absolute position pos, head h:
     // writes head_dim fp32 values to out.
     void read_k(int64_t pos, int64_t h, float * out) const;
@@ -245,11 +248,116 @@ struct GraphStats {
     uint64_t forward_calls = 0;
     uint64_t forward_tokens = 0;
 };
+// Heterogeneous worker profile. weights[i] is worker i's relative
+// throughput (big core 1.0, little core e.g. 0.35); cores[i] is the
+// CPU worker i pins itself to (-1 = inherit the caller's mask).
+// Row/element work is pulled in chunks sized by weight, so a
+// little core never receives an equal share and a faster worker
+// naturally takes more chunks. Empty vectors restore equal
+// weights and inherited affinity. Worker 0 is the calling thread;
+// its affinity stays the caller's responsibility.
+void set_quant_worker_profile(std::vector<double> weights,
+                              std::vector<int> cores);
+std::vector<double> quant_worker_weights();
+std::vector<int> quant_worker_cores();
+// Deterministic weighted split of [0, n), boundaries aligned to
+// grain (except the last). Exposed for tests and profile reports.
+std::vector<std::pair<int64_t, int64_t>> weighted_ranges(
+    int64_t n, const std::vector<double> & weights, int64_t grain);
+
+// Decode rows processed together at seq == 1: 2, 4, or 0 = auto
+// (default; four on NEON and for I8 on AVX2, two for AVX2
+// I4/dual where four measured slower). The toggle exists for
+// interleaved A/B gates in one process; per-row accumulation
+// order is identical either way.
+void set_decode_rows(int rows);
+int decode_rows();
 
 std::vector<float> quant_linear(const Tensor & t,
                                 const std::vector<float> & x, int64_t seq,
                                 int64_t in, int64_t out,
                                 const std::vector<float> * bias);
+// Same, writing into a caller-owned buffer whose capacity is
+// reused (hot-path allocation gate). x and y must not alias.
+void quant_linear_into(const Tensor & t,
+                       const std::vector<float> & x, int64_t seq,
+                       int64_t in, int64_t out,
+                       const std::vector<float> * bias,
+                       std::vector<float> & y);
+
+// ---- Stage profile (Dory speed gates) ---------------------------
+// Exclusive stage times sum with the residual (Other exclusive)
+// to the forward wall time. residual_fraction() must stay <= 0.02
+// for a profile to be decision-grade, and profile on/off wall
+// medians must differ by <= 1% (checked by the bench harness).
+enum class ProfileStage : int {
+    Embedding, Norms, ConditioningHeads, ConditioningApply,
+    Adapter, GdpProj, GdpConv, GdpState, GdpOut,
+    AttentionQkv, AttentionKv, AttentionScore,
+    MlpGateUp, MlpAct, MlpDown, Seam, Residual,
+    QuantBody, QuantRestI8, QuantRestI4, ActivationQuant,
+    LmHead, ThreadWait, Other, Count
+};
+const char * profile_stage_name(ProfileStage stage);
+
+struct StageStats {
+    uint64_t calls = 0;
+    uint64_t inclusive_ns = 0;
+    uint64_t exclusive_ns = 0;
+    uint64_t bytes_read = 0;   // logical quant/embedding/
+                               // conditioning bytes (not small
+                               // norm/bias tensors)
+    uint64_t alloc_count = 0;  // fed by profile_note_allocation
+    uint64_t alloc_bytes = 0;
+};
+
+struct Profile {
+    bool enabled = false;
+    uint64_t wall_ns = 0;      // summed forward wall time
+    uint64_t forwards = 0;
+    std::array<StageStats, (size_t) ProfileStage::Count> stages{};
+    uint64_t quant_calls = 0;
+    uint64_t barrier_dispatches = 0;
+    // Per-worker quant rows and busy time (imbalance evidence).
+    std::array<uint64_t, 16> worker_rows{};
+    std::array<uint64_t, 16> worker_busy_ns{};
+    const StageStats & stage(ProfileStage s) const {
+        return stages[(size_t) s];
+    }
+    double residual_fraction() const {
+        if (!wall_ns) return 0;
+        return (double) stage(ProfileStage::Other).exclusive_ns
+             / (double) wall_ns;
+    }
+    uint64_t alloc_count() const {
+        uint64_t n = 0;
+        for (auto & st : stages) n += st.alloc_count;
+        return n;
+    }
+};
+// Allocation hook for bench/test binaries that interpose global
+// operator new: records into the innermost active profile stage
+// on this thread. No-op when no profile is active.
+void profile_note_allocation(uint64_t bytes);
+
+// Logical weight-traffic accounting (Dory definition): input
+// layers once, recurrent layers per loop, output layers once,
+// lm_head once, one embedding row, global rest once per token.
+// rest_int8 logical bytes are codes + 4 B gp per started group
+// (no code padding), so the real file loop2 total after
+// conditioning precompute is exactly 2,762,848,320 B.
+struct Traffic {
+    uint64_t body = 0;         // dual_gptq + int4_gptq visits
+    uint64_t rest = 0;         // rest visits, heads excluded if
+                               // precomputed, precomp read added
+    uint64_t lm_head = 0;
+    uint64_t embedding_row = 0;
+    uint64_t conditioning_heads = 0;  // gross, before precompute
+    uint64_t conditioning_read = 0;   // fp16 vectors, if precomp
+    uint64_t adapter = 0;      // down+up visits (inside rest)
+    uint64_t rest_i8 = 0;      // rest_int8 visits (inside rest)
+    uint64_t total = 0;
+};
 
 // Several linears sharing one input: activations are quantized
 // once and reused (GDP v/k/q/a/b/z and attn q/k/v share h).
@@ -292,6 +400,17 @@ class Graph {
     bool fast_kernels() const { return fast_; }
 
     Cache make_cache(int64_t loops) const;
+    // Create/reserve every attention/GDP cache entry for up to
+    // `positions` total positions (hot-path allocation gate).
+    void reserve_cache(Cache & cache, int64_t positions) const;
+
+    Traffic logical_traffic(int64_t loops,
+                            bool conditioning_precomputed) const;
+
+    void set_profile_enabled(bool on);
+    bool profile_enabled() const { return profile_.enabled; }
+    const Profile & profile() const { return profile_; }
+    void reset_profile();
 
     // Precompute conditioning head vectors for every conditioned
     // layer and every (loops, loop index) pair, stored fp16.
@@ -322,6 +441,10 @@ class Graph {
     // logits nobody reads skip the lm_head read entirely).
     std::vector<float> forward(const std::vector<int64_t> & tokens,
                                Cache & cache, int logits = 0) const;
+    // Same, reusing the caller's output buffer capacity.
+    void forward_into(const std::vector<int64_t> & tokens,
+                      Cache & cache, int logits,
+                      std::vector<float> & out) const;
 
     // Counters (see GraphStats). stats_ is mutable because
     // forward()/lin()/cond_vectors() are const; the tile counts
@@ -336,6 +459,7 @@ class Graph {
     const Model & model_;
     Config cfg_;
     bool fast_ = true;
+    mutable Profile profile_;
     std::map<std::string, const Tensor *> by_name_;
     // (layer, loops, loop index) -> fp16 [scale, shift, adapter_gate,
     // branch_gate] concatenated: hidden*3 + adapter_rank values.
@@ -363,6 +487,28 @@ class Graph {
     mutable std::map<std::string, std::vector<float>> conv_wt_;
     mutable std::map<std::string, std::vector<float>> exp_alog_;
     mutable std::vector<float> softplus_alpha_;
+    // Reused hot-path workspace: after a warmup forward at the
+    // same seq/loops, forward_into performs no heap allocation
+    // (Dory hot-path gate). Buffers only grow. Graph is therefore
+    // single-threaded per instance, as the caches already imply.
+    struct Workspace {
+        std::vector<float> h, low, adapt, mid;
+        std::vector<float> q, k, v, att;
+        std::vector<float> v_proj, k_proj, q_proj, mixed;
+        std::vector<float> conv_in, conv, a_proj, b_proj;
+        std::vector<float> out, z, gated, normed;
+        std::vector<float> fwd_a, fwd_b, input_h, state;
+        std::vector<float> loop_input, x_a, x_b, proj, hidden;
+        std::vector<float> embed_row, bias_copy, xt;
+        std::vector<float> k_all, v_all;
+        std::array<std::vector<float>, 16> attn_scores;
+        std::vector<const std::vector<float> *> conds;
+        std::vector<QuantGroupSpec> group_specs;
+        std::vector<std::vector<float>> group_outs;
+        std::vector<float> group_tmp;
+        std::string pre, wname;
+    };
+    mutable Workspace ws_;
 
     // Dequantized tensor by name. Small tensors (norms, biases,
     // conv, a_log: n_codes <= 1M) are dequantized once and cached;
@@ -372,6 +518,11 @@ class Graph {
     // another w() call. Throws on a dropped tensor before any
     // cache lookup, so freeing heads still fails closed.
     const std::vector<float> & w(const std::string & name) const;
+    // Reused name scratch (no hot-path string allocation). The
+    // returned reference is overwritten by the next tmp_name call.
+    const std::string & tmp_name(const char * name) const;
+    const std::string & tmp_name(const std::string & pre,
+                                 const char * suffix) const;
     // Linear by tensor name: fast quantized path when enabled and
     // the tensor is N9/I4/I8, reference dequantize otherwise.
     std::vector<float> lin(const std::string & wname,
@@ -387,6 +538,19 @@ class Graph {
                    std::vector<std::vector<float>> & outs,
                    const std::vector<float *> & y_outs = {},
                    const std::vector<int64_t> & y_strides = {}) const;
+    void lin_group_into(const std::string & pre,
+                        const char * const * suffixes,
+                        const int64_t * outs_dim, int n,
+                        const std::vector<float> & x, int64_t seq,
+                        int64_t in, float * const * y_outs,
+                        const int64_t * y_strides) const;
+    void lin_into(const std::string & wname,
+                  const std::vector<float> & x, int64_t seq,
+                  int64_t in, int64_t out,
+                  const std::string * bias_name,
+                  ActXform xform,
+                  const std::vector<float> * col_mul,
+                  std::vector<float> & y) const;
     const std::vector<float> & conditioner(double progress,
                                            double budget) const;
     void warm_loop_caches();
@@ -400,10 +564,10 @@ class Graph {
                       const std::vector<float> *& shift,
                       const std::vector<float> *& adapter_gate,
                       const std::vector<float> *& branch_gate) const;
-    std::vector<float> run_layer(int64_t layer, const std::vector<float> & x,
-                                 int64_t seq, int64_t loops, int64_t loop_idx,
-                                 const std::vector<float> * cond,
-                                 Cache & cache) const;
+    void run_layer(int64_t layer, const std::vector<float> & x,
+                   int64_t seq, int64_t loops, int64_t loop_idx,
+                   const std::vector<float> * cond,
+                   Cache & cache, std::vector<float> & y) const;
 };
 
 }  // namespace tucy

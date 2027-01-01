@@ -4,7 +4,11 @@
 // Usage: test_tucy_graph <fixture.sdt> <expected.json>
 #include "tucy_graph.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdlib>
+#include <new>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -12,6 +16,48 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+// Allocation gate interposition: counts every heap allocation
+// while enabled and feeds the profile stage hook.
+std::atomic<bool> g_count_allocs{false};
+std::atomic<uint64_t> g_alloc_count{0};
+namespace {
+void note_alloc(std::size_t n) {
+    if (g_count_allocs.load(std::memory_order_relaxed)) {
+        g_alloc_count.fetch_add(1, std::memory_order_relaxed);
+        tucy::profile_note_allocation(n);
+    }
+}
+}  // namespace
+void * operator new(std::size_t n) {
+    note_alloc(n);
+    void * p = std::malloc(n ? n : 1);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+void * operator new[](std::size_t n) { return operator new(n); }
+void * operator new(std::size_t n, std::align_val_t a) {
+    note_alloc(n);
+    void * p = nullptr;
+    if (posix_memalign(&p, (size_t) a, n ? n : 1) != 0)
+        throw std::bad_alloc();
+    return p;
+}
+void * operator new[](std::size_t n, std::align_val_t a) {
+    return operator new(n, a);
+}
+void operator delete(void * p) noexcept { std::free(p); }
+void operator delete[](void * p) noexcept { std::free(p); }
+void operator delete(void * p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void * p, std::size_t) noexcept { std::free(p); }
+void operator delete(void * p, std::align_val_t) noexcept { std::free(p); }
+void operator delete[](void * p, std::align_val_t) noexcept { std::free(p); }
+void operator delete(void * p, std::size_t, std::align_val_t) noexcept {
+    std::free(p);
+}
+void operator delete[](void * p, std::size_t, std::align_val_t) noexcept {
+    std::free(p);
+}
 
 namespace {
 // Minimal JSON number-array extraction for the fixture file: finds
@@ -581,6 +627,174 @@ int main(int argc, char ** argv) {
                                             - after2[i]));
         check("arena repack twice", e_a2, 0.0);
         graph.set_fast_kernels(false);
+    }
+    // Dory speed gates: exact decode rows, weighted workers,
+    // staged profile residual, conditioning head executions,
+    // hot-path allocation, logical traffic identity.
+    {
+        graph.set_fast_kernels(true);
+        tucy::set_quant_threads(2);
+        auto greedy = [&](int rows, std::vector<int64_t> & ids,
+                          std::vector<float> & all_logits) {
+            tucy::set_decode_rows(rows);
+            auto c = graph.make_cache(2);
+            graph.reserve_cache(c, 64);
+            std::vector<float> logits;
+            int64_t tok = tokens[0];
+            for (int step = 0; step < 20; step++) {
+                graph.forward_into({tok}, c, 1, logits);
+                all_logits.insert(all_logits.end(), logits.begin(),
+                                  logits.end());
+                tok = (int64_t) (std::max_element(logits.begin(),
+                                                  logits.end())
+                                 - logits.begin());
+                ids.push_back(tok);
+            }
+        };
+        std::vector<int64_t> ids2, ids4;
+        std::vector<float> lg2, lg4;
+        greedy(2, ids2, lg2);
+        greedy(4, ids4, lg4);
+        double row_diff = 0;
+        for (size_t i = 0; i < lg2.size(); i++)
+            row_diff = std::max(row_diff,
+                                (double) std::fabs(lg2[i] - lg4[i]));
+        std::printf("gate decode rows2 vs rows4 ids_same=%d "
+                    "logits_maxdiff=%.3e\n",
+                    ids2 == ids4 ? 1 : 0, row_diff);
+        if (ids2 != ids4 || row_diff > 0.00025) fails++;
+
+        // Weighted worker shares: not equal, exact same logits.
+        auto ranges = tucy::weighted_ranges(1000, {1.0, 0.35}, 4);
+        if (ranges.size() == 2)
+            std::printf("gate weighted_ranges [0,%lld) [%lld,%lld)\n",
+                        (long long) ranges[0].second,
+                        (long long) ranges[1].first,
+                        (long long) ranges[1].second);
+        if (ranges.size() != 2 || ranges[0].first != 0
+                || ranges[0].second != ranges[1].first
+                || ranges[1].second != 1000
+                || ranges[0].second - ranges[0].first
+                       <= ranges[1].second - ranges[1].first)
+            fails++;
+        tucy::set_quant_worker_profile({1.0, 0.35}, {-1, -1});
+        std::vector<int64_t> ids_w;
+        std::vector<float> lg_w;
+        greedy(4, ids_w, lg_w);
+        double w_diff = 0;
+        for (size_t i = 0; i < lg4.size(); i++)
+            w_diff = std::max(w_diff,
+                              (double) std::fabs(lg4[i] - lg_w[i]));
+        std::printf("gate weighted workers ids_same=%d "
+                    "logits_maxdiff=%.3e\n",
+                    ids4 == ids_w ? 1 : 0, w_diff);
+        if (ids4 != ids_w || w_diff > 0.00025) fails++;
+        tucy::set_quant_worker_profile({}, {});
+        tucy::set_quant_threads(2);
+
+        // Profile + conditioning + allocation, after warmup.
+        {
+            auto warm = graph.make_cache(2);
+            graph.reserve_cache(warm, 64);
+            std::vector<float> out;
+            for (int i = 0; i < 8; i++)
+                graph.forward_into({tokens[(size_t) i]}, warm, 1, out);
+            auto warm_pre = graph.make_cache(2);
+            graph.reserve_cache(warm_pre, 64);
+            graph.forward_into(first5, warm_pre, 1, out);
+        }
+        graph.set_profile_enabled(true);
+        graph.reset_profile();
+        graph.reset_stats();
+        {
+            auto c = graph.make_cache(2);
+            graph.reserve_cache(c, 64);
+            std::vector<float> out;
+            for (int i = 0; i < 8; i++)
+                graph.forward_into({tokens[(size_t) i]}, c, 1, out);
+            auto cpre = graph.make_cache(2);
+            graph.reserve_cache(cpre, 64);
+            graph.forward_into(first5, cpre, 1, out);
+        }
+        const tucy::Profile & prof = graph.profile();
+        auto stats = graph.stats();
+        std::printf("gate profile residual=%.4f%% wall_ms=%.3f "
+                    "forwards=%llu cond_head_exec=%llu hits=%llu "
+                    "lm_head_rows=%llu quant_calls=%llu "
+                    "dispatches=%llu worker_rows=%llu,%llu\n",
+                    prof.residual_fraction() * 100,
+                    prof.wall_ns / 1e6,
+                    (unsigned long long) prof.forwards,
+                    (unsigned long long)
+                        stats.conditioning_head_executions,
+                    (unsigned long long)
+                        stats.conditioning_precomputed_hits,
+                    (unsigned long long) stats.lm_head_rows,
+                    (unsigned long long) prof.quant_calls,
+                    (unsigned long long) prof.barrier_dispatches,
+                    (unsigned long long) prof.worker_rows[0],
+                    (unsigned long long) prof.worker_rows[1]);
+        if (prof.residual_fraction() > 0.02) fails++;
+        if (stats.conditioning_head_executions != 0) fails++;
+        if (stats.conditioning_precomputed_hits == 0) fails++;
+        if (stats.lm_head_rows != 9) fails++;
+        if (prof.quant_calls == 0) fails++;
+        for (int i = 0; i < (int) tucy::ProfileStage::Count; i++) {
+            const auto & st = prof.stages[(size_t) i];
+            if (!st.calls) continue;
+            std::printf("  stage %-20s calls=%llu excl_ms=%.3f "
+                        "bytes=%llu\n",
+                        tucy::profile_stage_name(
+                            (tucy::ProfileStage) i),
+                        (unsigned long long) st.calls,
+                        st.exclusive_ns / 1e6,
+                        (unsigned long long) st.bytes_read);
+        }
+        graph.reset_profile();
+        {
+            auto c = graph.make_cache(2);
+            graph.reserve_cache(c, 64);
+            std::vector<float> out;
+            out.reserve((size_t) cfg.vocab);
+            std::vector<int64_t> one = {tokens[0]};
+            g_alloc_count.store(0);
+            g_count_allocs.store(true);
+            for (int i = 0; i < 5; i++) {
+                one[0] = tokens[(size_t) i];
+                graph.forward_into(one, c, 1, out);
+            }
+            g_count_allocs.store(false);
+        }
+        std::printf("gate hot allocations decode5 global=%llu "
+                    "profile=%llu\n",
+                    (unsigned long long) g_alloc_count.load(),
+                    (unsigned long long) graph.profile().alloc_count());
+        if (g_alloc_count.load() != 0) fails++;
+        if (graph.profile().alloc_count() != 0) fails++;
+        graph.set_profile_enabled(false);
+
+        auto tr_before = graph.logical_traffic(2, false);
+        auto tr_after = graph.logical_traffic(2, true);
+        std::printf("gate traffic fixture before=%llu after=%llu "
+                    "body=%llu rest=%llu lm=%llu embed=%llu "
+                    "heads=%llu adapter=%llu rest_i8=%llu\n",
+                    (unsigned long long) tr_before.total,
+                    (unsigned long long) tr_after.total,
+                    (unsigned long long) tr_after.body,
+                    (unsigned long long) tr_after.rest,
+                    (unsigned long long) tr_after.lm_head,
+                    (unsigned long long) tr_after.embedding_row,
+                    (unsigned long long) tr_after.conditioning_heads,
+                    (unsigned long long) tr_after.adapter,
+                    (unsigned long long) tr_after.rest_i8);
+        if (tr_after.total != tr_after.body + tr_after.rest
+                                  + tr_after.lm_head
+                                  + tr_after.embedding_row)
+            fails++;
+        if (!(tr_after.total < tr_before.total)) fails++;
+        if (tr_after.conditioning_heads == 0) fails++;
+        graph.set_fast_kernels(false);
+        tucy::set_quant_threads(1);
     }
 
     // Real-config accounting constants (no real weights loaded).

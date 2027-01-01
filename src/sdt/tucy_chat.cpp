@@ -70,6 +70,8 @@ struct Options {
     int prefill_threads = 0;  // 0 = same as threads
     int ngram = 0;  // 0 = off; 1..4 draft tokens, greedy only
     int prefill_tile = 0;  // 0 = row-outer (default), 4/8/16 cap
+    std::string worker_weights;  // comma list, overrides default
+    std::string worker_cores;    // comma list, -1 = inherit
     int max_new = 512;
     double temperature = 0.0;  // package default: greedy
     double top_p = 1.0;
@@ -130,6 +132,76 @@ bool pin_cores(int n) {
 #endif
 }
 
+// Heterogeneous worker profile for an 8-core big+little phone
+// (big cores 6,7 weight 1.0; little cores 0..5 weight 0.35, a
+// tunable starting ratio, not a measured phone claim). Work is
+// pulled in weight-sized chunks, never split equally between
+// big and little cores. Returns false when the topology is not
+// the known 8-core one, leaving equal weights/inherited masks.
+bool set_phone_worker_profile(int workers) {
+#if defined(__linux__)
+    if (sysconf(_SC_NPROCESSORS_ONLN) != 8 || workers < 1
+            || workers > 8)
+        return false;
+    std::vector<double> weights;
+    std::vector<int> cores;
+    for (int i = 0; i < workers; i++) {
+        if (i < 2) {
+            weights.push_back(1.0);
+            cores.push_back(6 + i);
+        } else {
+            weights.push_back(0.35);
+            cores.push_back(i - 2);
+        }
+    }
+    tucy::set_quant_worker_profile(weights, cores);
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(6, &set);
+    return sched_setaffinity(0, sizeof(set), &set) == 0;
+#else
+    (void) workers;
+    return false;
+#endif
+}
+
+bool parse_csv_doubles(const std::string & text,
+                       std::vector<double> & out) {
+    out.clear();
+    size_t at = 0;
+    while (at <= text.size()) {
+        size_t comma = text.find(',', at);
+        std::string part = text.substr(
+            at, comma == std::string::npos ? comma : comma - at);
+        if (part.empty()) return false;
+        char * end = nullptr;
+        double v = std::strtod(part.c_str(), &end);
+        if (!end || *end != '\0' || !(v > 0) || !std::isfinite(v))
+            return false;
+        out.push_back(v);
+        if (comma == std::string::npos) break;
+        at = comma + 1;
+    }
+    return !out.empty() && out.size() <= 16;
+}
+bool parse_csv_ints(const std::string & text, std::vector<int> & out) {
+    out.clear();
+    size_t at = 0;
+    while (at <= text.size()) {
+        size_t comma = text.find(',', at);
+        std::string part = text.substr(
+            at, comma == std::string::npos ? comma : comma - at);
+        if (part.empty()) return false;
+        char * end = nullptr;
+        long v = std::strtol(part.c_str(), &end, 10);
+        if (!end || *end != '\0' || v < -1 || v >= 1024) return false;
+        out.push_back((int) v);
+        if (comma == std::string::npos) break;
+        at = comma + 1;
+    }
+    return !out.empty() && out.size() <= 16;
+}
+
 // Prefill is compute-bound (weights are read once per chunk for
 // every token in it), unlike decode which is traffic-bound on
 // the two big cores. --prefill-threads N (opt-in, default off)
@@ -137,18 +209,24 @@ bool pin_cores(int n) {
 // count for the prefill chunks only, then restores the exact
 // saved mask and thread count for decode (pool workers apply
 // the dispatching thread's mask to themselves per job, so they
-// re-pin with it). Equal row partitions
-// over unequal cores may not pay on every device, so this stays
+// re-pin with it). Weighted chunk pulling gives little cores
+// smaller shares; whether widening pays is still device-bound,
+// so this stays
 // opt-in until phone-measured; results are identical either
 // way because every parallel stage writes disjoint ranges.
 struct PrefillThreads {
     int saved_threads;
+    std::vector<double> saved_weights;
+    std::vector<int> saved_cores;
     bool active = false;
 #if defined(__linux__)
     cpu_set_t saved_mask;
     bool have_mask = false;
 #endif
-    explicit PrefillThreads(int n) : saved_threads(tucy::quant_threads()) {
+    explicit PrefillThreads(int n)
+        : saved_threads(tucy::quant_threads()),
+          saved_weights(tucy::quant_worker_weights()),
+          saved_cores(tucy::quant_worker_cores()) {
         if (n <= 0 || n == saved_threads) return;
         if (n < saved_threads) {
             // Fewer prefill workers than decode: no affinity
@@ -181,11 +259,13 @@ struct PrefillThreads {
             return;
         }
 #endif
-        tucy::set_quant_threads(n);
+        if (!set_phone_worker_profile(n))
+            tucy::set_quant_threads(n);
         active = true;
     }
     ~PrefillThreads() {
         if (!active) return;
+        tucy::set_quant_worker_profile(saved_weights, saved_cores);
         tucy::set_quant_threads(saved_threads);
 #if defined(__linux__)
         if (have_mask)
@@ -335,6 +415,11 @@ std::string take_emittable(std::string & pending, bool final) {
 struct Sampler {
     const Options & opt;
     std::mt19937_64 rng;
+    // Reused scratch: pick() allocates nothing after warmup.
+    std::vector<float> work;
+    std::vector<int64_t> idx;
+    std::vector<double> probs;
+    std::vector<char> seen;
     explicit Sampler(const Options & o)
         : opt(o), rng(o.seed ? o.seed : std::random_device{}()) {}
 
@@ -363,8 +448,10 @@ struct Sampler {
         return pick(std::move(copy), generated);
     }
 
-    int64_t pick(std::vector<float> logits,
+    int64_t pick(const std::vector<float> & logits_in,
                  const std::vector<int64_t> & generated) {
+        work = logits_in;
+        std::vector<float> & logits = work;
         // Added tokens (ids below 1000 in this package) are
         // control tokens, not chat text: only the stop ids 11
         // and 13 may be picked; <s>, <|im_start|>, <think>,
@@ -373,19 +460,25 @@ struct Sampler {
              id++)
             if (id != 11 && id != 13) logits[(size_t) id] = -1e30f;
         if (opt.rep_penalty != 1.0) {
-            std::set<int64_t> seen(generated.begin(), generated.end());
-            for (int64_t id : seen) {
+            if (seen.size() < logits.size())
+                seen.assign(logits.size(), 0);
+            for (int64_t id : generated) {
                 if (id < 0 || id >= (int64_t) logits.size()) continue;
+                if (seen[(size_t) id]) continue;
+                seen[(size_t) id] = 1;
                 float & v = logits[(size_t) id];
                 v = v > 0 ? v / (float) opt.rep_penalty
                           : v * (float) opt.rep_penalty;
             }
+            for (int64_t id : generated)
+                if (id >= 0 && id < (int64_t) logits.size())
+                    seen[(size_t) id] = 0;
         }
         if (opt.temperature <= 0.0) {
             return (int64_t) (std::max_element(logits.begin(), logits.end()) -
                               logits.begin());
         }
-        std::vector<int64_t> idx(logits.size());
+        idx.resize(logits.size());
         for (size_t i = 0; i < idx.size(); i++) idx[i] = (int64_t) i;
         size_t keep = idx.size();
         if (opt.top_k > 0) keep = std::min(keep, (size_t) opt.top_k);
@@ -395,7 +488,7 @@ struct Sampler {
                           });
         idx.resize(keep);
         double mx = logits[(size_t) idx[0]];
-        std::vector<double> probs(keep);
+        probs.resize(keep);
         double sum = 0;
         for (size_t i = 0; i < keep; i++) {
             probs[i] = std::exp((logits[(size_t) idx[i]] - mx) /
@@ -440,6 +533,8 @@ struct Chat {
     int64_t ngram_rounds = 0, ngram_drafted = 0, ngram_accepted = 0;
     int64_t gate_rounds = 0, gate_accepted = 0;
     int64_t gate_cooldown_until = -1;  // history size
+    std::vector<float> last_logits, scratch_logits;
+    std::vector<int64_t> part_ids, one_id{0};
 
     Chat(const Options & o, tucy::Graph & g, const tucy::Tokenizer & t,
          int64_t loops)
@@ -499,24 +594,25 @@ struct Chat {
         std::vector<int64_t> ids = tokenizer.encode(text);
         prompt_tokens = (int64_t) ids.size();
         history.insert(history.end(), ids.begin(), ids.end());
+        graph.reserve_cache(cache, cache.positions + prompt_tokens
+                                       + opt.max_new + 1);
         // Prefill in chunks: forward returns logits for every
         // position, and only the last row is needed, so a long
         // prompt must not allocate [seq][vocab] floats at once.
-        std::vector<float> last;
+        std::vector<float> & last = last_logits;
         const size_t kChunk = 64;
         {
         PrefillThreads prefill_threads(opt.prefill_threads);
         for (size_t at = 0; at < ids.size(); at += kChunk) {
             size_t n = std::min(kChunk, ids.size() - at);
-            std::vector<int64_t> part(ids.begin() + (ptrdiff_t) at,
-                                      ids.begin() + (ptrdiff_t) (at + n));
+            part_ids.assign(ids.begin() + (ptrdiff_t) at,
+                            ids.begin() + (ptrdiff_t) (at + n));
             // Only the final prompt position needs logits; earlier
             // chunks skip the lm_head read entirely (logits=2),
             // the last chunk computes one row (logits=1).
             bool final_chunk = at + n >= ids.size();
-            std::vector<float> logits =
-                graph.forward(part, cache, final_chunk ? 1 : 2);
-            if (final_chunk) last = std::move(logits);
+            graph.forward_into(part_ids, cache, final_chunk ? 1 : 2,
+                               final_chunk ? last : scratch_logits);
         }
         }  // restore decode threads/affinity before generating
         auto p1 = Clock::now();
@@ -577,7 +673,8 @@ struct Chat {
                 draft = propose_draft(k);
             }
             if (draft.empty()) {
-                last = graph.forward({next}, cache);
+                one_id[0] = next;
+                graph.forward_into(one_id, cache, 1, last);
                 pending_token = sampler.pick_row(
                     last.data(), (int64_t) last.size(), generated);
                 pending_in_cache = false;
@@ -641,7 +738,8 @@ struct Chat {
         // final token (stop id, or last generated token at
         // max_new) so the next turn sees the complete reply.
         if (feed_last >= 0) {
-            graph.forward({feed_last}, cache, 2);
+            one_id[0] = feed_last;
+            graph.forward_into(one_id, cache, 2, scratch_logits);
             // Stop token enters history here; a max_new token
             // was already pushed at emission.
             if (stop == "stop_token") history.push_back(feed_last);
@@ -668,6 +766,9 @@ void usage(const char * argv0) {
         "  --prefill-tile N   prefill tile cap 0/4/8/16 (default 0:\n"
         "                     row-outer; tile is opt-in for A/B,\n"
         "                     phone tile speed unmeasured)\n"
+        "  --worker-weights W comma weights per worker (big 1.0,\n"
+        "                     little e.g. 0.35; sets thread count)\n"
+        "  --worker-cores C   comma CPU per worker (-1 inherit)\n"
         "  --max-new N        max generated tokens per turn (default 512)\n"
         "  --ngram K          exact n-gram draft verify, K=1..4\n"
         "                     (default off, greedy only)\n"
@@ -718,6 +819,8 @@ int main(int argc, char ** argv) {
             }
             opt.prefill_tile = (int) v;
         }
+        else if (a == "--worker-weights") opt.worker_weights = next_arg("--worker-weights");
+        else if (a == "--worker-cores") opt.worker_cores = next_arg("--worker-cores");
         else if (a == "--max-new") opt.max_new = (int) num("--max-new");
         else if (a == "--ngram") opt.ngram = (int) num("--ngram");
         else if (a == "--temp") opt.temperature = num("--temp");
@@ -787,8 +890,44 @@ int main(int argc, char ** argv) {
         return 2;
     }
 
-    tucy::set_quant_threads(opt.threads);
-    bool pinned = pin_cores(opt.threads);
+    bool pinned = false;
+    if (!opt.worker_weights.empty() || !opt.worker_cores.empty()) {
+        std::vector<double> weights;
+        std::vector<int> cores;
+        if (!opt.worker_weights.empty()
+                && !parse_csv_doubles(opt.worker_weights, weights)) {
+            std::fprintf(stderr, "bad --worker-weights\n");
+            return 2;
+        }
+        if (!opt.worker_cores.empty()
+                && !parse_csv_ints(opt.worker_cores, cores)) {
+            std::fprintf(stderr, "bad --worker-cores\n");
+            return 2;
+        }
+        if (weights.empty()) weights.assign(cores.size(), 1.0);
+        if (cores.empty()) cores.assign(weights.size(), -1);
+        if (weights.size() != cores.size()) {
+            std::fprintf(stderr,
+                         "--worker-weights/--worker-cores size mismatch\n");
+            return 2;
+        }
+        opt.threads = (int) weights.size();
+        tucy::set_quant_worker_profile(weights, cores);
+        pinned = false;
+#if defined(__linux__)
+        if (cores[0] >= 0) {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            CPU_SET(cores[0], &set);
+            pinned = sched_setaffinity(0, sizeof(set), &set) == 0;
+        }
+#endif
+    } else if (opt.threads > 2 && set_phone_worker_profile(opt.threads)) {
+        pinned = true;
+    } else {
+        tucy::set_quant_threads(opt.threads);
+        pinned = opt.threads == 2 && pin_cores(2);
+    }
     tucy::set_prefill_tile(opt.prefill_tile);
 
     try {

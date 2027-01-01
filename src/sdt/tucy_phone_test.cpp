@@ -47,17 +47,24 @@ const std::vector<int64_t> kPrompt = {
 
 int64_t argmax_rep(const std::vector<float> & logits,
                    const std::vector<int64_t> & generated) {
-    std::set<int64_t> seen(generated.begin(), generated.end());
+    thread_local std::vector<char> seen;
+    if (seen.size() < logits.size()) seen.assign(logits.size(), 0);
+    for (int64_t id : generated)
+        if (id >= 0 && id < (int64_t) logits.size())
+            seen[(size_t) id] = 1;
     int64_t best = 0;
     float best_v = -1e30f;
     for (int64_t i = 0; i < (int64_t) logits.size(); i++) {
         float v = logits[(size_t) i];
-        if (seen.count(i)) v = v > 0 ? v / 1.05f : v * 1.05f;
+        if (seen[(size_t) i]) v = v > 0 ? v / 1.05f : v * 1.05f;
         if (v > best_v) {
             best_v = v;
             best = i;
         }
     }
+    for (int64_t id : generated)
+        if (id >= 0 && id < (int64_t) logits.size())
+            seen[(size_t) id] = 0;
     return best;
 }
 
@@ -101,8 +108,26 @@ int main(int argc, char ** argv) {
     int threads = argc > 3 ? std::atoi(argv[3]) : 2;
     max_new = std::max(1, std::min(max_new, 128));
     threads = std::max(1, std::min(threads, 8));
-    tucy::set_quant_threads(threads);
-    bool pinned = pin_cores(threads);
+    bool pinned = false;
+    if (threads > 2
+#if defined(__linux__)
+            && sysconf(_SC_NPROCESSORS_ONLN) == 8
+#endif
+            ) {
+        // Weighted big+little shares (big 6,7 = 1.0, little
+        // 0..5 = 0.35 starting ratio), never an equal split.
+        std::vector<double> weights;
+        std::vector<int> cores;
+        for (int i = 0; i < threads; i++) {
+            weights.push_back(i < 2 ? 1.0 : 0.35);
+            cores.push_back(i < 2 ? 6 + i : i - 2);
+        }
+        tucy::set_quant_worker_profile(weights, cores);
+        pinned = pin_cores(2);
+    } else {
+        tucy::set_quant_threads(threads);
+        pinned = threads == 2 && pin_cores(2);
+    }
 
     try {
         auto t0 = Clock::now();
@@ -136,14 +161,18 @@ int main(int argc, char ** argv) {
             (unsigned long long) arena, kPrompt.size());
         std::fflush(stdout);
 
+        std::vector<float> last, step;
+        std::vector<int64_t> one{0};
         for (int64_t loops : {1, 2, 4}) {
             auto cache = graph.make_cache(loops);
+            graph.reserve_cache(cache, (int64_t) kPrompt.size()
+                                           + max_new + 1);
             graph.reset_stats();
             tucy::reset_quant_stats();
             auto p0 = Clock::now();
             // Prefill needs only the last position's logits
             // (logits=1): one lm_head row, not seq rows.
-            std::vector<float> last = graph.forward(kPrompt, cache, 1);
+            graph.forward_into(kPrompt, cache, 1, last);
             auto p1 = Clock::now();
             std::vector<int64_t> generated;
             int64_t next = argmax_rep(last, generated);
@@ -156,8 +185,8 @@ int main(int argc, char ** argv) {
             auto d0 = Clock::now();
             while ((int) generated.size() < max_new &&
                    std::strcmp(stop, "max_new") == 0) {
-                std::vector<float> step =
-                    graph.forward({generated.back()}, cache);
+                one[0] = generated.back();
+                graph.forward_into(one, cache, 1, step);
                 next = argmax_rep(step, generated);
                 if (next == 11 || next == 13) {
                     stop = "stop_token";

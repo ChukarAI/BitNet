@@ -581,7 +581,8 @@ std::vector<float> dequantize(const Tensor & t) {
     return out;
 }
 
-std::vector<float> dequantize_row(const Tensor & t, int64_t row) {
+void dequantize_row_into(const Tensor & t, int64_t row,
+                         std::vector<float> & out) {
     if (t.shape.size() != 2) fail("dequantize_row needs 2D tensor " + t.name);
     int64_t rows = t.shape[0], cols = t.shape[1];
     if (row < 0 || row >= rows) fail("dequantize_row row range " + t.name);
@@ -596,12 +597,12 @@ std::vector<float> dequantize_row(const Tensor & t, int64_t row) {
         if (t.n_codes % 128 != 0 || t.resident_size() < need)
             fail("dequantize_row resident size for " + t.name);
     }
-    std::vector<float> out((size_t) cols);
+    out.resize((size_t) cols);
     const uint8_t * r = t.data();
     uint64_t base = (uint64_t) row * (uint64_t) cols;
     if (t.kind == Kind::F32) {
         std::memcpy(out.data(), r + base * 4, (size_t) cols * 4);
-        return out;
+        return;
     }
     if (t.kind == Kind::RawBf16) {
         for (int64_t i = 0; i < cols; ++i) {
@@ -609,7 +610,7 @@ std::vector<float> dequantize_row(const Tensor & t, int64_t row) {
             uint32_t bits = ((uint32_t) r[2*idx] | ((uint32_t) r[2*idx+1] << 8)) << 16;
             std::memcpy(&out[(size_t) i], &bits, 4);
         }
-        return out;
+        return;
     }
     // Quantized kinds: groups of 128 consecutive flat codes.
     uint64_t groups = t.n_codes / 128;
@@ -663,6 +664,11 @@ std::vector<float> dequantize_row(const Tensor & t, int64_t row) {
             out[(size_t) i] = p0 * (float) (int8_t) codes[j] + p1;
         }
     }
+}
+
+std::vector<float> dequantize_row(const Tensor & t, int64_t row) {
+    std::vector<float> out;
+    dequantize_row_into(t, row, out);
     return out;
 }
 

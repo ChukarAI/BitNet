@@ -73,5 +73,8 @@ std::vector<float> dequantize(const Tensor & t);
 // Dequantize a single row of a 2D tensor (embedding lookup) without
 // materializing the whole matrix. Exact same values as dequantize.
 std::vector<float> dequantize_row(const Tensor & t, int64_t row);
+// Same, reusing caller buffer capacity (hot embedding lookup).
+void dequantize_row_into(const Tensor & t, int64_t row,
+                         std::vector<float> & out);
 
 }  // namespace tucy

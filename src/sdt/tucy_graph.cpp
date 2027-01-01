@@ -15,6 +15,7 @@
 #include <thread>
 #include <chrono>
 #include <map>
+#include <ctime>
 
 #if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
 #include <arm_neon.h>
@@ -105,6 +106,217 @@ void set_prefill_tile(int tile) {
 int prefill_tile() { return g_prefill_tile.load(); }
 
 namespace {
+std::atomic<double> g_worker_weights[16];
+std::atomic<int> g_worker_cores[16];
+std::atomic<int> g_decode_rows{0};  // 0 = auto per kind/arch
+struct WorkerProfileInit {
+    WorkerProfileInit() {
+        for (int i = 0; i < 16; i++) {
+            g_worker_weights[i].store(1.0);
+            g_worker_cores[i].store(-1);
+        }
+    }
+} g_worker_profile_init;
+}  // namespace
+
+void set_quant_worker_profile(std::vector<double> weights,
+                              std::vector<int> cores) {
+    for (int i = 0; i < 16; i++) {
+        double w = i < (int) weights.size() ? weights[(size_t) i] : 1.0;
+        if (!(w > 0.0) || !std::isfinite(w)) w = 1.0;
+        g_worker_weights[i].store(w, std::memory_order_relaxed);
+        int c = i < (int) cores.size() ? cores[(size_t) i] : -1;
+        g_worker_cores[i].store(c, std::memory_order_relaxed);
+    }
+    if (!weights.empty())
+        set_quant_threads((int) weights.size());
+}
+std::vector<double> quant_worker_weights() {
+    std::vector<double> out;
+    for (int i = 0; i < quant_threads(); i++)
+        out.push_back(g_worker_weights[i].load(std::memory_order_relaxed));
+    return out;
+}
+std::vector<int> quant_worker_cores() {
+    std::vector<int> out;
+    for (int i = 0; i < quant_threads(); i++)
+        out.push_back(g_worker_cores[i].load(std::memory_order_relaxed));
+    return out;
+}
+void set_decode_rows(int rows) {
+    g_decode_rows.store(rows <= 0 ? 0 : rows <= 2 ? 2 : 4,
+                        std::memory_order_relaxed);
+}
+int decode_rows() {
+    return g_decode_rows.load(std::memory_order_relaxed);
+}
+std::vector<std::pair<int64_t, int64_t>> weighted_ranges(
+        int64_t n, const std::vector<double> & weights, int64_t grain) {
+    std::vector<std::pair<int64_t, int64_t>> out;
+    if (n <= 0 || weights.empty()) return out;
+    if (grain < 1) grain = 1;
+    double total = 0;
+    for (double w : weights) total += (w > 0 && std::isfinite(w)) ? w : 1.0;
+    int64_t begin = 0;
+    double acc = 0;
+    for (size_t i = 0; i < weights.size(); i++) {
+        int64_t end;
+        if (i + 1 == weights.size()) {
+            end = n;
+        } else {
+            double w = (weights[i] > 0 && std::isfinite(weights[i]))
+                     ? weights[i] : 1.0;
+            acc += w;
+            end = (int64_t) std::llround((double) n * acc / total);
+            end = (end + grain / 2) / grain * grain;
+            end = std::max(begin, std::min(n, end));
+        }
+        out.emplace_back(begin, end);
+        begin = end;
+    }
+    return out;
+}
+
+const char * profile_stage_name(ProfileStage stage) {
+    static const char * names[] = {
+        "embedding", "norms", "conditioning_heads",
+        "conditioning_apply", "adapter", "gdp_proj", "gdp_conv",
+        "gdp_state", "gdp_out", "attention_qkv", "attention_kv",
+        "attention_score", "mlp_gate_up", "mlp_act", "mlp_down",
+        "seam", "residual", "quant_body", "quant_rest_i8",
+        "quant_rest_i4", "activation_quant", "lm_head",
+        "thread_wait", "other"};
+    int i = (int) stage;
+    return i >= 0 && i < (int) ProfileStage::Count ? names[i] : "?";
+}
+
+namespace {
+// Low-overhead profile clock: rdtsc / cntvct where available,
+// calibrated once when profiling is enabled. Scope cost is a
+// few ns, which is what keeps profile overhead under the 1%
+// gate on a ~900 ms decode token and on fixture forwards.
+std::atomic<double> g_ns_per_tick{0.0};
+inline uint64_t profile_ticks() {
+#if defined(__x86_64__) || defined(__i386__)
+    return __builtin_ia32_rdtsc();
+#elif defined(__aarch64__)
+    uint64_t v;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
+#endif
+}
+void calibrate_profile_clock() {
+    if (g_ns_per_tick.load(std::memory_order_relaxed) > 0) return;
+#if defined(__aarch64__)
+    uint64_t freq;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    if (freq) {
+        g_ns_per_tick.store(1e9 / (double) freq,
+                            std::memory_order_relaxed);
+        return;
+    }
+#endif
+#if defined(__x86_64__) || defined(__i386__) || defined(__aarch64__)
+    auto t0 = std::chrono::steady_clock::now();
+    uint64_t a = profile_ticks();
+    while (std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now() - t0).count() < 5) {
+    }
+    uint64_t b = profile_ticks();
+    double ns = (double) std::chrono::duration_cast<
+        std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    if (b > a) g_ns_per_tick.store(ns / (double) (b - a),
+                                   std::memory_order_relaxed);
+#else
+    g_ns_per_tick.store(1.0, std::memory_order_relaxed);
+#endif
+}
+inline uint64_t ticks_to_ns(uint64_t ticks) {
+    double f = g_ns_per_tick.load(std::memory_order_relaxed);
+    return f > 0 ? (uint64_t) ((double) ticks * f) : ticks;
+}
+
+struct ProfileFrame {
+    ProfileStage stage;
+    uint64_t start_ticks;
+    uint64_t child_ns;
+};
+thread_local Profile * g_active_profile = nullptr;
+thread_local ProfileFrame g_profile_stack[40];
+thread_local int g_profile_depth = 0;
+
+struct ProfileScope {
+    bool active = false;
+    ProfileScope(ProfileStage stage) {
+        if (!g_active_profile || g_profile_depth >= 40) return;
+        active = true;
+        g_profile_stack[g_profile_depth++] =
+            {stage, profile_ticks(), 0};
+        g_active_profile->stages[(size_t) stage].calls++;
+    }
+    void reset() {
+        if (!active) return;
+        active = false;
+        uint64_t ns = ticks_to_ns(
+            profile_ticks()
+            - g_profile_stack[g_profile_depth - 1].start_ticks);
+        ProfileFrame fr = g_profile_stack[--g_profile_depth];
+        StageStats & st =
+            g_active_profile->stages[(size_t) fr.stage];
+        st.inclusive_ns += ns;
+        st.exclusive_ns += ns > fr.child_ns ? ns - fr.child_ns : 0;
+        if (g_profile_depth > 0)
+            g_profile_stack[g_profile_depth - 1].child_ns += ns;
+    }
+    ~ProfileScope() { reset(); }
+    ProfileScope(const ProfileScope &) = delete;
+    ProfileScope & operator=(const ProfileScope &) = delete;
+};
+struct ProfileActivation {
+    Profile * prof = nullptr;
+    Profile * prev = nullptr;
+    uint64_t start_ticks = 0;
+    explicit ProfileActivation(Profile & p) {
+        if (!p.enabled || g_active_profile) return;
+        prof = &p;
+        prev = g_active_profile;
+        g_active_profile = prof;
+        start_ticks = profile_ticks();
+    }
+    ~ProfileActivation() {
+        if (!prof) return;
+        prof->wall_ns += ticks_to_ns(profile_ticks() - start_ticks);
+        prof->forwards++;
+        g_active_profile = prev;
+    }
+    ProfileActivation(const ProfileActivation &) = delete;
+    ProfileActivation & operator=(const ProfileActivation &) = delete;
+};
+inline void profile_add_bytes(ProfileStage stage, uint64_t bytes) {
+    if (g_active_profile)
+        g_active_profile->stages[(size_t) stage].bytes_read += bytes;
+}
+inline double worker_weight(int w) {
+    if (w < 0 || w >= 16) return 1.0;
+    double v = g_worker_weights[w].load(std::memory_order_relaxed);
+    return v > 0 && std::isfinite(v) ? v : 1.0;
+}
+}  // namespace
+
+void profile_note_allocation(uint64_t bytes) {
+    if (!g_active_profile || g_profile_depth <= 0) return;
+    StageStats & st = g_active_profile->stages[
+        (size_t) g_profile_stack[g_profile_depth - 1].stage];
+    st.alloc_count++;
+    st.alloc_bytes += bytes;
+}
+
+namespace {
 
 [[noreturn]] void fail(const std::string & msg) {
     throw std::runtime_error("tucy graph: " + msg);
@@ -171,11 +383,12 @@ float softplus(float x) {
 }
 
 // y[seq][out] = x[seq][in] @ W[out][in]^T (+ bias[out])
-std::vector<float> linear(const std::vector<float> & x, int64_t seq,
-                          int64_t in, const std::vector<float> & W,
-                          int64_t out, const std::vector<float> * bias) {
+void linear_into(const std::vector<float> & x, int64_t seq,
+                 int64_t in, const std::vector<float> & W,
+                 int64_t out, const std::vector<float> * bias,
+                 std::vector<float> & y) {
     if ((int64_t) W.size() != out * in) fail("linear weight size");
-    std::vector<float> y((size_t) seq * out);
+    y.resize((size_t) seq * out);
     for (int64_t s = 0; s < seq; s++)
         for (int64_t o = 0; o < out; o++) {
             const float * wrow = &W[(size_t) o * in];
@@ -184,7 +397,6 @@ std::vector<float> linear(const std::vector<float> & x, int64_t seq,
             for (int64_t i = 0; i < in; i++) acc += (double) wrow[i] * xrow[i];
             y[(size_t) s * out + o] = (float) acc;
         }
-    return y;
 }
 
 // Exact single weight from resident blocks (flat index), for the
@@ -249,30 +461,39 @@ float weight_at(const Tensor & t, uint64_t idx) {
 // (the next matrix follows within microseconds during decode)
 // and park on a condition variable after that, so an idle pool
 // does not burn a core. Dispatch is serialized so concurrent
-// callers cannot interleave jobs; the job object is written
+// callers cannot interleave jobs; the job pointer is written
 // before the release-store that bumps the generation, and a
 // worker reads it only after the matching acquire-load, once
-// its previous job is done.
+// its previous job is done. The job is a stack callable plus an
+// invoker function pointer: no std::function, no allocation in
+// the hot dispatch path.
 struct QuantPool {
     std::mutex m;
     std::condition_variable cv_start, cv_done;
-    std::function<void(int)> job;
+    void * job_ctx = nullptr;
+    void (*job_invoke)(void *, int) = nullptr;
     std::atomic<int64_t> generation{0};
     std::atomic<int> done{0};
     std::atomic<int> active{0};  // workers in the current job
     std::vector<std::thread> threads;
 #if defined(__linux__)
-    // Affinity mask of the dispatching thread for the current
-    // job, written before the generation bump like `job`.
-    // Workers apply it to themselves before running, so a
-    // prefill that widens affinity to every core does not leave
-    // the decode worker unpinned on a little core afterwards:
-    // the next decode dispatch carries the restored big-core
-    // mask and the worker re-pins itself. Cached per worker so
-    // the syscall only runs when the mask actually changes.
+    // Affinity for the current job, written before the
+    // generation bump like the job. Per-worker cores from the
+    // worker profile win; otherwise workers inherit the
+    // dispatching thread's mask, so a prefill that widens
+    // affinity to every core does not leave the decode worker
+    // unpinned on a little core afterwards. Cached per worker
+    // so the syscall only runs when the mask actually changes.
     cpu_set_t job_mask;
     bool have_job_mask = false;
+    int job_cores[16];
+    bool have_job_cores = false;
 #endif
+    QuantPool() {
+#if defined(__linux__)
+        for (int i = 0; i < 16; i++) job_cores[i] = -1;
+#endif
+    }
     ~QuantPool() {
         {
             std::lock_guard<std::mutex> lk(m);
@@ -299,18 +520,8 @@ struct QuantPool {
                     int64_t gen = generation.load(std::memory_order_acquire);
                     if (gen < 0) return;
                     if (gen == seen || idx > active.load(std::memory_order_relaxed)) {
-                        // Spin, then park. The predicate is
-                        // rechecked under the mutex, and dispatch
-                        // notifies after bumping the generation,
-                        // so no wakeup is lost.
                         bool ready = false;
                         for (int spin = 0; spin < 6000; spin++) {
-                            // Yield periodically: pure spinning
-                            // starves the dispatching thread when
-                            // cores are contended (measured a-proj
-                            // 8x slower under VM load); on the
-                            // phone the two decode threads are
-                            // pinned to separate big cores.
                             if ((spin & 63) == 63)
                                 std::this_thread::yield();
                             else
@@ -337,22 +548,34 @@ struct QuantPool {
                         }
                     }
                     seen = gen;
-                    std::function<void(int)> j = job;
+                    void * ctx = job_ctx;
+                    void (*invoke)(void *, int) = job_invoke;
 #if defined(__linux__)
-                    if (have_job_mask) {
+                    {
                         thread_local cpu_set_t applied;
                         thread_local bool have_applied = false;
-                        if (!have_applied
-                                || !CPU_EQUAL(&applied, &job_mask)) {
-                            if (sched_setaffinity(0, sizeof(job_mask),
-                                                  &job_mask) == 0) {
-                                applied = job_mask;
+                        cpu_set_t want;
+                        bool have_want = false;
+                        if (have_job_cores && idx < 16
+                                && job_cores[idx] >= 0) {
+                            CPU_ZERO(&want);
+                            CPU_SET(job_cores[idx], &want);
+                            have_want = true;
+                        } else if (have_job_mask) {
+                            want = job_mask;
+                            have_want = true;
+                        }
+                        if (have_want && (!have_applied
+                                || !CPU_EQUAL(&applied, &want))) {
+                            if (sched_setaffinity(0, sizeof(want),
+                                                  &want) == 0) {
+                                applied = want;
                                 have_applied = true;
                             }
                         }
                     }
 #endif
-                    j(idx);
+                    invoke(ctx, idx);
                     if (done.fetch_add(1, std::memory_order_acq_rel) + 1
                             >= active.load(std::memory_order_relaxed)) {
                         std::lock_guard<std::mutex> lk(m);
@@ -364,16 +587,27 @@ struct QuantPool {
     }
 };
 
-void run_parallel(int workers, const std::function<void(int)> & job) {
+template <typename Job>
+void run_parallel(int workers, Job && job) {
     static QuantPool pool;
     static std::mutex dispatch_m;
     std::lock_guard<std::mutex> dispatch(dispatch_m);
     if (workers <= 1) { job(0); return; }
+    if (g_active_profile) g_active_profile->barrier_dispatches++;
     pool.ensure(workers - 1);
-    pool.job = job;
+    pool.job_ctx = &job;
+    pool.job_invoke = [](void * ctx, int w) {
+        (*static_cast<Job *>(ctx))(w);
+    };
 #if defined(__linux__)
     pool.have_job_mask =
         sched_getaffinity(0, sizeof(pool.job_mask), &pool.job_mask) == 0;
+    pool.have_job_cores = false;
+    for (int i = 0; i < 16; i++) {
+        pool.job_cores[i] =
+            g_worker_cores[i].load(std::memory_order_relaxed);
+        if (pool.job_cores[i] >= 0) pool.have_job_cores = true;
+    }
 #endif
     pool.active.store(workers - 1, std::memory_order_relaxed);
     pool.done.store(0, std::memory_order_relaxed);
@@ -384,7 +618,9 @@ void run_parallel(int workers, const std::function<void(int)> & job) {
     pool.cv_start.notify_all();
     std::exception_ptr main_err;
     try { job(0); } catch (...) { main_err = std::current_exception(); }
-    // Spin briefly for the workers, then park.
+    // Main-thread wait for the workers is profiled as thread
+    // wait (imbalance evidence), not hidden inside the stage.
+    ProfileScope wait_scope(ProfileStage::ThreadWait);
     for (int spin = 0; spin < 6000; spin++) {
         if (pool.done.load(std::memory_order_acquire)
                 >= pool.active.load(std::memory_order_relaxed))
@@ -402,41 +638,58 @@ void run_parallel(int workers, const std::function<void(int)> & job) {
                 >= pool.active.load(std::memory_order_relaxed);
         });
     }
-    pool.job = nullptr;
+    pool.job_ctx = nullptr;
+    pool.job_invoke = nullptr;
     if (main_err) std::rethrow_exception(main_err);
 }
 
-// Split [0, n) into contiguous ranges over the quant worker pool.
-// Prefill (seq > 1) scales every serial graph stage by seq:
-// activation quantization, GDP state updates, attention, conv and
-// elementwise work were all single-threaded while only the matmul
-// rows were parallel, so prefill ran at decode speed on the phone
-// (32 tokens in 22 s vs decode 1.1 tok/s, loop4). Ranges are
-// disjoint by construction at every call site, and each element
-// keeps its exact serial arithmetic and order, so results are
-// bit-identical; only the thread that computes an element
-// changes. Small n stays serial: dispatch is not free.
-void parallel_ranges(int64_t n, int64_t grain,
-                     const std::function<void(int64_t, int64_t)> & fn) {
-    int workers = quant_threads();
-    if (workers <= 1 || n < grain * 2) { fn(0, n); return; }
+// Split [0, n) over the quant worker pool by pulling chunks
+// sized by worker weight: a big core pulls larger chunks and
+// more of them, a little core smaller chunks, never an equal
+// share. Ranges are disjoint by construction at every call
+// site, and each element keeps its exact serial arithmetic and
+// order, so results are bit-identical; only the thread that
+// computes an element changes. Small n stays serial: dispatch
+// is not free.
+template <typename Fn>
+void parallel_ranges_w(int64_t n, int64_t grain, Fn && fn) {
+    int workers = std::min(quant_threads(), 16);
+    if (workers <= 1 || n < grain * 2) { fn(0, 0, n); return; }
     workers = (int) std::min<int64_t>(workers, (n + grain - 1) / grain);
-    if (workers <= 1) { fn(0, n); return; }
-    std::vector<std::exception_ptr> errors((size_t) workers);
-    int64_t chunk = (n + workers - 1) / workers;
+    if (workers <= 1) { fn(0, 0, n); return; }
+    std::exception_ptr errors[16];
     // Large elementwise ranges (silu/sigmoid) split on a
     // multiple of 8 so slice boundaries keep the same
     // vector/scalar element split as the serial form and
-    // results stay bit-identical at any worker count.
-    if (n >= 8192) chunk = (chunk + 7) & ~7LL;
+    // results stay bit-identical at any worker count. The unit
+    // is otherwise 1 (not grain) so a little core's chunk is
+    // really smaller than a big core's, never floored equal.
+    int64_t align = n >= 8192 ? 8 : 1;
+    int64_t base = std::max<int64_t>(
+        align, (n / (workers * 16) + align - 1) / align * align);
+    std::atomic<int64_t> next{0};
     run_parallel(workers, [&](int w) {
-        int64_t begin = w * chunk;
-        int64_t end = std::min(n, begin + chunk);
-        if (begin >= end) return;
-        try { fn(begin, end); }
-        catch (...) { errors[(size_t) w] = std::current_exception(); }
+        int64_t chunk = std::max<int64_t>(
+            align, (int64_t) std::llround((double) base
+                                          * worker_weight(w)));
+        chunk = (chunk + align - 1) / align * align;
+        try {
+            for (;;) {
+                int64_t begin = next.fetch_add(
+                    chunk, std::memory_order_relaxed);
+                if (begin >= n) break;
+                fn(w, begin, std::min(n, begin + chunk));
+            }
+        } catch (...) { errors[w] = std::current_exception(); }
     });
-    for (auto & e : errors) if (e) std::rethrow_exception(e);
+    for (int w = 0; w < workers; w++)
+        if (errors[w]) std::rethrow_exception(errors[w]);
+}
+
+template <typename Fn>
+void parallel_ranges(int64_t n, int64_t grain, Fn && fn) {
+    parallel_ranges_w(n, grain,
+                      [&](int, int64_t b, int64_t e) { fn(b, e); });
 }
 
 // float dot with vector accumulators (GDP state read/write,
@@ -938,6 +1191,7 @@ template <ActXform XF>
 static void quantize_scratch(const std::vector<float> & x, int64_t seq,
                              int64_t in, const float * col_mul,
                              QuantScratch & scratch) {
+    ProfileScope ascope(ProfileStage::ActivationQuant);
     int64_t nchunk = in / 32;
     scratch.dy.resize((size_t) seq * nchunk);
     scratch.sumq.resize((size_t) seq * nchunk);
@@ -1126,6 +1380,7 @@ static void quantize_scratch(const std::vector<float> & x, int64_t seq,
         parallel_ranges(seq, 2, quantize_tokens);
     else
         quantize_tokens(0, seq);
+    ascope.reset();
 
 }
 
@@ -1140,6 +1395,22 @@ static std::vector<float> quant_linear_xform(
                                 float * y_out = nullptr,
                                 int64_t y_stride = 0) {
     uint64_t qs_t0 = now_ns();
+    // Profile stage by scheme/name: body int4/dual, rest I8
+    // (adapter included), rest I4 (a/b proj), lm_head separate.
+    // Counted here so the shared-quantize group path is included.
+    ProfileStage qstage = ProfileStage::QuantBody;
+    if (t.kind == Kind::I8) qstage = ProfileStage::QuantRestI8;
+    else if (t.scheme == "rest_int4") qstage = ProfileStage::QuantRestI4;
+    ProfileScope qscope(qstage);
+    if (g_active_profile) {
+        g_active_profile->quant_calls++;
+        // lm_head bytes stay attributed to the lm_head stage
+        // (its scope wraps this call in forward); the time here
+        // is quant_body exclusive under it.
+        profile_add_bytes(t.name == "lm_head.weight"
+                              ? ProfileStage::LmHead : qstage,
+                          t.resident_bytes);
+    }
     const int64_t ystride = y_stride > 0 ? y_stride : out;
     if constexpr (XF == ActXform::ColMul) if (!col_mul)
         fail("quant_linear ColMul without multipliers");
@@ -1477,8 +1748,7 @@ static std::vector<float> quant_linear_xform(
             yptr[(size_t) s * ystride + o] = (float) acc[(size_t) s];
     }
     };
-    // Decode (seq == 1) two rows at a time (four for I8, whose
-    // codes need no decode), chunk by chunk: the
+    // Decode (seq == 1) four rows at a time, chunk by chunk: the
     // activation loads and dy are shared by both rows and code
     // registers stay small (the group-at-a-time form above holds
     // 16 code vectors for N9, leaving no room for a second row).
@@ -1498,7 +1768,7 @@ static std::vector<float> quant_linear_xform(
         const __m128i avmask = _mm_set1_epi8(0xF);
         const __m128i aveight = _mm_set1_epi8(8);
 #endif
-        auto decode_rows = [&](auto rows_ic, int64_t o) {
+        auto decode_row_block = [&](auto rows_ic, int64_t o) {
             constexpr int ROWS = decltype(rows_ic)::value;
             double accr[4];
             for (int row = 0; row < ROWS; row++) {
@@ -1667,22 +1937,37 @@ static std::vector<float> quant_linear_xform(
                 yptr[(size_t) (o + row)] = (float) accr[row];
         };
         int64_t o = o_begin;
-        if (t.kind == Kind::I8) {
-            // I8 codes are plain loads (no tbl/nibble decode), so
-            // four rows share the activation loads with register
-            // room to spare: facc x4 + qa/qb x4 + code x2 on NEON.
-            // Per-row accumulation order is unchanged.
+        // Auto: four rows on NEON (sdot/tbl, 32 registers; the
+        // phone target of the Dory design) and for I8 on AVX2.
+        // AVX2 I4/dual four-row measured slower on x86
+        // (interleaved A/B, lm_head -26% threads=1), so x86
+        // keeps two rows there; set_decode_rows(4) forces it.
+        int rows_target = decode_rows();
+        if (rows_target == 0) {
+#if defined(TUCY_NEON_DOT)
+            rows_target = 4;
+#else
+            rows_target = t.kind == Kind::I8 ? 4 : 2;
+#endif
+        }
+        if (rows_target >= 4) {
+            // Four rows (I4/dual/I8) share activation loads and
+            // dy; code decode per row is unchanged and per-row
+            // accumulation order is identical to the two-row
+            // form, so results are bit-identical.
+            // set_decode_rows(2) restores the old form for
+            // interleaved A/B gates.
             for (; o + 3 < o_end; o += 4)
-                decode_rows(std::integral_constant<int, 4>{}, o);
+                decode_row_block(std::integral_constant<int, 4>{}, o);
             if (o + 2 < o_end) {
-                decode_rows(std::integral_constant<int, 3>{}, o);
+                decode_row_block(std::integral_constant<int, 3>{}, o);
                 o += 3;
             }
         }
         for (; o + 1 < o_end; o += 2)
-            decode_rows(std::integral_constant<int, 2>{}, o);
+            decode_row_block(std::integral_constant<int, 2>{}, o);
         if (o < o_end)
-            decode_rows(std::integral_constant<int, 1>{}, o);
+            decode_row_block(std::integral_constant<int, 1>{}, o);
     };
 #endif
 #if defined(TUCY_NEON_DOT) || defined(__AVX2__)
@@ -2009,55 +2294,84 @@ static std::vector<float> quant_linear_xform(
         // activation quantization above.
         run_rows(o_begin, o_end);
     };
-    int workers = std::min<int64_t>(quant_threads(), out);
+    int workers = (int) std::min<int64_t>(
+        std::min<int64_t>(quant_threads(), 16), out);
     if (workers <= 1 || out < 64) {
+        if (g_active_profile)
+            g_active_profile->worker_rows[0] += (uint64_t) out;
         run_range(0, out);
     } else {
-        // Dynamic row blocks instead of one static half per
-        // worker: with unequal cores (A715 + A510 beyond 2
-        // threads) a static equal partition finishes at the
-        // slowest core's pace, while interleaved blocks let
-        // fast cores take more rows and merge the weight
-        // streams in time. Block size is a multiple of 4 rows
-        // so I8 four-row groups stay aligned.
-        std::vector<std::exception_ptr> errors((size_t) workers);
-        // Large-seq prefill with 2 equal workers keeps static
-        // halves: interleaved blocks measured slower at seq=32
-        // on x86 (both workers traverse the whole matrix, TLB
-        // and prefetch locality lost). Dynamic blocks are for
-        // decode/verify and for unequal cores beyond 2 threads.
-        if (seq > 8 && workers <= 2) {
+        // Weighted chunk pulling: chunk rows scale with worker
+        // weight (big core larger chunks, little core smaller),
+        // and faster workers pull more chunks, so unequal cores
+        // never finish at the slowest core's pace. Adapter down
+        // (256 rows) uses small chunks so no worker idles on a
+        // long tail. Large-seq prefill with two equal workers
+        // keeps static halves instead: interleaved blocks
+        // measured slower at seq=32 on x86 (both workers traverse
+        // the whole matrix, TLB and prefetch locality lost).
+        // Per-row math is unchanged either way.
+        std::exception_ptr errors[16];  // stack: no hot alloc
+        // Capture the profile pointer on the calling thread:
+        // g_active_profile is thread_local and null on workers.
+        Profile * prof = g_active_profile;
+        if (seq > 8 && workers <= 2
+                && worker_weight(0) == 1.0
+                && (workers < 2 || worker_weight(1) == 1.0)) {
             int64_t chunk = (out + workers - 1) / workers;
             run_parallel(workers, [&](int w) {
                 int64_t begin = w * chunk;
                 int64_t end = std::min(out, begin + chunk);
                 if (begin >= end) return;
+                uint64_t busy0 = prof ? profile_ticks() : 0;
                 try { run_range(begin, end); }
                 catch (...) {
-                    errors[(size_t) w] = std::current_exception();
+                    errors[w] = std::current_exception();
+                }
+                if (prof && w < 16) {
+                    prof->worker_rows[(size_t) w]
+                        += (uint64_t) (end - begin);
+                    prof->worker_busy_ns[(size_t) w]
+                        += ticks_to_ns(profile_ticks() - busy0);
                 }
             });
-            for (auto & e : errors) if (e) std::rethrow_exception(e);
-            qs_record(t, seq, out, qs_t0);
-            return y_storage;
-        }
-        int64_t block = std::max<int64_t>(
-            4, ((out / (workers * 24)) + 3) / 4 * 4);
-        std::atomic<int64_t> next_block{0};
-        run_parallel(workers, [&](int w) {
-            try {
-                for (;;) {
-                    int64_t begin =
-                        next_block.fetch_add(block,
-                                             std::memory_order_relaxed);
-                    if (begin >= out) break;
-                    run_range(begin, std::min(out, begin + block));
+        } else {
+            bool adapter_down =
+                t.name.find("loop_conditioning.down_proj")
+                    != std::string::npos;
+            int64_t base = adapter_down
+                ? 16
+                : std::max<int64_t>(4,
+                      (out / (workers * 16) + 3) / 4 * 4);
+            std::atomic<int64_t> next{0};
+            run_parallel(workers, [&, prof](int w) {
+                int64_t chunk = std::max<int64_t>(
+                    1, (int64_t) std::llround((double) base
+                                              * worker_weight(w)));
+                uint64_t busy0 = prof ? profile_ticks() : 0;
+                int64_t rows_done = 0;
+                try {
+                    for (;;) {
+                        int64_t begin = next.fetch_add(
+                            chunk, std::memory_order_relaxed);
+                        if (begin >= out) break;
+                        int64_t end = std::min(out, begin + chunk);
+                        run_range(begin, end);
+                        rows_done += end - begin;
+                    }
+                } catch (...) {
+                    errors[w] = std::current_exception();
                 }
-            } catch (...) {
-                errors[(size_t) w] = std::current_exception();
-            }
-        });
-        for (auto & e : errors) if (e) std::rethrow_exception(e);
+                if (prof && w < 16) {
+                    prof->worker_rows[(size_t) w]
+                        += (uint64_t) rows_done;
+                    prof->worker_busy_ns[(size_t) w]
+                        += ticks_to_ns(profile_ticks() - busy0);
+                }
+            });
+        }
+        for (int w = 0; w < workers; w++)
+            if (errors[w]) std::rethrow_exception(errors[w]);
     }
     qs_record(t, seq, out, qs_t0);
     return y_storage;
@@ -2090,14 +2404,40 @@ void quant_linear_group(const std::vector<QuantGroupSpec> & specs,
         outs[i] = quant_linear_xform<ActXform::None>(
             *specs[i].t, x, seq, in, specs[i].out, specs[i].bias,
             nullptr, &scratch, specs[i].y_out, specs[i].y_stride);
+
+}
+
+template <ActXform XF>
+static void quant_linear_xform_into(
+                                const Tensor & t,
+                                const std::vector<float> & x, int64_t seq,
+                                int64_t in, int64_t out,
+                                const std::vector<float> * bias,
+                                const float * col_mul,
+                                std::vector<float> & y) {
+    if (&x == &y) fail("quant_linear_into x/y alias");
+    y.resize((size_t) seq * out);
+    quant_linear_xform<XF>(t, x, seq, in, out, bias, col_mul,
+                           nullptr, y.data(), out);
+}
+
+
+void quant_linear_into(const Tensor & t,
+                       const std::vector<float> & x, int64_t seq,
+                       int64_t in, int64_t out,
+                       const std::vector<float> * bias,
+                       std::vector<float> & y) {
+    quant_linear_xform_into<ActXform::None>(t, x, seq, in, out, bias,
+                                            nullptr, y);
 }
 
 std::vector<float> quant_linear(const Tensor & t,
                                 const std::vector<float> & x, int64_t seq,
                                 int64_t in, int64_t out,
                                 const std::vector<float> * bias) {
-    return quant_linear_xform<ActXform::None>(t, x, seq, in, out, bias,
-                                              nullptr);
+    std::vector<float> y;
+    quant_linear_into(t, x, seq, in, out, bias, y);
+    return y;
 }
 
 namespace {
@@ -2143,8 +2483,13 @@ void HkvCache::append(const float * k, const float * v, int64_t n) {
     if (n <= 0) return;
     int64_t hd = kv_heads * head_dim;
     size_t base = hot_k.size();
-    hot_k.resize(base + (size_t) n * hd);
-    hot_v.resize(base + (size_t) n * hd);
+    size_t need_hot = base + (size_t) n * hd;
+    if (hot_k.capacity() < need_hot)
+        hot_k.reserve(std::max(need_hot, hot_k.capacity() * 2));
+    if (hot_v.capacity() < need_hot)
+        hot_v.reserve(std::max(need_hot, hot_v.capacity() * 2));
+    hot_k.resize(need_hot);
+    hot_v.resize(need_hot);
     // Vector bf16 pack with exactly f32_to_bf16 rounding
     // (round-to-nearest-even on the dropped bits, NaN quieted).
     auto pack_bf16 = [](const float * src, uint16_t * dst, int64_t cnt) {
@@ -2216,8 +2561,14 @@ void HkvCache::append(const float * k, const float * v, int64_t n) {
         // token per attention cache in decode.
         size_t code_base = codes.size();
         size_t scale_base = scales.size();
-        codes.resize(code_base + (size_t) excess * kv_heads * head_dim);
-        scales.resize(scale_base + (size_t) excess * kv_heads);
+        size_t need_codes = code_base + (size_t) excess * kv_heads * head_dim;
+        size_t need_scales = scale_base + (size_t) excess * kv_heads;
+        if (codes.capacity() < need_codes)
+            codes.reserve(std::max(need_codes, codes.capacity() * 2));
+        if (scales.capacity() < need_scales)
+            scales.reserve(std::max(need_scales, scales.capacity() * 2));
+        codes.resize(need_codes);
+        scales.resize(need_scales);
         for (int64_t p = 0; p < excess; p++)
             for (int64_t h = 0; h < kv_heads; h++) {
                 const uint16_t * vec = &src[(size_t) hot_offset
@@ -2395,47 +2746,53 @@ const std::vector<float> & Graph::w(const std::string & name) const {
     return scratch_w_;
 }
 
-std::vector<float> Graph::lin(const std::string & wname,
-                              const std::vector<float> & x, int64_t seq,
-                              int64_t in, int64_t out,
-                              const std::string * bias_name,
-                              ActXform xform,
-                              const std::vector<float> * col_mul) const {
+void Graph::lin_into(const std::string & wname,
+                     const std::vector<float> & x, int64_t seq,
+                     int64_t in, int64_t out,
+                     const std::string * bias_name,
+                     ActXform xform,
+                     const std::vector<float> * col_mul,
+                     std::vector<float> & y) const {
     auto it = by_name_.find(wname);
     if (it == by_name_.end()) fail("missing tensor " + wname);
     if (wname == "lm_head.weight") stats_.lm_head_passes++;
     const Tensor & t = *it->second;
-    std::vector<float> bias_copy;
     const std::vector<float> * bp = nullptr;
     if (bias_name) {
         const std::vector<float> & b = w(*bias_name);
         // A large bias would sit in the w() scratch slot and be
-        // overwritten by the weight lookup below; copy that case.
-        if (b.size() > (1u << 20)) { bias_copy = b; bp = &bias_copy; }
-        else bp = &b;
+        // overwritten by the weight lookup below; copy that case
+        // into reused workspace.
+        if (b.size() > (1u << 20)) {
+            ws_.bias_copy = b;
+            bp = &ws_.bias_copy;
+        } else bp = &b;
     }
     if (fast_ && (t.kind == Kind::N9 || t.kind == Kind::I4
                   || t.kind == Kind::I8)) {
         const float * cm = col_mul ? col_mul->data() : nullptr;
         switch (xform) {
             case ActXform::Relu2:
-                return quant_linear_xform<ActXform::Relu2>(
-                    t, x, seq, in, out, bp, cm);
+                quant_linear_xform_into<ActXform::Relu2>(
+                    t, x, seq, in, out, bp, cm, y);
+                return;
             case ActXform::ColMul:
-                return quant_linear_xform<ActXform::ColMul>(
-                    t, x, seq, in, out, bp, cm);
+                quant_linear_xform_into<ActXform::ColMul>(
+                    t, x, seq, in, out, bp, cm, y);
+                return;
             default:
-                return quant_linear_xform<ActXform::None>(
-                    t, x, seq, in, out, bp, cm);
+                quant_linear_xform_into<ActXform::None>(
+                    t, x, seq, in, out, bp, cm, y);
+                return;
         }
     }
     if (xform != ActXform::None) {
         if (xform == ActXform::ColMul && !col_mul)
             fail("lin ColMul without multipliers");
-        std::vector<float> xt = x;
-        for (int64_t s = 0; s < seq; s++)
+        ws_.xt = x;
+        for (int64_t s2 = 0; s2 < seq; s2++)
             for (int64_t i = 0; i < in; i++) {
-                float & v = xt[(size_t) s * in + i];
+                float & v = ws_.xt[(size_t) s2 * in + i];
                 if (xform == ActXform::Relu2) {
                     v = std::max(v, 0.0f);
                     v = v * v;
@@ -2443,9 +2800,21 @@ std::vector<float> Graph::lin(const std::string & wname,
                     v = v * (*col_mul)[(size_t) i];
                 }
             }
-        return linear(xt, seq, in, w(wname), out, bp);
+        linear_into(ws_.xt, seq, in, w(wname), out, bp, y);
+        return;
     }
-    return linear(x, seq, in, w(wname), out, bp);
+    linear_into(x, seq, in, w(wname), out, bp, y);
+}
+
+std::vector<float> Graph::lin(const std::string & wname,
+                              const std::vector<float> & x, int64_t seq,
+                              int64_t in, int64_t out,
+                              const std::string * bias_name,
+                              ActXform xform,
+                              const std::vector<float> * col_mul) const {
+    std::vector<float> y;
+    lin_into(wname, x, seq, in, out, bias_name, xform, col_mul, y);
+    return y;
 }
 
 
@@ -2498,11 +2867,122 @@ void Graph::lin_group(const std::vector<std::string> & wnames,
     }
 }
 
+// Shared-quantize group into caller buffers with reused scratch:
+// no string/vector allocation on the hot path (lin_group's
+// initializer-list form allocates per call). Falls back to
+// per-tensor lin_into on the reference path.
+void Graph::lin_group_into(const std::string & pre,
+                           const char * const * suffixes,
+                           const int64_t * outs_dim, int n,
+                           const std::vector<float> & x, int64_t seq,
+                           int64_t in, float * const * y_outs,
+                           const int64_t * y_strides) const {
+    bool groupable = fast_ && in % 128 == 0;
+    ws_.group_specs.resize((size_t) n);
+    for (int i = 0; i < n; i++) {
+        auto it = by_name_.find(tmp_name(pre, suffixes[i]));
+        if (it == by_name_.end())
+            fail("missing tensor " + pre + suffixes[i]);
+        ws_.group_specs[(size_t) i].t = it->second;
+        ws_.group_specs[(size_t) i].out = outs_dim[i];
+        ws_.group_specs[(size_t) i].bias = nullptr;
+        ws_.group_specs[(size_t) i].y_out = y_outs[i];
+        ws_.group_specs[(size_t) i].y_stride = y_strides[i];
+        if (it->second->kind != Kind::N9
+                && it->second->kind != Kind::I4
+                && it->second->kind != Kind::I8)
+            groupable = false;
+    }
+    if (groupable) {
+        quant_linear_group(ws_.group_specs, x, seq, in,
+                           ws_.group_outs);
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        std::vector<float> & y = ws_.group_tmp;
+        lin_into(tmp_name(pre, suffixes[i]), x, seq, in, outs_dim[i],
+                 nullptr, ActXform::None, nullptr, y);
+        int64_t stride = y_strides[i] > 0 ? y_strides[i] : outs_dim[i];
+        for (int64_t s2 = 0; s2 < seq; s2++)
+            std::memcpy(y_outs[i] + (size_t) s2 * stride,
+                        &y[(size_t) s2 * outs_dim[i]],
+                        sizeof(float) * (size_t) outs_dim[i]);
+    }
+}
+
 Cache Graph::make_cache(int64_t loops) const {
     if (loops < 1 || loops > cfg_.max_loops) fail("loops out of range");
     Cache c;
     c.loops = loops;
     return c;
+}
+
+void HkvCache::reserve(int64_t positions) {
+    if (kv_heads <= 0 || head_dim <= 0 || positions <= 0) return;
+    int64_t hd = kv_heads * head_dim;
+    hot_k.reserve((size_t) (hot + 1024) * hd);
+    hot_v.reserve((size_t) (hot + 1024) * hd);
+    cold_k.reserve((size_t) positions * hd);
+    cold_v.reserve((size_t) positions * hd);
+    cold_k_scale.reserve((size_t) positions * kv_heads);
+    cold_v_scale.reserve((size_t) positions * kv_heads);
+}
+
+void Graph::reserve_cache(Cache & cache, int64_t positions) const {
+    if (cache.loops < 1 || cache.loops > cfg_.max_loops)
+        fail("cache loops out of range; use make_cache");
+    for (int64_t layer = 0; layer < cfg_.n_layers(); layer++) {
+        int64_t loop_begin = 0, loop_end = 1;
+        if (layer >= cfg_.n_input
+                && layer < cfg_.n_input + cfg_.n_recurrent) {
+            loop_begin = 0;
+            loop_end = cache.loops;
+        } else if (layer >= cfg_.n_input + cfg_.n_recurrent) {
+            loop_begin = cache.loops - 1;
+            loop_end = cache.loops;
+        }
+        const std::string & type = cfg_.layer_types[(size_t) layer];
+        for (int64_t loop = loop_begin; loop < loop_end; loop++) {
+            if (type == "full_attention") {
+                auto & kv = cache.attn[std::make_pair(layer, loop)];
+                if (kv.kv_heads == 0) {
+                    kv.hot = cfg_.hkv_hot;
+                    kv.kv_heads = cfg_.kv_heads;
+                    kv.head_dim = cfg_.head_dim;
+                }
+                kv.reserve(positions);
+                int64_t past_cap = std::min<int64_t>(positions, 8192);
+                ws_.k_all.reserve((size_t) past_cap * cfg_.kv_heads
+                                  * cfg_.head_dim);
+                ws_.v_all.reserve((size_t) past_cap * cfg_.kv_heads
+                                  * cfg_.head_dim);
+                for (auto & sc : ws_.attn_scores)
+                    sc.reserve((size_t) positions + 1024);
+            } else if (type == "linear_attention") {
+                auto & st = cache.gdp[std::make_pair(layer, loop)];
+                int64_t keep = cfg_.conv_kernel - 1;
+                if (st.conv.empty())
+                    st.conv.assign((size_t) keep * cfg_.gdp_conv_dim(),
+                                   0.0f);
+                if (st.state.empty())
+                    st.state.assign((size_t) cfg_.gdp_value_heads
+                                        * cfg_.gdp_value_dim
+                                        * cfg_.gdp_key_dim,
+                                    0.0f);
+            }
+        }
+    }
+}
+
+const std::string & Graph::tmp_name(const char * name) const {
+    ws_.wname.assign(name);
+    return ws_.wname;
+}
+const std::string & Graph::tmp_name(const std::string & pre,
+                                    const char * suffix) const {
+    ws_.wname.assign(pre);
+    ws_.wname.append(suffix);
+    return ws_.wname;
 }
 
 const std::vector<float> & Graph::conditioner(double progress,
@@ -2511,6 +2991,7 @@ const std::vector<float> & Graph::conditioner(double progress,
     auto cit = conditioner_cache_.find(key);
     if (cit != conditioner_cache_.end()) return cit->second;
     stats_.conditioner_executions++;
+    ProfileScope cond_scope(ProfileStage::ConditioningHeads);
     int64_t d = cfg_.cond_hidden, half = d / 2;
     std::vector<float> x((size_t) 2 * d);
     auto embed = [&](double value, float * out) {
@@ -2574,6 +3055,7 @@ void Graph::cond_vectors(int64_t layer, int64_t loops, int64_t loop_idx,
     std::string pre = layer_prefix(layer) + "loop_conditioning.";
     auto head = [&](const char * name, int64_t out) {
         stats_.conditioning_head_executions++;
+        ProfileScope head_scope(ProfileStage::ConditioningHeads);
         std::string bn = pre + name + ".bias";
         return lin(pre + name + ".weight", cond, 1, cfg_.cond_hidden,
                    out, &bn);
@@ -2851,25 +3333,111 @@ uint64_t Graph::repack_execution_order(Model & model) {
     return total;
 }
 
-std::vector<float> Graph::run_layer(int64_t layer,
-                                    const std::vector<float> & x, int64_t seq,
-                                    int64_t loops, int64_t loop_idx,
-                                    const std::vector<float> * cond,
-                                    Cache & cache) const {
+void Graph::set_profile_enabled(bool on) {
+    if (on) calibrate_profile_clock();
+    profile_.enabled = on;
+}
+void Graph::reset_profile() {
+    bool on = profile_.enabled;
+    profile_ = Profile{};
+    profile_.enabled = on;
+}
+
+Traffic Graph::logical_traffic(int64_t loops,
+                               bool conditioning_precomputed) const {
+    if (loops < 1 || loops > cfg_.max_loops)
+        fail("logical_traffic loops out of range");
+    Traffic tr;
+    auto logical_bytes = [](const Tensor & t) -> uint64_t {
+        uint64_t n = t.n_codes;
+        uint64_t groups = (n + 127) / 128;
+        if (t.scheme == "raw") return n * 2;
+        if (t.scheme == "dual_gptq")
+            return groups * 68
+                 + (t.shape.empty() ? 0 : (uint64_t) t.shape[0] * 2);
+        if (t.scheme == "rest_int8") return n + groups * 4;
+        return groups * 68;  // int4_gptq/int4_vocab/rest_int4
+    };
+    for (const Tensor & t : model_.tensors) {
+        int64_t visits = 1;  // global rest once per token
+        const std::string & name = t.name;
+        const std::string layer_pre = "model.layers.";
+        if (name.rfind(layer_pre, 0) == 0) {
+            int64_t layer = std::stoll(name.substr(layer_pre.size()));
+            visits = (layer >= cfg_.n_input
+                      && layer < cfg_.n_input + cfg_.n_recurrent)
+                   ? loops : 1;
+        }
+        uint64_t bytes = logical_bytes(t) * (uint64_t) visits;
+        bool head = name.find(".loop_conditioning.gamma_head")
+                        != std::string::npos
+                 || name.find(".loop_conditioning.beta_head")
+                        != std::string::npos
+                 || name.find(".loop_conditioning.gate_head")
+                        != std::string::npos
+                 || name.find(".loop_conditioning.adapter_gate")
+                        != std::string::npos;
+        if (head) tr.conditioning_heads += bytes;
+        if (name == "model.embed_tokens.weight") {
+            tr.embedding_row = t.shape.empty() || t.shape[0] == 0
+                ? 0 : logical_bytes(t) / (uint64_t) t.shape[0];
+            continue;
+        }
+        if (name == "lm_head.weight") { tr.lm_head += bytes; continue; }
+        if (head && conditioning_precomputed) continue;
+        if (t.scheme == "dual_gptq" || t.scheme == "int4_gptq") {
+            tr.body += bytes;
+            continue;
+        }
+        tr.rest += bytes;
+        if (t.scheme == "rest_int8") tr.rest_i8 += bytes;
+        if (name.find(".loop_conditioning.down_proj")
+                != std::string::npos
+            || name.find(".loop_conditioning.up_proj")
+                != std::string::npos)
+            tr.adapter += bytes;
+    }
+    if (conditioning_precomputed) {
+        tr.conditioning_read = conditioning_read_bytes(loops);
+        tr.rest += tr.conditioning_read;
+    }
+    tr.total = tr.body + tr.rest + tr.lm_head + tr.embedding_row;
+    return tr;
+}
+
+void Graph::run_layer(int64_t layer,
+                      const std::vector<float> & x, int64_t seq,
+                      int64_t loops, int64_t loop_idx,
+                      const std::vector<float> * cond,
+                      Cache & cache, std::vector<float> & y) const {
     const int64_t H = cfg_.hidden;
     uint64_t t_layer = now_ns();
-    std::string pre = layer_prefix(layer);
-    const auto & norm_w = w(pre + "norm.weight");
-    std::vector<float> h((size_t) seq * H);
+    ProfileScope norm_scope(ProfileStage::Norms);
+    ws_.pre.assign("model.layers.");
+    {
+        char buf[24];
+        std::snprintf(buf, sizeof(buf), "%lld.", (long long) layer);
+        ws_.pre.append(buf);
+    }
+    const std::string & pre = ws_.pre;
+    const auto & norm_w = w(tmp_name(pre, "norm.weight"));
+    std::vector<float> & h = ws_.h;
+    h.resize((size_t) seq * H);
     parallel_ranges(seq, 4, [&](int64_t s0, int64_t s1) {
         for (int64_t s = s0; s < s1; s++)
             rms_norm(&x[(size_t) s * H], norm_w.data(),
                      &h[(size_t) s * H], H, cfg_.rms_eps);
     });
+    norm_scope.reset();
 
     const std::vector<float> * branch_gate = nullptr;
     uint64_t t_cond = now_ns();
     if (cond) {
+        ProfileScope apply_scope(ProfileStage::ConditioningApply);
+        if (precomp_.find(std::make_tuple(layer, loops, loop_idx))
+                != precomp_.end())
+            profile_add_bytes(ProfileStage::ConditioningApply,
+                              (uint64_t) (3 * H + cfg_.adapter_rank) * 2);
         const std::vector<float> *scale, *shift, *agate;
         cond_vectors(layer, loops, loop_idx, *cond, scale, shift, agate,
                      branch_gate);
@@ -2880,54 +3448,80 @@ std::vector<float> Graph::run_layer(int64_t layer,
                         (*scale)[(size_t) i] * h[(size_t) s * H + i]
                         + (*shift)[(size_t) i];
         });
-        auto low = lin(pre + "loop_conditioning.down_proj.weight", h, seq,
-                       H, cfg_.adapter_rank);
+        apply_scope.reset();
+        ProfileScope adapter_scope(ProfileStage::Adapter);
+        std::vector<float> & low = ws_.low;
+        lin_into(tmp_name(pre, "loop_conditioning.down_proj.weight"),
+                 h, seq, H, cfg_.adapter_rank, nullptr,
+                 ActXform::None, nullptr, low);
         // Adapter gate fused into up_proj's quantizer (ColMul):
         // same float products, no pass over low.
-        auto adapt = lin(pre + "loop_conditioning.up_proj.weight", low, seq,
-                         cfg_.adapter_rank, H, nullptr, ActXform::ColMul,
-                         agate);
+        std::vector<float> & adapt = ws_.adapt;
+        lin_into(tmp_name(pre, "loop_conditioning.up_proj.weight"),
+                 low, seq, cfg_.adapter_rank, H, nullptr,
+                 ActXform::ColMul, agate, adapt);
         parallel_ranges((int64_t) h.size(), 32768,
                         [&](int64_t i0, int64_t i1) {
             for (int64_t i = i0; i < i1; i++)
                 h[(size_t) i] += adapt[(size_t) i];
         });
+        adapter_scope.reset();
     }
 
     stats_.cond_ns += now_ns() - t_cond;
     const std::string & type = cfg_.layer_types[(size_t) layer];
     uint64_t t_branch = now_ns();
-    std::vector<float> y;
     if (type == "mlp") {
-        auto mid = lin(pre + "mixer.up_proj.weight", h, seq, H,
-                       cfg_.intermediate);
-        // relu2 fused into down_proj's quantizer: same float
-        // values, no pass over seq*intermediate.
-        y = lin(pre + "mixer.down_proj.weight", mid, seq,
-                cfg_.intermediate, H, nullptr, ActXform::Relu2);
+        ProfileScope gate_scope(ProfileStage::MlpGateUp);
+        std::vector<float> & mid = ws_.mid;
+        lin_into(tmp_name(pre, "mixer.up_proj.weight"), h, seq, H,
+                 cfg_.intermediate, nullptr, ActXform::None,
+                 nullptr, mid);
+        gate_scope.reset();
+        // relu2 fused into down_proj's quantizer (profiled under
+        // activation_quant inside mlp_down): same float values,
+        // no pass over seq*intermediate.
+        ProfileScope down_scope(ProfileStage::MlpDown);
+        ProfileScope act_scope(ProfileStage::MlpAct);
+        lin_into(tmp_name(pre, "mixer.down_proj.weight"), mid, seq,
+                 cfg_.intermediate, H, nullptr, ActXform::Relu2,
+                 nullptr, y);
     } else if (type == "full_attention") {
         int64_t qh = cfg_.attn_heads, kvh = cfg_.kv_heads, hd = cfg_.head_dim;
         // q/k/v share h: one activation quantization for three
-        // linears instead of three.
-        std::vector<std::vector<float>> qkv;
-        lin_group({pre + "mixer.q_proj.weight",
-                   pre + "mixer.k_proj.weight",
-                   pre + "mixer.v_proj.weight"},
-                  {qh * hd, kvh * hd, kvh * hd}, h, seq, H, qkv);
-        auto & q = qkv[0];
-        auto & k = qkv[1];
-        auto & v = qkv[2];
+        // linears, written into reused workspace (no hot alloc).
+        ProfileScope qkv_scope(ProfileStage::AttentionQkv);
+        std::vector<float> & q = ws_.q;
+        std::vector<float> & k = ws_.k;
+        std::vector<float> & v = ws_.v;
+        q.resize((size_t) seq * qh * hd);
+        k.resize((size_t) seq * kvh * hd);
+        v.resize((size_t) seq * kvh * hd);
+        {
+            const char * suffixes[3] = {"mixer.q_proj.weight",
+                                        "mixer.k_proj.weight",
+                                        "mixer.v_proj.weight"};
+            const int64_t dims[3] = {qh * hd, kvh * hd, kvh * hd};
+            float * y_outs[3] = {q.data(), k.data(), v.data()};
+            const int64_t strides[3] = {qh * hd, kvh * hd, kvh * hd};
+            lin_group_into(pre, suffixes, dims, 3, h, seq, H,
+                           y_outs, strides);
+        }
+        qkv_scope.reset();
         auto & kv = cache.attn[std::make_pair(layer, loop_idx)];
         if (kv.kv_heads == 0) { kv.hot = cfg_.hkv_hot; kv.kv_heads = kvh; kv.head_dim = hd; }
         int64_t past = kv.length();
-        std::vector<float> att((size_t) seq * qh * hd, 0.0f);
+        ProfileScope kv_scope(ProfileStage::AttentionKv);
+        std::vector<float> & att = ws_.att;
+        att.assign((size_t) seq * qh * hd, 0.0f);
         // Dequantize past K/V once per visit. The old form called
         // read_k/read_v per (query head, position): with GQA 24/8
         // every KV vector was dequantized 3x for scores and 3x
         // again for the weighted sum, plus a scores allocation
         // per head. Values are identical; only the repetition
         // and the double softmax arithmetic are gone.
-        thread_local std::vector<float> k_all, v_all;
+        std::vector<float> & k_all = ws_.k_all;
+        std::vector<float> & v_all = ws_.v_all;
         // Dequant-once scratch is past*kvh*hd floats x2, retained
         // thread_local; above 8192 past positions (64 MB) fall
         // back to per-head reads with O(head_dim) memory.
@@ -2945,6 +3539,8 @@ std::vector<float> Graph::run_layer(int64_t layer,
                     }
             });
         }
+        kv_scope.reset();
+        ProfileScope score_scope(ProfileStage::AttentionScore);
         float scale = (float) (1.0 / std::sqrt((double) hd));
         // Heads are independent and write disjoint att slices;
         // scores/kvec/vvec are per worker thread. Split by head,
@@ -2960,8 +3556,11 @@ std::vector<float> Graph::run_layer(int64_t layer,
         // npos = past + s + 1, GQA kv_head mapping and the
         // dequant-once K/V above are unchanged; only the
         // softmax accumulation order differs, at float
-        // rounding level.
-        auto attn_heads = [&](int64_t h0, int64_t h1) {
+        // rounding level. The worker index w is unused: the
+        // 64-wide score block is a stack array, so the hot path
+        // still allocates nothing.
+        auto attn_heads = [&](int w, int64_t h0, int64_t h1) {
+            (void) w;
             thread_local std::vector<float> kvec, vvec;
             kvec.resize((size_t) hd);
             vvec.resize((size_t) hd);
@@ -3049,11 +3648,19 @@ std::vector<float> Graph::run_layer(int64_t layer,
               }
         };
         if (seq * qh >= 48)
-            parallel_ranges(qh, 3, attn_heads);
+            parallel_ranges_w(qh, 3, attn_heads);
         else
-            attn_heads(0, qh);
-        kv.append(k.data(), v.data(), seq);
-        y = lin(pre + "mixer.o_proj.weight", att, seq, qh * hd, H);
+            attn_heads(0, 0, qh);
+        score_scope.reset();
+        {
+            ProfileScope append_scope(ProfileStage::AttentionKv);
+            kv.append(k.data(), v.data(), seq);
+        }
+        {
+            ProfileScope o_scope(ProfileStage::AttentionScore);
+            lin_into(tmp_name(pre, "mixer.o_proj.weight"), att, seq,
+                     qh * hd, H, nullptr, ActXform::None, nullptr, y);
+        }
     } else if (type == "linear_attention") {
         int64_t m = cfg_.gdp_householder, hv = cfg_.gdp_value_heads;
         int64_t hk = cfg_.gdp_key_heads, dv = cfg_.gdp_value_dim;
@@ -3061,25 +3668,38 @@ std::vector<float> Graph::run_layer(int64_t layer,
         int64_t conv_dim = cfg_.gdp_conv_dim(), keep = cfg_.conv_kernel - 1;
         // v/k/q/a/b/z all read h: one activation quantization
         // for six linears. v/k/q write straight into the mixed
-        // [seq][conv_dim] = [v | k | q] layout, so the three
-        // temporaries and their copies into mixed are gone.
-        std::vector<float> mixed((size_t) seq * conv_dim);
-        std::vector<std::vector<float>> gdp_proj;
-        lin_group({pre + "mixer.v_proj.weight",
-                   pre + "mixer.k_proj.weight",
-                   pre + "mixer.q_proj.weight",
-                   pre + "mixer.a_proj.weight",
-                   pre + "mixer.b_proj.weight",
-                   pre + "mixer.z_proj.weight"},
-                  {m * vd, m * kd, kd, hv, m * hv, vd}, h, seq, H,
-                  gdp_proj,
-                  {mixed.data(), mixed.data() + m * vd,
-                   mixed.data() + m * vd + m * kd,
-                   nullptr, nullptr, nullptr},
-                  {conv_dim, conv_dim, conv_dim, 0, 0, 0});
-        auto & a_proj = gdp_proj[3];
-        auto & b_proj = gdp_proj[4];
-        auto & z = gdp_proj[5];
+        // [seq][conv_dim] = [v | k | q] layout in reused
+        // workspace, so temporaries and copies are gone.
+        ProfileScope proj_scope(ProfileStage::GdpProj);
+        std::vector<float> & mixed = ws_.mixed;
+        mixed.resize((size_t) seq * conv_dim);
+        std::vector<float> & a_proj = ws_.a_proj;
+        std::vector<float> & b_proj = ws_.b_proj;
+        std::vector<float> & z = ws_.z;
+        a_proj.resize((size_t) seq * hv);
+        b_proj.resize((size_t) seq * m * hv);
+        z.resize((size_t) seq * vd);
+        {
+            const char * suffixes[6] = {"mixer.v_proj.weight",
+                                        "mixer.k_proj.weight",
+                                        "mixer.q_proj.weight",
+                                        "mixer.a_proj.weight",
+                                        "mixer.b_proj.weight",
+                                        "mixer.z_proj.weight"};
+            const int64_t dims[6] = {m * vd, m * kd, kd, hv,
+                                     m * hv, vd};
+            float * y_outs[6] = {mixed.data(),
+                                 mixed.data() + m * vd,
+                                 mixed.data() + m * vd + m * kd,
+                                 a_proj.data(), b_proj.data(),
+                                 z.data()};
+            const int64_t strides[6] = {conv_dim, conv_dim, conv_dim,
+                                        hv, m * hv, vd};
+            lin_group_into(pre, suffixes, dims, 6, h, seq, H,
+                           y_outs, strides);
+        }
+        proj_scope.reset();
+        ProfileScope conv_scope(ProfileStage::GdpConv);
         auto & st = cache.gdp[std::make_pair(layer, loop_idx)];
         if (st.conv.empty()) st.conv.assign((size_t) keep * conv_dim, 0.0f);
         if (st.state.empty()) st.state.assign((size_t) hv * dv * dk, 0.0f);
@@ -3090,7 +3710,7 @@ std::vector<float> Graph::run_layer(int64_t layer,
         // silu (measured 0.21 ms per GDP visit on x86).
         auto cw_it = conv_wt_.find(pre);
         if (cw_it == conv_wt_.end()) {
-            const auto & conv_w = w(pre + "mixer.conv1d.weight");
+            const auto & conv_w = w(tmp_name(pre, "mixer.conv1d.weight"));
             std::vector<float> wt((size_t) cfg_.conv_kernel * conv_dim);
             for (int64_t c = 0; c < conv_dim; c++)
                 for (int64_t j = 0; j < cfg_.conv_kernel; j++)
@@ -3102,7 +3722,8 @@ std::vector<float> Graph::run_layer(int64_t layer,
         // Conv reads st.conv and mixed directly; the old
         // conv_in materialization copied both (352 KiB per GDP
         // visit at seq=1) before reading them back.
-        std::vector<float> conv((size_t) seq * conv_dim, 0.0f);
+        std::vector<float> & conv = ws_.conv;
+        conv.assign((size_t) seq * conv_dim, 0.0f);
         parallel_ranges(seq, 4, [&](int64_t s0, int64_t s1) {
             for (int64_t s = s0; s < s1; s++) {
                 float * dst = &conv[(size_t) s * conv_dim];
@@ -3132,10 +3753,11 @@ std::vector<float> Graph::run_layer(int64_t layer,
                         sizeof(float) * (size_t) seq * conv_dim);
         }
 
+        conv_scope.reset();
         sigmoid_inplace(b_proj.data(), (int64_t) b_proj.size());
         auto ea_it = exp_alog_.find(pre);
         if (ea_it == exp_alog_.end()) {
-            const auto & a_log = w(pre + "mixer.A_log");
+            const auto & a_log = w(tmp_name(pre, "mixer.A_log"));
             std::vector<float> ea((size_t) hv);
             for (int64_t head = 0; head < hv; head++)
                 ea[(size_t) head] = (float) std::exp(
@@ -3143,9 +3765,11 @@ std::vector<float> Graph::run_layer(int64_t layer,
             ea_it = exp_alog_.emplace(pre, std::move(ea)).first;
         }
         const std::vector<float> & exp_a_log = ea_it->second;
-        const auto & dt_bias = w(pre + "mixer.dt_bias");
+        const auto & dt_bias = w(tmp_name(pre, "mixer.dt_bias"));
+        ProfileScope state_scope(ProfileStage::GdpState);
         int64_t repeat = hv / hk;
-        std::vector<float> out((size_t) seq * vd);
+        std::vector<float> & out = ws_.out;
+        out.resize((size_t) seq * vd);
         for (int64_t s = 0; s < seq; s++) {
             const float * cv = &conv[(size_t) s * conv_dim];
             const float * v_flat = cv;
@@ -3209,19 +3833,23 @@ std::vector<float> Graph::run_layer(int64_t layer,
                 }
             });
         }
+        state_scope.reset();
+        ProfileScope out_scope(ProfileStage::GdpOut);
         parallel_ranges((int64_t) z.size(), 32768,
                         [&](int64_t i0, int64_t i1) {
             silu_inplace(z.data() + i0, i1 - i0);
         });
-        std::vector<float> gated((size_t) seq * vd);
+        std::vector<float> & gated = ws_.gated;
+        gated.resize((size_t) seq * vd);
         parallel_ranges((int64_t) gated.size(), 32768,
                         [&](int64_t i0, int64_t i1) {
             for (int64_t i = i0; i < i1; i++)
                 gated[(size_t) i] = out[(size_t) i] * z[(size_t) i];
         });
         // grouped RMS norm no affine (hk groups), then norm weight
-        const auto & norm_w2 = w(pre + "mixer.norm.weight");
-        std::vector<float> normed((size_t) seq * vd);
+        const auto & norm_w2 = w(tmp_name(pre, "mixer.norm.weight"));
+        std::vector<float> & normed = ws_.normed;
+        normed.resize((size_t) seq * vd);
         int64_t gsz = vd / hk;
         parallel_ranges(seq, 4, [&](int64_t s0, int64_t s1) {
             for (int64_t s = s0; s < s1; s++) {
@@ -3233,7 +3861,8 @@ std::vector<float> Graph::run_layer(int64_t layer,
                     normed[(size_t) s * vd + i] *= norm_w2[(size_t) i];
             }
         });
-        y = lin(pre + "mixer.out_proj.weight", normed, seq, vd, H);
+        lin_into(tmp_name(pre, "mixer.out_proj.weight"), normed, seq,
+                 vd, H, nullptr, ActXform::None, nullptr, y);
     } else {
         fail("unknown layer type " + type);
     }
@@ -3244,6 +3873,7 @@ std::vector<float> Graph::run_layer(int64_t layer,
         else stats_.gdp_ns += dt;
     }
 
+    ProfileScope residual_scope(ProfileStage::Residual);
     if (branch_gate)
         parallel_ranges(seq, 4, [&](int64_t s0, int64_t s1) {
             for (int64_t s = s0; s < s1; s++)
@@ -3256,11 +3886,13 @@ std::vector<float> Graph::run_layer(int64_t layer,
             y[(size_t) i] += x[(size_t) i];
     });
     stats_.layer_ns += now_ns() - t_layer;
-    return y;
 }
 
-std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
-                                  Cache & cache, int logits) const {
+void Graph::forward_into(const std::vector<int64_t> & tokens,
+                         Cache & cache, int logits,
+                         std::vector<float> & out) const {
+    ProfileActivation activation(profile_);
+    ProfileScope other_scope(ProfileStage::Other);
     const int64_t H = cfg_.hidden;
     int64_t seq = (int64_t) tokens.size();
     if (seq <= 0) fail("empty tokens");
@@ -3270,20 +3902,27 @@ std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
     stats_.forward_calls++;
     stats_.forward_tokens += (uint64_t) seq;
     uint64_t t_embed = now_ns();
-    std::vector<float> h((size_t) seq * H);
+    std::vector<float> * hcur = &ws_.fwd_a;
+    std::vector<float> * hnext = &ws_.fwd_b;
+    hcur->resize((size_t) seq * H);
+    std::vector<float> & h = *hcur;
+    ProfileScope embed_scope(ProfileStage::Embedding);
     if (fast_) {
         // Row lookup only: never dequantize the whole embedding.
-        auto it = by_name_.find("model.embed_tokens.weight");
+        auto it = by_name_.find(tmp_name("model.embed_tokens.weight"));
         if (it == by_name_.end()) fail("missing tensor model.embed_tokens.weight");
         for (int64_t s = 0; s < seq; s++) {
             if (tokens[(size_t) s] < 0 || tokens[(size_t) s] >= cfg_.vocab)
                 fail("token out of vocab");
-            auto row = dequantize_row(*it->second, tokens[(size_t) s]);
-            if ((int64_t) row.size() != H) fail("embedding row width");
-            std::memcpy(&h[(size_t) s * H], row.data(), sizeof(float) * H);
+            dequantize_row_into(*it->second, tokens[(size_t) s],
+                                ws_.embed_row);
+            if ((int64_t) ws_.embed_row.size() != H)
+                fail("embedding row width");
+            std::memcpy(&h[(size_t) s * H], ws_.embed_row.data(),
+                        sizeof(float) * H);
         }
     } else {
-        const auto & embed = w("model.embed_tokens.weight");
+        const auto & embed = w(tmp_name("model.embed_tokens.weight"));
         for (int64_t s = 0; s < seq; s++) {
             if (tokens[(size_t) s] < 0 || tokens[(size_t) s] >= cfg_.vocab)
                 fail("token out of vocab");
@@ -3293,20 +3932,40 @@ std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
         }
     }
     stats_.embed_ns += now_ns() - t_embed;
-    for (int64_t i = 0; i < cfg_.n_input; i++)
-        h = run_layer(i, h, seq, loops, 0, nullptr, cache);
-    std::vector<float> input_h = h, state = std::move(h);
+    if (g_active_profile) {
+        auto it = by_name_.find(tmp_name("model.embed_tokens.weight"));
+        if (it != by_name_.end() && !it->second->shape.empty()
+                && it->second->shape[0] > 0)
+            profile_add_bytes(ProfileStage::Embedding,
+                (uint64_t) seq * it->second->resident_bytes
+                    / (uint64_t) it->second->shape[0]);
+    }
+    embed_scope.reset();
+    for (int64_t i = 0; i < cfg_.n_input; i++) {
+        run_layer(i, *hcur, seq, loops, 0, nullptr, cache, *hnext);
+        std::swap(hcur, hnext);
+    }
+    std::vector<float> & input_h = ws_.input_h;
+    std::vector<float> & state = ws_.state;
+    input_h = *hcur;
+    state = *hcur;
     double budget = (double) std::min(loops, cfg_.max_loops) / cfg_.max_loops;
-    std::vector<const std::vector<float> *> conds;
+    std::vector<const std::vector<float> *> & conds = ws_.conds;
+    conds.clear();
     for (int64_t t = 0; t < loops; t++)
         conds.push_back(&conditioner((double) (t + 1) / loops, budget));
 
-    const auto & seam_norm_w = w("model.loop_seam.entry_norm.weight");
-    std::string su_proj_bn = "model.state_update.proj.bias";
-    const auto & su_alpha = w("model.state_update.base_alpha_raw");
+    const auto & seam_norm_w =
+        w(tmp_name("model.loop_seam.entry_norm.weight"));
+    static const std::string su_proj_bn =
+        "model.state_update.proj.bias";
+    const auto & su_alpha =
+        w(tmp_name("model.state_update.base_alpha_raw"));
 
     for (int64_t loop = 0; loop < loops; loop++) {
-        std::vector<float> loop_input(state.size());
+        ProfileScope seam_scope(ProfileStage::Seam);
+        std::vector<float> & loop_input = ws_.loop_input;
+        loop_input.resize(state.size());
         parallel_ranges((int64_t) state.size(), 32768,
                         [&](int64_t i0, int64_t i1) {
             for (int64_t i = i0; i < i1; i++)
@@ -3341,15 +4000,19 @@ std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
         // state_update proj depends only on loop_input: compute
         // it before the recurrent layers so loop_input can move
         // into x at loop 0 instead of being copied (same values).
-        auto proj = lin("model.state_update.proj.weight", loop_input,
-                        seq, H, H, &su_proj_bn);
+        std::vector<float> & proj = ws_.proj;
+        lin_into(tmp_name("model.state_update.proj.weight"),
+                 loop_input, seq, H, H, &su_proj_bn, ActXform::None,
+                 nullptr, proj);
         parallel_ranges((int64_t) proj.size(), 32768,
                         [&](int64_t i0, int64_t i1) {
             sigmoid_inplace(proj.data() + i0, i1 - i0);
         });
-        std::vector<float> x;
+        std::vector<float> * xcur = &ws_.x_a;
+        std::vector<float> * xnext = &ws_.x_b;
+        std::vector<float> & x = *xcur;
         if (loop == 0) {
-            x = std::move(loop_input);
+            x = loop_input;
         } else {
             x.resize(state.size());
             parallel_ranges(seq, 4, [&](int64_t s0, int64_t s1) {
@@ -3369,9 +4032,14 @@ std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
                 }
             });
         }
-        for (int64_t i = cfg_.n_input; i < cfg_.n_input + cfg_.n_recurrent; i++)
-            x = run_layer(i, x, seq, loops, loop, conds[(size_t) loop], cache);
+        seam_scope.reset();
+        for (int64_t i = cfg_.n_input; i < cfg_.n_input + cfg_.n_recurrent; i++) {
+            run_layer(i, *xcur, seq, loops, loop, conds[(size_t) loop],
+                      cache, *xnext);
+            std::swap(xcur, xnext);
+        }
         // state update (proj computed above, before the layers)
+        ProfileScope seam2_scope(ProfileStage::Seam);
         if (softplus_alpha_.empty()) {
             softplus_alpha_.resize((size_t) H);
             for (int64_t i = 0; i < H; i++)
@@ -3387,32 +4055,47 @@ std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
                     size_t idx = (size_t) s * H + i;
                     float beta = proj[idx] * softplus_alpha_[(size_t) i];
                     float proposal =
-                        state[idx] + beta * (x[idx] - state[idx]);
+                        state[idx] + beta * ((*xcur)[idx] - state[idx]);
                     float gate = base + exit_gate[(size_t) i];
                     state[idx] =
                         state[idx] + gate * (proposal - state[idx]);
                 }
         });
     }
-    h = std::move(state);
-    for (int64_t i = cfg_.n_input + cfg_.n_recurrent; i < cfg_.n_layers(); i++)
-        h = run_layer(i, h, seq, loops, loops - 1, conds.back(), cache);
+    *hcur = state;
+    for (int64_t i = cfg_.n_input + cfg_.n_recurrent; i < cfg_.n_layers(); i++) {
+        run_layer(i, *hcur, seq, loops, loops - 1, conds.back(), cache,
+                  *hnext);
+        std::swap(hcur, hnext);
+    }
     cache.positions += seq;
-    if (logits == 2) return {};
-    const auto & norm_f = w("model.norm_f.weight");
+    if (logits == 2) { out.clear(); return; }
+    ProfileScope lm_scope(ProfileStage::LmHead);
+    const auto & norm_f = w(tmp_name("model.norm_f.weight"));
+    std::vector<float> & hidden = ws_.hidden;
     if (logits == 1) {
         stats_.lm_head_rows += 1;
-        std::vector<float> hidden((size_t) H);
-        rms_norm(&h[(size_t) (seq - 1) * H], norm_f.data(), hidden.data(),
-                 H, cfg_.rms_eps);
-        return lin("lm_head.weight", hidden, 1, H, cfg_.vocab);
+        hidden.resize((size_t) H);
+        rms_norm(&(*hcur)[(size_t) (seq - 1) * H], norm_f.data(),
+                 hidden.data(), H, cfg_.rms_eps);
+        lin_into(tmp_name("lm_head.weight"), hidden, 1, H,
+                 cfg_.vocab, nullptr, ActXform::None, nullptr, out);
+        return;
     }
     stats_.lm_head_rows += (uint64_t) seq;
-    std::vector<float> hidden(h.size());
+    hidden.resize(hcur->size());
     for (int64_t s = 0; s < seq; s++)
-        rms_norm(&h[(size_t) s * H], norm_f.data(), &hidden[(size_t) s * H], H,
-                 cfg_.rms_eps);
-    return lin("lm_head.weight", hidden, seq, H, cfg_.vocab);
+        rms_norm(&(*hcur)[(size_t) s * H], norm_f.data(),
+                 &hidden[(size_t) s * H], H, cfg_.rms_eps);
+    lin_into(tmp_name("lm_head.weight"), hidden, seq, H, cfg_.vocab,
+             nullptr, ActXform::None, nullptr, out);
+}
+
+std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
+                                  Cache & cache, int logits) const {
+    std::vector<float> out;
+    forward_into(tokens, cache, logits, out);
+    return out;
 }
 
 }  // namespace tucy
