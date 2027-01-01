@@ -70,17 +70,32 @@ $(BUILD)/test_tucy_loader: test_tucy_loader.cpp tucy_loader.cpp tucy_loader.h
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) test_tucy_loader.cpp tucy_loader.cpp -o $@
 
+# Tucy quant kernels need the dot-product path compiled in: NEON
+# sdot on arm64 (armv8.2-a+dotprod+fp16, the Phone 2a big cores;
+# little A510 also has dotprod), AVX2 madd on x86_64. Without
+# these flags tucy_graph.cpp falls back to scalar code and decode
+# collapses (phone measured 0.2 tok/s). Any out-of-tree build of
+# libtucy_chat.so must use the same flags.
+TUCY_ARCH := $(shell uname -m)
+ifeq ($(TUCY_ARCH),aarch64)
+TUCY_FLAGS := -O3 -march=armv8.2-a+dotprod+fp16
+else ifeq ($(TUCY_ARCH),x86_64)
+TUCY_FLAGS := -O3 -mavx2 -mfma
+else
+TUCY_FLAGS := -O3
+endif
+
 $(BUILD)/test_tucy_graph: test_tucy_graph.cpp tucy_graph.cpp tucy_graph.h tucy_loader.cpp tucy_loader.h
 	@mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) test_tucy_graph.cpp tucy_graph.cpp tucy_loader.cpp -o $@
+	$(CXX) $(CXXFLAGS) $(TUCY_FLAGS) test_tucy_graph.cpp tucy_graph.cpp tucy_loader.cpp -pthread -o $@
 
 $(BUILD)/tucy_phone_test: tucy_phone_test.cpp tucy_graph.cpp tucy_graph.h tucy_loader.cpp tucy_loader.h
 	@mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) tucy_phone_test.cpp tucy_graph.cpp tucy_loader.cpp -pthread -o $@
+	$(CXX) $(CXXFLAGS) $(TUCY_FLAGS) tucy_phone_test.cpp tucy_graph.cpp tucy_loader.cpp -pthread -o $@
 
 $(BUILD)/tucy_chat: tucy_chat.cpp tucy_graph.cpp tucy_graph.h tucy_loader.cpp tucy_loader.h tucy_tokenizer.cpp tucy_tokenizer.h
 	@mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) tucy_chat.cpp tucy_graph.cpp tucy_loader.cpp tucy_tokenizer.cpp -pthread -o $@
+	$(CXX) $(CXXFLAGS) $(TUCY_FLAGS) tucy_chat.cpp tucy_graph.cpp tucy_loader.cpp tucy_tokenizer.cpp -pthread -o $@
 
 $(BUILD)/test_tucy_tokenizer: test_tucy_tokenizer.cpp tucy_tokenizer.cpp tucy_tokenizer.h
 	@mkdir -p $(BUILD)

@@ -34,8 +34,10 @@
 
 #include "tucy_loader.h"
 
+#include <array>
 #include <cstdint>
 #include <map>
+#include <tuple>
 #include <string>
 #include <utility>
 #include <vector>
@@ -172,11 +174,13 @@ class Graph {
     // returned value, counted from resident_bytes.
     uint64_t drop_conditioning_heads(Model & model);
 
-    // Forward a chunk of tokens. Returns logits [seq][vocab].
-    // Cache is mutated (KV/GDP state appended) exactly like the
-    // reference incremental path.
+    // Forward a chunk of tokens. Cache is mutated (KV/GDP state
+    // appended) exactly like the reference incremental path.
+    // logits: 0 = all positions [seq][vocab], 1 = last position
+    // only [vocab], 2 = none (empty return; prefill chunks whose
+    // logits nobody reads skip the lm_head read entirely).
     std::vector<float> forward(const std::vector<int64_t> & tokens,
-                               Cache & cache) const;
+                               Cache & cache, int logits = 0) const;
 
   private:
     const Model & model_;
@@ -187,8 +191,29 @@ class Graph {
     // branch_gate] concatenated: hidden*3 + adapter_rank values.
     std::map<std::tuple<int64_t, int64_t, int64_t>, std::vector<uint16_t>>
         precomp_;
+    // Speed caches, exact same values as recomputing: small
+    // dequantized tensors, fp32 conditioning vectors converted
+    // from the fp16 precompute, conditioner output per
+    // (loops, t, fast), seam head vectors per (loops, loop).
+    // Conditioner and seam heads depend only on the loop index,
+    // never on the token, so per-token recompute was pure waste.
+    mutable std::map<std::string, std::vector<float>> small_w_;
+    mutable std::vector<float> scratch_w_;
+    mutable std::map<std::tuple<int64_t, int64_t, int64_t>,
+                     std::array<std::vector<float>, 4>> cond_f32_;
+    mutable std::map<std::tuple<double, double, bool>,
+                     std::vector<float>> conditioner_cache_;
+    mutable std::map<std::tuple<int64_t, int64_t, bool>,
+                     std::array<std::vector<float>, 4>> seam_cache_;
 
-    std::vector<float> w(const std::string & name) const;
+    // Dequantized tensor by name. Small tensors (norms, biases,
+    // conv, a_log: n_codes <= 1M) are dequantized once and cached;
+    // they were re-dequantized on every layer visit. Large tensors
+    // use a single scratch slot overwritten by the next large w()
+    // call, so a caller must not hold that reference across
+    // another w() call. Throws on a dropped tensor before any
+    // cache lookup, so freeing heads still fails closed.
+    const std::vector<float> & w(const std::string & name) const;
     // Linear by tensor name: fast quantized path when enabled and
     // the tensor is N9/I4/I8, reference dequantize otherwise.
     std::vector<float> lin(const std::string & wname,

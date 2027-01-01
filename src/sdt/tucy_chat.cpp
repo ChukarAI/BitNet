@@ -362,14 +362,18 @@ struct Chat {
         // position, and only the last row is needed, so a long
         // prompt must not allocate [seq][vocab] floats at once.
         std::vector<float> last;
-        int64_t vocab = tucy::Config::real().vocab;
         const size_t kChunk = 64;
         for (size_t at = 0; at < ids.size(); at += kChunk) {
             size_t n = std::min(kChunk, ids.size() - at);
             std::vector<int64_t> part(ids.begin() + (ptrdiff_t) at,
                                       ids.begin() + (ptrdiff_t) (at + n));
-            std::vector<float> logits = graph.forward(part, cache);
-            last.assign(logits.end() - (size_t) vocab, logits.end());
+            // Only the final prompt position needs logits; earlier
+            // chunks skip the lm_head read entirely (logits=2),
+            // the last chunk computes one row (logits=1).
+            bool final_chunk = at + n >= ids.size();
+            std::vector<float> logits =
+                graph.forward(part, cache, final_chunk ? 1 : 2);
+            if (final_chunk) last = std::move(logits);
         }
         auto p1 = Clock::now();
 

@@ -3,6 +3,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -13,6 +16,9 @@
 #if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
 #include <arm_neon.h>
 #define TUCY_NEON_DOT 1
+#endif
+#if defined(__AVX2__)
+#include <immintrin.h>
 #endif
 
 namespace tucy {
@@ -148,27 +154,135 @@ float weight_at(const Tensor & t, uint64_t idx) {
     return gp(blk, 128) * (float) (int8_t) blk[j] + gp(blk, 130);
 }
 
-// int8 codes x int16 activations, exact integer dot. Chunk is 32,
-// |code| <= 127 and |q| <= 32767, so |dot| <= 133M fits int32.
-int32_t dot_i8_i16(const int8_t * a, const int16_t * b, int64_t n) {
+// Exact int16-activation dot, fast form. The activation q (per-32
+// absmax/32767, unchanged) is split exactly as
+//   q = 256 * qa + (qb + 128),  qa = q >> 8,  qb = (q & 0xFF) - 128
+// with qa, qb int8, so on NEON dot(code, q) is two sdot per 16
+// codes plus the scalar correction 128 * sum(code) per chunk.
+// The previous form widened codes to int16 and used smlal with a
+// stack roundtrip and a horizontal reduction per chunk: measured
+// on the phone at 0.2 tok/s decode (loop2), far under the traffic
+// ceiling. Integer dots here are exact; only the final dy * dot
+// combine moves from double-per-chunk to float-vector-per-group,
+// a rounding change at the 1e-7 relative level, checked by the
+// fixture max_err. On x86 the same q runs through AVX2 madd when
+// compiled with it; the scalar fallback uses table decode, never
+// division, for the N9 pair index.
+
+// Persistent worker pool: quant_linear is called hundreds of times
+// per token, so spawning a thread per call (the old form) paid
+// thread creation on every matrix. Workers park on a condition
+// variable; dispatch is serialized so concurrent callers cannot
+// interleave jobs.
+struct QuantPool {
+    std::mutex m;
+    std::condition_variable cv_start, cv_done;
+    std::function<void(int)> job;
+    int generation = 0;
+    int done = 0;
+    int active = 0;  // workers taking part in the current job
+    std::vector<std::thread> threads;
+    ~QuantPool() {
+        {
+            std::lock_guard<std::mutex> lk(m);
+            generation = -1;
+        }
+        cv_start.notify_all();
+        for (auto & th : threads) th.join();
+    }
+    void ensure(int extra) {
+        while ((int) threads.size() < extra) {
+            int idx = (int) threads.size() + 1;  // worker slot
+            threads.emplace_back([this, idx] {
+                int seen = 0;
+                for (;;) {
+                    std::function<void(int)> j;
+                    {
+                        std::unique_lock<std::mutex> lk(m);
+                        cv_start.wait(lk, [&] {
+                            return generation < 0
+                                || (generation != seen && idx <= active);
+                        });
+                        if (generation < 0) return;
+                        seen = generation;
+                        j = job;
+                    }
+                    j(idx);
+                    {
+                        std::lock_guard<std::mutex> lk(m);
+                        if (++done >= active) cv_done.notify_one();
+                    }
+                }
+            });
+        }
+    }
+};
+
+void run_parallel(int workers, const std::function<void(int)> & job) {
+    static QuantPool pool;
+    static std::mutex dispatch_m;
+    std::lock_guard<std::mutex> dispatch(dispatch_m);
+    if (workers <= 1) { job(0); return; }
+    pool.ensure(workers - 1);
+    {
+        std::lock_guard<std::mutex> lk(pool.m);
+        pool.job = job;
+        pool.done = 0;
+        pool.active = workers - 1;
+        pool.generation++;
+    }
+    pool.cv_start.notify_all();
+    std::exception_ptr main_err;
+    try { job(0); } catch (...) { main_err = std::current_exception(); }
+    {
+        std::unique_lock<std::mutex> lk(pool.m);
+        pool.cv_done.wait(lk, [&] { return pool.done >= pool.active; });
+        pool.job = nullptr;
+    }
+    if (main_err) std::rethrow_exception(main_err);
+}
+
+// float dot with vector accumulators (GDP state read/write,
+// attention scores, rms norm). Replaces scalar double reduction
+// chains; rounding differs from double at float precision only.
+float dot_f32(const float * a, const float * b, int64_t n) {
 #ifdef TUCY_NEON_DOT
-    int32x4_t acc = vdupq_n_s32(0);
+    float32x4_t acc0 = vdupq_n_f32(0), acc1 = vdupq_n_f32(0);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + i), vld1q_f32(b + i));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
+    }
+    float s = vaddvq_f32(vaddq_f32(acc0, acc1));
+    for (; i < n; i++) s += a[i] * b[i];
+    return s;
+#elif defined(__AVX2__)
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
     int64_t i = 0;
     for (; i + 16 <= n; i += 16) {
-        int8x16_t ca = vld1q_s8(a + i);
-        int16x8_t lo = vmovl_s8(vget_low_s8(ca));
-        int16x8_t hi = vmovl_s8(vget_high_s8(ca));
-        acc = vmlal_s16(acc, vget_low_s16(lo), vld1_s16(b + i));
-        acc = vmlal_s16(acc, vget_high_s16(lo), vld1_s16(b + i + 4));
-        acc = vmlal_s16(acc, vget_low_s16(hi), vld1_s16(b + i + 8));
-        acc = vmlal_s16(acc, vget_high_s16(hi), vld1_s16(b + i + 12));
+        acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(
+            _mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+        acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(
+            _mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8)));
     }
-    int32_t s = vaddvq_s32(acc);
-    for (; i < n; i++) s += (int32_t) a[i] * b[i];
+    __m128 s128 = _mm_add_ps(_mm256_castps256_ps128(acc0),
+                             _mm256_extractf128_ps(acc0, 1));
+    s128 = _mm_add_ps(s128, _mm_add_ps(_mm256_castps256_ps128(acc1),
+                                       _mm256_extractf128_ps(acc1, 1)));
+    s128 = _mm_hadd_ps(s128, s128);
+    s128 = _mm_hadd_ps(s128, s128);
+    float s = _mm_cvtss_f32(s128);
+    for (; i < n; i++) s += a[i] * b[i];
     return s;
 #else
-    int32_t s = 0;
-    for (int64_t i = 0; i < n; i++) s += (int32_t) a[i] * b[i];
+    float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    int64_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        s0 += a[i] * b[i]; s1 += a[i + 1] * b[i + 1];
+        s2 += a[i + 2] * b[i + 2]; s3 += a[i + 3] * b[i + 3];
+    }
+    float s = (s0 + s1) + (s2 + s3);
+    for (; i < n; i++) s += a[i] * b[i];
     return s;
 #endif
 }
@@ -218,10 +332,14 @@ std::vector<float> quant_linear(const Tensor & t,
     // than Q8_0, so logits stay at reference precision (fixture
     // max_err reported in the test), unlike an 8-bit activation.
     int64_t nchunk = in / 32;
-    std::vector<int16_t> q((size_t) seq * in);
     std::vector<float> dy((size_t) seq * nchunk);
     std::vector<int32_t> sumq((size_t) seq * nchunk);
     std::vector<double> sumx((size_t) seq, 0.0);
+#ifdef TUCY_NEON_DOT
+    std::vector<int8_t> qa((size_t) seq * in), qb((size_t) seq * in);
+#else
+    std::vector<int16_t> q((size_t) seq * in);
+#endif
     for (int64_t s = 0; s < seq; s++) {
         const float * xr = &x[(size_t) s * in];
         for (int64_t i = 0; i < in; i++) sumx[(size_t) s] += xr[i];
@@ -231,17 +349,29 @@ std::vector<float> quant_linear(const Tensor & t,
             for (int i = 0; i < 32; i++) mx = std::max(mx, std::fabs(xc[i]));
             float d = mx / 32767.0f;
             dy[(size_t) s * nchunk + c] = d;
-            int16_t * qc = &q[(size_t) s * in + c * 32];
             int32_t sq = 0;
             if (d == 0) {
-                std::memset(qc, 0, 32 * sizeof(int16_t));
+#ifdef TUCY_NEON_DOT
+                std::memset(&qa[(size_t) s * in + c * 32], 0, 32);
+                std::memset(&qb[(size_t) s * in + c * 32], 0, 32);
+#else
+                std::memset(&q[(size_t) s * in + c * 32], 0,
+                            32 * sizeof(int16_t));
+#endif
             } else {
                 float inv = 1.0f / d;
                 for (int i = 0; i < 32; i++) {
                     float v = std::nearbyint(xc[i] * inv);
                     v = std::max(-32767.0f, std::min(32767.0f, v));
-                    qc[i] = (int16_t) v;
-                    sq += qc[i];
+                    int32_t qv = (int32_t) v;
+                    sq += qv;
+#ifdef TUCY_NEON_DOT
+                    qa[(size_t) s * in + c * 32 + i] = (int8_t) (qv >> 8);
+                    qb[(size_t) s * in + c * 32 + i] =
+                        (int8_t) ((qv & 0xFF) - 128);
+#else
+                    q[(size_t) s * in + c * 32 + i] = (int16_t) qv;
+#endif
                 }
             }
             sumq[(size_t) s * nchunk + c] = sq;
@@ -255,11 +385,24 @@ std::vector<float> quant_linear(const Tensor & t,
         std::memcpy(&h, blk + off, 2);
         return fp16_to_f32(h);
     };
+#ifdef TUCY_NEON_DOT
+    static const int8_t t1_tab[16] =
+        {-1,-1,-1,0,0,0,1,1,1,0,0,0,0,0,0,0};
+    static const int8_t t2_tab[16] =
+        {-1,0,1,-1,0,1,-1,0,1,0,0,0,0,0,0,0};
+    const int8x16_t vt1 = vld1q_s8(t1_tab);
+    const int8x16_t vt2 = vld1q_s8(t2_tab);
+    const uint8x16_t vmask = vdupq_n_u8(0xF);
+    const int8x16_t veight = vdupq_n_s8(8);
+#endif
     // Row outer, token inner: each weight block is decoded once and
     // reused for every token in the chunk (decode-once). Rows are
-    // independent, so the phone path partitions them over the big
-    // cores; each worker writes only its own output columns.
+    // independent, partitioned over the worker pool; each worker
+    // writes only its own output columns and accumulates a row in
+    // registers, writing y once per row.
     auto run_rows = [&](int64_t o_begin, int64_t o_end) {
+    thread_local std::vector<double> acc;
+    acc.assign((size_t) seq, 0.0);
     for (int64_t o = o_begin; o < o_end; o++) {
         float beta = 0;
         if (t.kind == Kind::N9) {
@@ -268,119 +411,246 @@ std::vector<float> quant_linear(const Tensor & t,
             std::memcpy(&bh, r + groups * 68 + (uint64_t) o * 2, 2);
             beta = fp16_to_f32(bh);
         }
-        for (int64_t s = 0; s < seq; s++) {
-            double acc = bias ? (*bias)[(size_t) o] : 0.0;
-            acc += (double) beta * sumx[(size_t) s];
-            y[(size_t) s * out + o] = (float) acc;
-        }
+        for (int64_t s = 0; s < seq; s++)
+            acc[(size_t) s] = (bias ? (*bias)[(size_t) o] : 0.0)
+                            + (double) beta * sumx[(size_t) s];
         for (int64_t g = 0; g < groups_per_row; g++) {
             uint64_t flat_g = (uint64_t) o * groups_per_row + g;
+            float p0 = 0, p1 = 0;
+#ifdef TUCY_NEON_DOT
+            int8x16_t ca[8], cb[8];
+            int sum_a[4] = {0, 0, 0, 0}, sum_b[4] = {0, 0, 0, 0};
+            if (t.kind == Kind::N9) {
+                const uint8_t * blk = r + flat_g * 68;
+                __builtin_prefetch(blk + 68 * 8, 0, 0);
+                for (int k = 0; k < 4; k++) {
+                    uint8x16_t b = vld1q_u8(blk + k * 16);
+                    uint8x16_t lo = vandq_u8(b, vmask);
+                    uint8x16_t hi = vshrq_n_u8(b, 4);
+                    ca[k*2]   = vqtbl1q_s8(vt1, lo);
+                    cb[k*2]   = vqtbl1q_s8(vt2, lo);
+                    ca[k*2+1] = vqtbl1q_s8(vt1, hi);
+                    cb[k*2+1] = vqtbl1q_s8(vt2, hi);
+                }
+                p0 = gp(blk, 64); p1 = gp(blk, 66);
+            } else if (t.kind == Kind::I4) {
+                const uint8_t * blk = r + flat_g * 68;
+                __builtin_prefetch(blk + 68 * 8, 0, 0);
+                for (int k = 0; k < 4; k++) {
+                    uint8x16_t b = vld1q_u8(blk + k * 16);
+                    ca[k*2]   = vsubq_s8(
+                        vreinterpretq_s8_u8(vandq_u8(b, vmask)), veight);
+                    ca[k*2+1] = vsubq_s8(
+                        vreinterpretq_s8_u8(vshrq_n_u8(b, 4)), veight);
+                }
+                p0 = gp(blk, 64); p1 = gp(blk, 66);
+            } else {  // I8: codes already signed in resident
+                const uint8_t * blk = r + flat_g * 132;
+                __builtin_prefetch(blk + 132 * 8, 0, 0);
+                for (int k = 0; k < 8; k++)
+                    ca[k] = vld1q_s8((const int8_t *) blk + k * 16);
+                p0 = gp(blk, 128); p1 = gp(blk, 130);
+            }
+            for (int c = 0; c < 4; c++) {
+                sum_a[c] = vaddlvq_s8(ca[c*2]) + vaddlvq_s8(ca[c*2+1]);
+                if (t.kind == Kind::N9)
+                    sum_b[c] = vaddlvq_s8(cb[c*2]) + vaddlvq_s8(cb[c*2+1]);
+            }
+            for (int64_t s = 0; s < seq; s++) {
+                const int8_t * qar = &qa[(size_t) s * in + g * 128];
+                const int8_t * qbr = &qb[(size_t) s * in + g * 128];
+                float32x4_t facc = vdupq_n_f32(0);
+                double corr = 0;
+                for (int c = 0; c < 4; c++) {
+                    int64_t chunk = g * 4 + c;
+                    float d = dy[(size_t) s * nchunk + chunk];
+                    int32x4_t da = vdotq_s32(vdupq_n_s32(0),
+                        ca[c*2], vld1q_s8(qar + c * 32));
+                    da = vdotq_s32(da, ca[c*2+1],
+                                   vld1q_s8(qar + c * 32 + 16));
+                    int32x4_t db = vdotq_s32(vdupq_n_s32(0),
+                        ca[c*2], vld1q_s8(qbr + c * 32));
+                    db = vdotq_s32(db, ca[c*2+1],
+                                   vld1q_s8(qbr + c * 32 + 16));
+                    int32x4_t dot = vmlaq_n_s32(db, da, 256);
+                    facc = vfmaq_n_f32(facc, vcvtq_f32_s32(dot), d * p0);
+                    corr += (double) d * (128.0 * p0 * sum_a[c]
+                        + (t.kind == Kind::N9
+                               ? 0.0
+                               : (double) p1
+                                     * sumq[(size_t) s * nchunk + chunk]));
+                    if (t.kind == Kind::N9) {
+                        int32x4_t ea = vdotq_s32(vdupq_n_s32(0),
+                            cb[c*2], vld1q_s8(qar + c * 32));
+                        ea = vdotq_s32(ea, cb[c*2+1],
+                                       vld1q_s8(qar + c * 32 + 16));
+                        int32x4_t eb = vdotq_s32(vdupq_n_s32(0),
+                            cb[c*2], vld1q_s8(qbr + c * 32));
+                        eb = vdotq_s32(eb, cb[c*2+1],
+                                       vld1q_s8(qbr + c * 32 + 16));
+                        int32x4_t dot2 = vmlaq_n_s32(eb, ea, 256);
+                        facc = vfmaq_n_f32(facc, vcvtq_f32_s32(dot2),
+                                           d * p1);
+                        corr += (double) d * 128.0 * p1 * sum_b[c];
+                    }
+                }
+                acc[(size_t) s] += (double) vaddvq_f32(facc) + corr;
+            }
+#elif defined(__AVX2__)
+            __m256i ca[4], cb[4];
+            if (t.kind == Kind::N9) {
+                const uint8_t * blk = r + flat_g * 68;
+                __builtin_prefetch(blk + 68 * 8, 0, 0);
+                alignas(16) static const int8_t t1_tab[16] =
+                    {-1,-1,-1,0,0,0,1,1,1,0,0,0,0,0,0,0};
+                alignas(16) static const int8_t t2_tab[16] =
+                    {-1,0,1,-1,0,1,-1,0,1,0,0,0,0,0,0,0};
+                __m128i vt1 = _mm_load_si128((const __m128i *) t1_tab);
+                __m128i vt2 = _mm_load_si128((const __m128i *) t2_tab);
+                __m128i vmask = _mm_set1_epi8(0xF);
+                for (int k = 0; k < 4; k++) {
+                    __m128i b = _mm_loadu_si128(
+                        (const __m128i *) (blk + k * 16));
+                    __m128i lo = _mm_and_si128(b, vmask);
+                    __m128i hi = _mm_and_si128(_mm_srli_epi16(b, 4), vmask);
+                    ca[k] = _mm256_set_m128i(_mm_shuffle_epi8(vt1, hi),
+                                             _mm_shuffle_epi8(vt1, lo));
+                    cb[k] = _mm256_set_m128i(_mm_shuffle_epi8(vt2, hi),
+                                             _mm_shuffle_epi8(vt2, lo));
+                }
+                p0 = gp(blk, 64); p1 = gp(blk, 66);
+            } else if (t.kind == Kind::I4) {
+                const uint8_t * blk = r + flat_g * 68;
+                __builtin_prefetch(blk + 68 * 8, 0, 0);
+                __m128i vmask = _mm_set1_epi8(0xF);
+                __m128i veight = _mm_set1_epi8(8);
+                for (int k = 0; k < 4; k++) {
+                    __m128i b = _mm_loadu_si128(
+                        (const __m128i *) (blk + k * 16));
+                    __m128i lo = _mm_sub_epi8(_mm_and_si128(b, vmask), veight);
+                    __m128i hi = _mm_sub_epi8(
+                        _mm_and_si128(_mm_srli_epi16(b, 4), vmask), veight);
+                    ca[k] = _mm256_set_m128i(hi, lo);
+                }
+                p0 = gp(blk, 64); p1 = gp(blk, 66);
+            } else {
+                const uint8_t * blk = r + flat_g * 132;
+                __builtin_prefetch(blk + 132 * 8, 0, 0);
+                for (int k = 0; k < 4; k++)
+                    ca[k] = _mm256_loadu_si256(
+                        (const __m256i *) (blk + k * 32));
+                p0 = gp(blk, 128); p1 = gp(blk, 130);
+            }
+            auto dot32 = [&](__m256i code, const int16_t * qr) {
+                __m256i lo = _mm256_madd_epi16(
+                    _mm256_cvtepi8_epi16(_mm256_castsi256_si128(code)),
+                    _mm256_loadu_si256((const __m256i *) qr));
+                __m256i hi = _mm256_madd_epi16(
+                    _mm256_cvtepi8_epi16(_mm256_extracti128_si256(code, 1)),
+                    _mm256_loadu_si256((const __m256i *) (qr + 16)));
+                return _mm256_add_epi32(lo, hi);
+            };
+            for (int64_t s = 0; s < seq; s++) {
+                const int16_t * qr = &q[(size_t) s * in + g * 128];
+                __m256 facc = _mm256_setzero_ps();
+                double corr = 0;
+                for (int c = 0; c < 4; c++) {
+                    int64_t chunk = g * 4 + c;
+                    float d = dy[(size_t) s * nchunk + chunk];
+                    __m256 term = _mm256_mul_ps(
+                        _mm256_cvtepi32_ps(dot32(ca[c], qr + c * 32)),
+                        _mm256_set1_ps(d * p0));
+                    facc = _mm256_add_ps(facc, term);
+                    if (t.kind == Kind::N9) {
+                        __m256 term2 = _mm256_mul_ps(
+                            _mm256_cvtepi32_ps(dot32(cb[c], qr + c * 32)),
+                            _mm256_set1_ps(d * p1));
+                        facc = _mm256_add_ps(facc, term2);
+                    } else {
+                        corr += (double) d * p1
+                              * sumq[(size_t) s * nchunk + chunk];
+                    }
+                }
+                __m128 s128 = _mm_add_ps(_mm256_castps256_ps128(facc),
+                                         _mm256_extractf128_ps(facc, 1));
+                s128 = _mm_hadd_ps(s128, s128);
+                s128 = _mm_hadd_ps(s128, s128);
+                acc[(size_t) s] += (double) _mm_cvtss_f32(s128) + corr;
+            }
+#else
             int8_t code_a[128], code_b[128];
             const int8_t * pa = code_a;
             const int8_t * pb = nullptr;
-            float p0 = 0, p1 = 0;
             if (t.kind == Kind::N9) {
                 const uint8_t * blk = r + flat_g * 68;
-#ifdef TUCY_NEON_DOT
-                // Vector nibble decode + tbl remap idx -> (t1, t2),
-                // same tables as the ggml N9 kernel.
                 static const int8_t t1_tab[16] =
                     {-1,-1,-1,0,0,0,1,1,1,0,0,0,0,0,0,0};
                 static const int8_t t2_tab[16] =
                     {-1,0,1,-1,0,1,-1,0,1,0,0,0,0,0,0,0};
-                int8x16_t vt1 = vld1q_s8(t1_tab);
-                int8x16_t vt2 = vld1q_s8(t2_tab);
-                uint8x16_t mask = vdupq_n_u8(0xF);
-                for (int k = 0; k < 4; k++) {
-                    uint8x16_t b = vld1q_u8(blk + k * 16);
-                    uint8x16_t lo = vandq_u8(b, mask);
-                    uint8x16_t hi = vshrq_n_u8(b, 4);
-                    vst1q_s8(code_a + k*32, vqtbl1q_s8(vt1, lo));
-                    vst1q_s8(code_b + k*32, vqtbl1q_s8(vt2, lo));
-                    vst1q_s8(code_a + k*32 + 16, vqtbl1q_s8(vt1, hi));
-                    vst1q_s8(code_b + k*32 + 16, vqtbl1q_s8(vt2, hi));
-                }
-#else
                 for (int k = 0; k < 4; k++)
                     for (int i = 0; i < 16; i++) {
                         uint8_t b = blk[k * 16 + i];
-                        int lo = b & 0xF, hi = b >> 4;
-                        code_a[k*32 + i]      = (int8_t) (lo / 3 - 1);
-                        code_b[k*32 + i]      = (int8_t) (lo % 3 - 1);
-                        code_a[k*32 + 16 + i] = (int8_t) (hi / 3 - 1);
-                        code_b[k*32 + 16 + i] = (int8_t) (hi % 3 - 1);
+                        code_a[k*32 + i]      = t1_tab[b & 0xF];
+                        code_b[k*32 + i]      = t2_tab[b & 0xF];
+                        code_a[k*32 + 16 + i] = t1_tab[b >> 4];
+                        code_b[k*32 + 16 + i] = t2_tab[b >> 4];
                     }
-#endif
                 pb = code_b;
-                p0 = gp(blk, 64);
-                p1 = gp(blk, 66);
+                p0 = gp(blk, 64); p1 = gp(blk, 66);
             } else if (t.kind == Kind::I4) {
                 const uint8_t * blk = r + flat_g * 68;
-#ifdef TUCY_NEON_DOT
-                uint8x16_t mask = vdupq_n_u8(0xF);
-                int8x16_t eight = vdupq_n_s8(8);
-                for (int k = 0; k < 4; k++) {
-                    uint8x16_t b = vld1q_u8(blk + k * 16);
-                    vst1q_s8(code_a + k*32,
-                             vsubq_s8(vreinterpretq_s8_u8(vandq_u8(b, mask)),
-                                      eight));
-                    vst1q_s8(code_a + k*32 + 16,
-                             vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(b, 4)),
-                                      eight));
-                }
-#else
                 for (int k = 0; k < 4; k++)
                     for (int i = 0; i < 16; i++) {
                         uint8_t b = blk[k * 16 + i];
                         code_a[k*32 + i]      = (int8_t) ((b & 0xF) - 8);
                         code_a[k*32 + 16 + i] = (int8_t) ((b >> 4) - 8);
                     }
-#endif
-                p0 = gp(blk, 64);
-                p1 = gp(blk, 66);
-            } else {  // I8: codes already signed in resident
+                p0 = gp(blk, 64); p1 = gp(blk, 66);
+            } else {
                 const uint8_t * blk = r + flat_g * 132;
                 pa = (const int8_t *) blk;
-                p0 = gp(blk, 128);
-                p1 = gp(blk, 130);
+                p0 = gp(blk, 128); p1 = gp(blk, 130);
             }
             for (int64_t s = 0; s < seq; s++) {
                 const int16_t * qr = &q[(size_t) s * in + g * 128];
-                double acc = 0;
+                double gacc = 0;
                 for (int c = 0; c < 4; c++) {
                     int64_t chunk = g * 4 + c;
                     float d = dy[(size_t) s * nchunk + chunk];
-                    int32_t da = dot_i8_i16(pa + c * 32, qr + c * 32, 32);
+                    int32_t da = 0;
+                    for (int i = 0; i < 32; i++)
+                        da += (int32_t) pa[c*32+i] * qr[c*32+i];
                     if (pb) {
-                        int32_t db = dot_i8_i16(pb + c * 32, qr + c * 32, 32);
-                        acc += (double) d * (p0 * da + p1 * db);
+                        int32_t db = 0;
+                        for (int i = 0; i < 32; i++)
+                            db += (int32_t) pb[c*32+i] * qr[c*32+i];
+                        gacc += (double) d * (p0 * da + p1 * db);
                     } else {
-                        acc += (double) d * (p0 * da
+                        gacc += (double) d * (p0 * da
                                + p1 * sumq[(size_t) s * nchunk + chunk]);
                     }
                 }
-                y[(size_t) s * out + o] += (float) acc;
+                acc[(size_t) s] += gacc;
             }
+#endif
         }
+        for (int64_t s = 0; s < seq; s++)
+            y[(size_t) s * out + o] = (float) acc[(size_t) s];
     }
     };
     int workers = std::min<int64_t>(quant_threads(), out);
     if (workers <= 1 || out < 64) {
         run_rows(0, out);
     } else {
-        std::vector<std::thread> pool;
         std::vector<std::exception_ptr> errors((size_t) workers);
         int64_t chunk = (out + workers - 1) / workers;
-        for (int w = 0; w < workers; w++) {
+        run_parallel(workers, [&](int w) {
             int64_t begin = w * chunk;
             int64_t end = std::min(out, begin + chunk);
-            if (begin >= end) break;
-            pool.emplace_back([&, w, begin, end] {
-                try { run_rows(begin, end); }
-                catch (...) { errors[(size_t) w] = std::current_exception(); }
-            });
-        }
-        for (auto & th : pool) th.join();
+            if (begin >= end) return;
+            try { run_rows(begin, end); }
+            catch (...) { errors[(size_t) w] = std::current_exception(); }
+        });
         for (auto & e : errors) if (e) std::rethrow_exception(e);
     }
     return y;
@@ -390,8 +660,7 @@ namespace {
 
 void rms_norm(const float * x, const float * w, float * y, int64_t n,
               double eps) {
-    double ss = 0;
-    for (int64_t i = 0; i < n; i++) ss += (double) x[i] * x[i];
+    double ss = dot_f32(x, x, n);
     double inv = 1.0 / std::sqrt(ss / (double) n + eps);
     for (int64_t i = 0; i < n; i++)
         y[i] = (float) (x[i] * inv * (w ? w[i] : 1.0f));
@@ -494,12 +763,19 @@ Graph::Graph(const Model & model, Config cfg) : model_(model), cfg_(cfg) {
     for (auto & t : model_.tensors) by_name_[t.name] = &t;
 }
 
-std::vector<float> Graph::w(const std::string & name) const {
+const std::vector<float> & Graph::w(const std::string & name) const {
     auto it = by_name_.find(name);
     if (it == by_name_.end()) fail("missing tensor " + name);
     if (it->second->resident.empty() && it->second->n_codes > 0)
         fail("tensor dropped from resident " + name);
-    return dequantize(*it->second);
+    if (it->second->n_codes <= (1u << 20)) {
+        auto cit = small_w_.find(name);
+        if (cit != small_w_.end()) return cit->second;
+        return small_w_.emplace(name, dequantize(*it->second))
+            .first->second;
+    }
+    scratch_w_ = dequantize(*it->second);
+    return scratch_w_;
 }
 
 std::vector<float> Graph::lin(const std::string & wname,
@@ -509,11 +785,14 @@ std::vector<float> Graph::lin(const std::string & wname,
     auto it = by_name_.find(wname);
     if (it == by_name_.end()) fail("missing tensor " + wname);
     const Tensor & t = *it->second;
-    std::vector<float> bias;
+    std::vector<float> bias_copy;
     const std::vector<float> * bp = nullptr;
     if (bias_name) {
-        bias = w(*bias_name);
-        bp = &bias;
+        const std::vector<float> & b = w(*bias_name);
+        // A large bias would sit in the w() scratch slot and be
+        // overwritten by the weight lookup below; copy that case.
+        if (b.size() > (1u << 20)) { bias_copy = b; bp = &bias_copy; }
+        else bp = &b;
     }
     if (fast_ && (t.kind == Kind::N9 || t.kind == Kind::I4
                   || t.kind == Kind::I8))
@@ -529,6 +808,9 @@ Cache Graph::make_cache(int64_t loops) const {
 }
 
 std::vector<float> Graph::conditioner(double progress, double budget) const {
+    auto key = std::make_tuple(progress, budget, fast_);
+    auto cit = conditioner_cache_.find(key);
+    if (cit != conditioner_cache_.end()) return cit->second;
     int64_t d = cfg_.cond_hidden, half = d / 2;
     std::vector<float> x((size_t) 2 * d);
     auto embed = [&](double value, float * out) {
@@ -545,7 +827,9 @@ std::vector<float> Graph::conditioner(double progress, double budget) const {
     auto h = lin("model.loop_conditioner.mlp.0.weight", x, 1, 2 * d, d, &b0n);
     for (auto & v : h) v = silu(v);
     std::string b2n = "model.loop_conditioner.mlp.2.bias";
-    return lin("model.loop_conditioner.mlp.2.weight", h, 1, d, d, &b2n);
+    auto out = lin("model.loop_conditioner.mlp.2.weight", h, 1, d, d, &b2n);
+    conditioner_cache_[key] = out;
+    return out;
 }
 
 void Graph::cond_vectors(int64_t layer, int64_t loops, int64_t loop_idx,
@@ -555,18 +839,26 @@ void Graph::cond_vectors(int64_t layer, int64_t loops, int64_t loop_idx,
                          std::vector<float> & adapter_gate,
                          std::vector<float> & branch_gate) const {
     int64_t h = cfg_.hidden, r = cfg_.adapter_rank;
-    auto it = precomp_.find(std::make_tuple(layer, loops, loop_idx));
+    auto key = std::make_tuple(layer, loops, loop_idx);
+    auto it = precomp_.find(key);
     if (it != precomp_.end()) {
-        const auto & p = it->second;
-        auto take = [&](int64_t off, int64_t n) {
-            std::vector<float> v((size_t) n);
-            for (int64_t i = 0; i < n; i++) v[(size_t) i] = fp16_to_f32(p[off + i]);
-            return v;
-        };
-        scale = take(0, h);
-        shift = take(h, h);
-        adapter_gate = take(2 * h, r);
-        branch_gate = take(2 * h + r, h);
+        auto cit = cond_f32_.find(key);
+        if (cit == cond_f32_.end()) {
+            const auto & p = it->second;
+            std::array<std::vector<float>, 4> v;
+            const int64_t offs[4] = {0, h, 2 * h, 2 * h + r};
+            const int64_t ns[4] = {h, h, r, h};
+            for (int k = 0; k < 4; k++) {
+                v[k].resize((size_t) ns[k]);
+                for (int64_t i = 0; i < ns[k]; i++)
+                    v[k][(size_t) i] = fp16_to_f32(p[offs[k] + i]);
+            }
+            cit = cond_f32_.emplace(key, std::move(v)).first;
+        }
+        scale = cit->second[0];
+        shift = cit->second[1];
+        adapter_gate = cit->second[2];
+        branch_gate = cit->second[3];
         return;
     }
     std::string pre = layer_prefix(layer) + "loop_conditioning.";
@@ -672,7 +964,7 @@ std::vector<float> Graph::run_layer(int64_t layer,
                                     Cache & cache) const {
     const int64_t H = cfg_.hidden;
     std::string pre = layer_prefix(layer);
-    auto norm_w = w(pre + "norm.weight");
+    const auto & norm_w = w(pre + "norm.weight");
     std::vector<float> h((size_t) seq * H);
     for (int64_t s = 0; s < seq; s++)
         rms_norm(&x[(size_t) s * H], norm_w.data(), &h[(size_t) s * H], H,
@@ -726,9 +1018,7 @@ std::vector<float> Graph::run_layer(int64_t layer,
                     const float * kp;
                     if (p < past) { kv.read_k(p, kv_head, kvec.data()); kp = kvec.data(); }
                     else kp = &k[((size_t) (p - past) * kvh + kv_head) * hd];
-                    double acc = 0;
-                    for (int64_t d = 0; d < hd; d++) acc += (double) qv[d] * kp[d];
-                    scores[(size_t) p] = acc * scale;
+                    scores[(size_t) p] = dot_f32(qv, kp, hd) * scale;
                 }
                 double mx = *std::max_element(scores.begin(), scores.end());
                 double sum = 0;
@@ -765,7 +1055,7 @@ std::vector<float> Graph::run_layer(int64_t layer,
         if (st.conv.empty()) st.conv.assign((size_t) keep * conv_dim, 0.0f);
         if (st.state.empty()) st.state.assign((size_t) hv * dv * dk, 0.0f);
         // Depthwise conv1d kernel K over [conv_state | mixed], silu.
-        auto conv_w = w(pre + "mixer.conv1d.weight");  // [conv_dim][1][K]
+        const auto & conv_w = w(pre + "mixer.conv1d.weight");  // [conv_dim][1][K]
         std::vector<float> conv_in((size_t) (keep + seq) * conv_dim);
         std::memcpy(conv_in.data(), st.conv.data(), sizeof(float) * keep * conv_dim);
         std::memcpy(conv_in.data() + (size_t) keep * conv_dim, mixed.data(),
@@ -785,8 +1075,8 @@ std::vector<float> Graph::run_layer(int64_t layer,
 
         auto a_proj = lin(pre + "mixer.a_proj.weight", h, seq, H, hv);
         auto b_proj = lin(pre + "mixer.b_proj.weight", h, seq, H, m * hv);
-        auto a_log = w(pre + "mixer.A_log");
-        auto dt_bias = w(pre + "mixer.dt_bias");
+        const auto & a_log = w(pre + "mixer.A_log");
+        const auto & dt_bias = w(pre + "mixer.dt_bias");
         int64_t repeat = hv / hk;
         std::vector<float> out((size_t) seq * vd);
         for (int64_t s = 0; s < seq; s++) {
@@ -829,9 +1119,7 @@ std::vector<float> Graph::run_layer(int64_t layer,
                     float beta = sigmoid(b_proj[((size_t) s * m + step) * hv + head]);
                     float * state = &st.state[(size_t) head * dv * dk];
                     for (int64_t i = 0; i < dv; i++) {
-                        double pred = 0;
-                        for (int64_t j = 0; j < dk; j++)
-                            pred += (double) state[i * dk + j] * kt[j];
+                        float pred = dot_f32(state + i * dk, kt, dk);
                         double delta = beta * (vt[i] - pred);
                         for (int64_t j = 0; j < dk; j++)
                             state[i * dk + j] += (float) (delta * kt[j]);
@@ -841,19 +1129,16 @@ std::vector<float> Graph::run_layer(int64_t layer,
                 int64_t kh = head / repeat;
                 const float * qt = &qn[(size_t) kh * dk];
                 const float * state = &st.state[(size_t) head * dv * dk];
-                for (int64_t i = 0; i < dv; i++) {
-                    double acc = 0;
-                    for (int64_t j = 0; j < dk; j++)
-                        acc += (double) state[i * dk + j] * qt[j];
-                    out[(size_t) s * vd + head * dv + i] = (float) acc;
-                }
+                for (int64_t i = 0; i < dv; i++)
+                    out[(size_t) s * vd + head * dv + i] =
+                        dot_f32(state + i * dk, qt, dk);
             }
         }
         auto z = lin(pre + "mixer.z_proj.weight", h, seq, H, vd);
         std::vector<float> gated((size_t) seq * vd);
         for (size_t i = 0; i < gated.size(); i++) gated[i] = out[i] * silu(z[i]);
         // grouped RMS norm no affine (hk groups), then norm weight
-        auto norm_w2 = w(pre + "mixer.norm.weight");
+        const auto & norm_w2 = w(pre + "mixer.norm.weight");
         std::vector<float> normed((size_t) seq * vd);
         int64_t gsz = vd / hk;
         for (int64_t s = 0; s < seq; s++)
@@ -877,7 +1162,7 @@ std::vector<float> Graph::run_layer(int64_t layer,
 }
 
 std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
-                                  Cache & cache) const {
+                                  Cache & cache, int logits) const {
     const int64_t H = cfg_.hidden;
     int64_t seq = (int64_t) tokens.size();
     if (seq <= 0) fail("empty tokens");
@@ -897,7 +1182,7 @@ std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
             std::memcpy(&h[(size_t) s * H], row.data(), sizeof(float) * H);
         }
     } else {
-        auto embed = w("model.embed_tokens.weight");
+        const auto & embed = w("model.embed_tokens.weight");
         for (int64_t s = 0; s < seq; s++) {
             if (tokens[(size_t) s] < 0 || tokens[(size_t) s] >= cfg_.vocab)
                 fail("token out of vocab");
@@ -914,23 +1199,37 @@ std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
     for (int64_t t = 0; t < loops; t++)
         conds.push_back(conditioner((double) (t + 1) / loops, budget));
 
-    auto seam_norm_w = w("model.loop_seam.entry_norm.weight");
+    const auto & seam_norm_w = w("model.loop_seam.entry_norm.weight");
     std::string su_proj_bn = "model.state_update.proj.bias";
-    auto su_alpha = w("model.state_update.base_alpha_raw");
+    const auto & su_alpha = w("model.state_update.base_alpha_raw");
 
     for (int64_t loop = 0; loop < loops; loop++) {
         std::vector<float> loop_input(state.size());
         for (size_t i = 0; i < state.size(); i++) loop_input[i] = state[i] + input_h[i];
-        // seam vectors
-        auto seam_head = [&](const char * name) {
-            std::string bn = std::string("model.loop_seam.") + name + ".bias";
-            return lin(std::string("model.loop_seam.") + name + ".weight",
-                       conds[(size_t) loop], 1, cfg_.cond_hidden, H, &bn);
-        };
-        auto entry_gamma = seam_head("entry_gamma");
-        auto entry_beta = seam_head("entry_beta");
-        auto input_mix = seam_head("input_mix");
-        auto exit_gate = seam_head("exit_gate");
+        // Seam vectors depend only on (loops, loop): cache them
+        // instead of four small linears per token.
+        auto seam_key = std::make_tuple(loops, loop, fast_);
+        auto seam_it = seam_cache_.find(seam_key);
+        if (seam_it == seam_cache_.end()) {
+            auto seam_head = [&](const char * name) {
+                std::string bn =
+                    std::string("model.loop_seam.") + name + ".bias";
+                return lin(std::string("model.loop_seam.") + name
+                               + ".weight",
+                           conds[(size_t) loop], 1, cfg_.cond_hidden, H,
+                           &bn);
+            };
+            std::array<std::vector<float>, 4> v;
+            v[0] = seam_head("entry_gamma");
+            v[1] = seam_head("entry_beta");
+            v[2] = seam_head("input_mix");
+            v[3] = seam_head("exit_gate");
+            seam_it = seam_cache_.emplace(seam_key, std::move(v)).first;
+        }
+        const auto & entry_gamma = seam_it->second[0];
+        const auto & entry_beta = seam_it->second[1];
+        const auto & input_mix = seam_it->second[2];
+        const auto & exit_gate = seam_it->second[3];
         std::vector<float> x = loop_input;
         if (loop > 0) {
             for (int64_t s = 0; s < seq; s++) {
@@ -966,12 +1265,19 @@ std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
     h = state;
     for (int64_t i = cfg_.n_input + cfg_.n_recurrent; i < cfg_.n_layers(); i++)
         h = run_layer(i, h, seq, loops, loops - 1, &conds.back(), cache);
-    auto norm_f = w("model.norm_f.weight");
+    cache.positions += seq;
+    if (logits == 2) return {};
+    const auto & norm_f = w("model.norm_f.weight");
+    if (logits == 1) {
+        std::vector<float> hidden((size_t) H);
+        rms_norm(&h[(size_t) (seq - 1) * H], norm_f.data(), hidden.data(),
+                 H, cfg_.rms_eps);
+        return lin("lm_head.weight", hidden, 1, H, cfg_.vocab);
+    }
     std::vector<float> hidden(h.size());
     for (int64_t s = 0; s < seq; s++)
         rms_norm(&h[(size_t) s * H], norm_f.data(), &hidden[(size_t) s * H], H,
                  cfg_.rms_eps);
-    cache.positions += seq;
     return lin("lm_head.weight", hidden, seq, H, cfg_.vocab);
 }
 
