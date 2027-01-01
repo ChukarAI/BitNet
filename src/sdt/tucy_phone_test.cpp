@@ -126,13 +126,12 @@ int main(int argc, char ** argv) {
 
         for (int64_t loops : {1, 2, 4}) {
             auto cache = graph.make_cache(loops);
+            graph.reset_stats();
             auto p0 = Clock::now();
-            std::vector<float> logits = graph.forward(kPrompt, cache);
+            // Prefill needs only the last position's logits
+            // (logits=1): one lm_head row, not seq rows.
+            std::vector<float> last = graph.forward(kPrompt, cache, 1);
             auto p1 = Clock::now();
-            // forward returns [seq][vocab]; keep only the last row.
-            int64_t vocab = tucy::Config::real().vocab;
-            std::vector<float> last(
-                logits.end() - (size_t) vocab, logits.end());
             std::vector<int64_t> generated;
             int64_t next = argmax_rep(last, generated);
             const char * stop = "max_new";
@@ -164,13 +163,26 @@ int main(int argc, char ** argv) {
                 "\"prefill_tok_s\":%.3f,\"decode_tokens\":%lld,"
                 "\"decode_secs\":%.3f,\"decode_tok_s\":%.3f,"
                 "\"generated_tokens\":%zu,\"stop\":\"%s\","
+                "\"conditioning_head_executions\":%llu,"
+                "\"conditioning_precomputed_hits\":%llu,"
+                "\"conditioner_executions\":%llu,"
+                "\"seam_head_executions\":%llu,"
+                "\"lm_head_rows\":%llu,"
                 "\"output_ids\":%s}\n",
                 (long long) loops, kPrompt.size(), prefill_secs,
                 prefill_secs > 0 ? kPrompt.size() / prefill_secs : 0.0,
                 (long long) decode_tokens, decode_secs,
                 decode_secs > 0 && decode_tokens > 0
                     ? decode_tokens / decode_secs : 0.0,
-                generated.size(), stop, ids_json(generated).c_str());
+                generated.size(), stop,
+                (unsigned long long)
+                    graph.stats().conditioning_head_executions,
+                (unsigned long long)
+                    graph.stats().conditioning_precomputed_hits,
+                (unsigned long long) graph.stats().conditioner_executions,
+                (unsigned long long) graph.stats().seam_head_executions,
+                (unsigned long long) graph.stats().lm_head_rows,
+                ids_json(generated).c_str());
             std::fflush(stdout);
         }
     } catch (const std::exception & e) {

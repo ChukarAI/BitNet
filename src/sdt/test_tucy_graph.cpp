@@ -273,6 +273,59 @@ int main(int argc, char ** argv) {
         graph.set_fast_kernels(false);
     }
 
+    // Speed-audit profile proof: after precompute + head drop,
+    // decode and prefill execute zero conditioning heads and zero
+    // conditioner MLPs (both warmed at load), every conditioned
+    // visit hits the precomputed vectors, and prefill with
+    // logits=1 computes exactly one lm_head row whose values
+    // match the last row of the all-positions form.
+    {
+        graph.set_fast_kernels(true);
+        graph.reset_stats();
+        auto cache_stats = graph.make_cache(2);
+        auto pre_last = graph.forward(first5, cache_stats, 1);
+        auto st = graph.stats();
+        std::printf("stats prefill5 logits=1 head_exec=%llu hits=%llu "
+                    "conditioner_exec=%llu lm_head_rows=%llu\n",
+                    (unsigned long long) st.conditioning_head_executions,
+                    (unsigned long long) st.conditioning_precomputed_hits,
+                    (unsigned long long) st.conditioner_executions,
+                    (unsigned long long) st.lm_head_rows);
+        if (st.conditioning_head_executions != 0) fails++;
+        if (st.conditioner_executions != 0) fails++;
+        if (st.seam_head_executions != 0) fails++;
+        // Fixture: 3 recurrent x loops2 + 2 output = 8 visits.
+        if (st.conditioning_precomputed_hits != 8) fails++;
+        if (st.lm_head_rows != 1) fails++;
+        auto cache_all = graph.make_cache(2);
+        auto pre_all = graph.forward(first5, cache_all, 0);
+        double e_last = 0;
+        for (int64_t i = 0; i < cfg.vocab; i++)
+            e_last = std::max(e_last, std::fabs(
+                (double) pre_last[(size_t) i]
+                - pre_all[(size_t) 4 * cfg.vocab + i]));
+        check("prefill5 logits=1 vs all-positions last row", e_last,
+              1e-6);
+        graph.reset_stats();
+        auto cache_stats2 = graph.make_cache(2);
+        for (size_t s2 = 0; s2 < tokens.size(); s2++)
+            graph.forward({tokens[s2]}, cache_stats2);
+        st = graph.stats();
+        std::printf("stats decode20 head_exec=%llu hits=%llu "
+                    "conditioner_exec=%llu lm_head_rows=%llu\n",
+                    (unsigned long long) st.conditioning_head_executions,
+                    (unsigned long long) st.conditioning_precomputed_hits,
+                    (unsigned long long) st.conditioner_executions,
+                    (unsigned long long) st.lm_head_rows);
+        if (st.conditioning_head_executions != 0) fails++;
+        if (st.conditioner_executions != 0) fails++;
+        if (st.seam_head_executions != 0) fails++;
+        if (st.conditioning_precomputed_hits != 8 * tokens.size())
+            fails++;
+        if (st.lm_head_rows != tokens.size()) fails++;
+        graph.set_fast_kernels(false);
+    }
+
     // Real-config accounting constants (no real weights loaded).
     tucy::Config real = tucy::Config::real();
     tucy::Graph real_graph(model, real);

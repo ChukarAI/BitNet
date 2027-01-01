@@ -132,6 +132,13 @@ struct Cache {
 // integer dots (NEON widening multiply-accumulate where
 // available), mirroring the ggml SDT vec_dot block math. Other widths decode codes on the fly in fp32
 // (exact weights, fixture shapes). Throws on shape mismatch.
+// Activation transform fused into quant_linear's quantizer, so
+// the elementwise pass over the activation (relu2 on MLP mid,
+// adapter gate on the low-rank vector) and its memory traffic
+// disappear. The transformed float values are identical to
+// materializing the pass first, so q/sumx/checksums are unchanged.
+enum class ActXform { None, Relu2, ColMul };
+
 // Worker threads for quant_linear row partitions (default 1;
 // the phone test sets 2 and pins the process to the big cores).
 void set_quant_threads(int threads);
@@ -142,9 +149,27 @@ std::vector<float> quant_linear(const Tensor & t,
                                 int64_t in, int64_t out,
                                 const std::vector<float> * bias);
 
+// Execution counters for speed audits. conditioning_head_executions
+// counts gamma/beta/gate/adapter_gate linear calls on the computed
+// path; after precompute_conditioning() + drop_conditioning_heads()
+// it must stay 0 across decode (the 154,468,784 B/token loop2
+// saving is then already taken and must not be counted again).
+// lm_head_rows counts lm_head output rows computed: prefill with
+// logits=1 adds 1, logits=2 adds 0, logits=0 adds seq.
+struct GraphStats {
+    uint64_t conditioning_head_executions = 0;
+    uint64_t conditioning_precomputed_hits = 0;
+    uint64_t conditioner_executions = 0;
+    uint64_t seam_head_executions = 0;
+    uint64_t lm_head_rows = 0;
+};
+
 class Graph {
   public:
     Graph(const Model & model, Config cfg);
+
+    GraphStats stats() const { return stats_; }
+    void reset_stats() { stats_ = GraphStats{}; }
 
     // Fast quantized kernels on (default) or reference dequantize.
     void set_fast_kernels(bool on) { fast_ = on; }
@@ -186,6 +211,7 @@ class Graph {
     const Model & model_;
     Config cfg_;
     bool fast_ = true;
+    mutable GraphStats stats_;
     std::map<std::string, const Tensor *> by_name_;
     // (layer, loops, loop index) -> fp16 [scale, shift, adapter_gate,
     // branch_gate] concatenated: hidden*3 + adapter_rank values.
@@ -227,9 +253,13 @@ class Graph {
     std::vector<float> lin(const std::string & wname,
                            const std::vector<float> & x, int64_t seq,
                            int64_t in, int64_t out,
-                           const std::string * bias_name = nullptr) const;
+                           const std::string * bias_name = nullptr,
+                           ActXform xform = ActXform::None,
+                           const std::vector<float> * col_mul = nullptr)
+        const;
     const std::vector<float> & conditioner(double progress,
                                            double budget) const;
+    void warm_loop_caches();
     // Conditioning vectors for a layer: scale, shift, adapter_gate,
     // branch_gate (fp32), as pointers into caches (no per-visit
     // copy). Uses precomputed fp16 when available. Pointers stay

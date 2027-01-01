@@ -472,7 +472,7 @@ struct Chat {
         // The cache must contain the whole conversation: feed the
         // final token (stop id, or last generated token at
         // max_new) so the next turn sees the complete reply.
-        if (feed_last >= 0) graph.forward({feed_last}, cache);
+        if (feed_last >= 0) graph.forward({feed_last}, cache, 2);  // cache only, no lm_head
         std::string emit = take_emittable(pending, true);
         if (!emit.empty()) on_text(emit);
         auto d1 = Clock::now();
@@ -611,6 +611,9 @@ int main(int argc, char ** argv) {
         graph.set_fast_kernels(true);
         graph.precompute_conditioning();
         graph.drop_conditioning_heads(model);
+        // Profile baseline: conditioning heads are dropped, so
+        // conditioning_head_executions must stay 0 from here.
+        graph.reset_stats();
         auto t1 = Clock::now();
         std::fprintf(stderr,
                      "[tucy-chat] loaded in %.1fs, loops=%lld threads=%d%s "

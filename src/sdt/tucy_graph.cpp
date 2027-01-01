@@ -536,10 +536,15 @@ void exp_inplace(float * v, int64_t n) {
 
 }  // namespace
 
-std::vector<float> quant_linear(const Tensor & t,
+template <ActXform XF>
+static std::vector<float> quant_linear_xform(
+                                const Tensor & t,
                                 const std::vector<float> & x, int64_t seq,
                                 int64_t in, int64_t out,
-                                const std::vector<float> * bias) {
+                                const std::vector<float> * bias,
+                                const float * col_mul) {
+    if constexpr (XF == ActXform::ColMul) if (!col_mul)
+        fail("quant_linear ColMul without multipliers");
     if (t.kind != Kind::N9 && t.kind != Kind::I4 && t.kind != Kind::I8)
         fail("quant_linear on non-quantized tensor " + t.name);
     if (t.resident.empty()) fail("quant_linear on dropped tensor " + t.name);
@@ -567,8 +572,15 @@ std::vector<float> quant_linear(const Tensor & t,
                 double acc = bias ? (*bias)[(size_t) o] : 0.0;
                 uint64_t base = (uint64_t) o * (uint64_t) in;
                 const float * xr = &x[(size_t) s * in];
-                for (int64_t i = 0; i < in; i++)
-                    acc += (double) weight_at(t, base + (uint64_t) i) * xr[i];
+                for (int64_t i = 0; i < in; i++) {
+                    float xv = xr[i];
+                    if (XF == ActXform::Relu2) {
+                        xv = std::max(xv, 0.0f); xv = xv * xv;
+                    } else if (XF == ActXform::ColMul) {
+                        xv = xv * col_mul[i];
+                    }
+                    acc += (double) weight_at(t, base + (uint64_t) i) * xv;
+                }
                 y[(size_t) s * out + o] = (float) acc;
             }
         return y;
@@ -620,10 +632,44 @@ std::vector<float> quant_linear(const Tensor & t,
     // the matmul below already uses every worker. Each token
     // writes only its own dy/sumq/sumx/qa/qb slice and the
     // arithmetic is unchanged, so q values are identical.
+    auto xv_scalar = [&](float v, int64_t i) {
+        if (XF == ActXform::Relu2) {
+            v = std::max(v, 0.0f);
+            return v * v;
+        }
+        if (XF == ActXform::ColMul) return v * col_mul[i];
+        return v;
+    };
+#ifdef TUCY_NEON_DOT
+    auto xv4 = [&](float32x4_t v, int64_t i) {
+        if (XF == ActXform::Relu2) {
+            // (v < 0) ? 0 : v keeps NaN, like std::max(v, 0);
+            // vmaxq would return the numeric operand instead.
+            v = vbslq_f32(vcltq_f32(v, vdupq_n_f32(0)),
+                          vdupq_n_f32(0), v);
+            return vmulq_f32(v, v);
+        }
+        if (XF == ActXform::ColMul)
+            return vmulq_f32(v, vld1q_f32(col_mul + i));
+        return v;
+    };
+#elif defined(__AVX2__)
+    auto xv8 = [&](__m256 v, int64_t i) {
+        if (XF == ActXform::Relu2) {
+            // Operand order keeps NaN, like std::max(v, 0).
+            v = _mm256_max_ps(_mm256_setzero_ps(), v);
+            return _mm256_mul_ps(v, v);
+        }
+        if (XF == ActXform::ColMul)
+            return _mm256_mul_ps(v, _mm256_loadu_ps(col_mul + i));
+        return v;
+    };
+#endif
     auto quantize_tokens = [&](int64_t s_begin, int64_t s_end) {
     for (int64_t s = s_begin; s < s_end; s++) {
         const float * xr = &x[(size_t) s * in];
-        for (int64_t i = 0; i < in; i++) sumx[(size_t) s] += xr[i];
+        for (int64_t i = 0; i < in; i++)
+            sumx[(size_t) s] += xv_scalar(xr[i], i);
         for (int64_t c = 0; c < nchunk; c++) {
             const float * xc = xr + c * 32;
             float mx = 0;
@@ -631,7 +677,8 @@ std::vector<float> quant_linear(const Tensor & t,
             {
                 float32x4_t m = vdupq_n_f32(0);
                 for (int i = 0; i < 32; i += 4)
-                    m = vmaxq_f32(m, vabsq_f32(vld1q_f32(xc + i)));
+                    m = vmaxq_f32(m, vabsq_f32(
+                        xv4(vld1q_f32(xc + i), c * 32 + i)));
                 mx = vmaxvq_f32(m);
             }
 #elif defined(__AVX2__)
@@ -641,7 +688,8 @@ std::vector<float> quant_linear(const Tensor & t,
                     _mm256_set1_epi32(0x7FFFFFFF));
                 for (int i = 0; i < 32; i += 8)
                     m = _mm256_max_ps(m, _mm256_and_ps(
-                        _mm256_loadu_ps(xc + i), absmask));
+                        xv8(_mm256_loadu_ps(xc + i), c * 32 + i),
+                        absmask));
                 __m128 m128 = _mm_max_ps(_mm256_castps256_ps128(m),
                                          _mm256_extractf128_ps(m, 1));
                 m128 = _mm_max_ps(m128, _mm_shuffle_ps(m128, m128, 0x4E));
@@ -649,7 +697,8 @@ std::vector<float> quant_linear(const Tensor & t,
                 mx = _mm_cvtss_f32(m128);
             }
 #else
-            for (int i = 0; i < 32; i++) mx = std::max(mx, std::fabs(xc[i]));
+            for (int i = 0; i < 32; i++)
+                mx = std::max(mx, std::fabs(xv_scalar(xc[i], c * 32 + i)));
 #endif
             float d = mx / qmax;
             dy[(size_t) s * nchunk + c] = d;
@@ -671,9 +720,10 @@ std::vector<float> quant_linear(const Tensor & t,
                 for (int i = 0; i < 32; i += 8) {
                     int32x4_t q0, q1;
                     float32x4_t v0 = vrndnq_f32(vmulq_n_f32(
-                        vld1q_f32(xc + i), inv));
+                        xv4(vld1q_f32(xc + i), c * 32 + i), inv));
                     float32x4_t v1 = vrndnq_f32(vmulq_n_f32(
-                        vld1q_f32(xc + i + 4), inv));
+                        xv4(vld1q_f32(xc + i + 4), c * 32 + i + 4),
+                        inv));
                     v0 = vmaxq_f32(vminq_f32(v0, vdupq_n_f32(qmax)),
                                    vdupq_n_f32(-qmax));
                     v1 = vmaxq_f32(vminq_f32(v1, vdupq_n_f32(qmax)),
@@ -703,7 +753,8 @@ std::vector<float> quant_linear(const Tensor & t,
                     for (int h = 0; h < 2; h++) {
                         __m256 v = _mm256_round_ps(
                             _mm256_mul_ps(
-                                _mm256_loadu_ps(xc + i + h * 8), vinv),
+                                xv8(_mm256_loadu_ps(xc + i + h * 8),
+                                    c * 32 + i + h * 8), vinv),
                             _MM_FROUND_TO_NEAREST_INT
                                 | _MM_FROUND_NO_EXC);
                         v = _mm256_max_ps(_mm256_min_ps(v, vmaxv), vminv);
@@ -725,7 +776,8 @@ std::vector<float> quant_linear(const Tensor & t,
                 sq = _mm_cvtsi128_si32(sq128);
 #else
                 for (int i = 0; i < 32; i++) {
-                    float v = std::nearbyint(xc[i] * inv);
+                    float v = std::nearbyint(
+                        xv_scalar(xc[i], c * 32 + i) * inv);
                     v = std::max(-qmax, std::min(qmax, v));
                     int32_t qv = (int32_t) v;
                     sq += qv;
@@ -1017,7 +1069,8 @@ std::vector<float> quant_linear(const Tensor & t,
             y[(size_t) s * out + o] = (float) acc[(size_t) s];
     }
     };
-    // Decode (seq == 1) two rows at a time, chunk by chunk: the
+    // Decode (seq == 1) two rows at a time (four for I8, whose
+    // codes need no decode), chunk by chunk: the
     // activation loads and dy are shared by both rows and code
     // registers stay small (the group-at-a-time form above holds
     // 16 code vectors for N9, leaving no room for a second row).
@@ -1039,7 +1092,7 @@ std::vector<float> quant_linear(const Tensor & t,
 #endif
         auto decode_rows = [&](auto rows_ic, int64_t o) {
             constexpr int ROWS = decltype(rows_ic)::value;
-            double accr[2];
+            double accr[4];
             for (int row = 0; row < ROWS; row++) {
                 float beta = 0;
                 if (t.kind == Kind::N9) {
@@ -1054,9 +1107,9 @@ std::vector<float> quant_linear(const Tensor & t,
                           + (double) beta * sumx[0];
             }
             for (int64_t g = 0; g < groups_per_row; g++) {
-                const uint8_t * blk[2];
-                float p0[2], p1[2];
-                double corr[2] = {0, 0};
+                const uint8_t * blk[4];
+                float p0[4], p1[4];
+                double corr[4] = {0, 0, 0, 0};
                 for (int row = 0; row < ROWS; row++) {
                     blk[row] = r + ((uint64_t) (o + row) * groups_per_row
                                     + g) * stride;
@@ -1064,7 +1117,8 @@ std::vector<float> quant_linear(const Tensor & t,
                     gp2(blk[row], (int) poff, p0[row], p1[row]);
                 }
 #ifdef TUCY_NEON_DOT
-                float32x4_t facc[2] = {vdupq_n_f32(0), vdupq_n_f32(0)};
+                float32x4_t facc[4] = {vdupq_n_f32(0), vdupq_n_f32(0),
+                                        vdupq_n_f32(0), vdupq_n_f32(0)};
                 const int8_t * qar = &qa[(size_t) g * 128];
                 const int8_t * qbr = &qb[(size_t) g * 128];
                 for (int c = 0; c < 4; c++) {
@@ -1126,8 +1180,8 @@ std::vector<float> quant_linear(const Tensor & t,
                     accr[row] += (double) vaddvq_f32(facc[row])
                                + corr[row];
 #else  // AVX2
-                __m256 facc[2] = {_mm256_setzero_ps(),
-                                  _mm256_setzero_ps()};
+                __m256 facc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(),
+                                  _mm256_setzero_ps(), _mm256_setzero_ps()};
                 const int16_t * qr = &q[(size_t) g * 128];
                 for (int c = 0; c < 4; c++) {
                     int64_t chunk = g * 4 + c;
@@ -1205,6 +1259,18 @@ std::vector<float> quant_linear(const Tensor & t,
                 y[(size_t) (o + row)] = (float) accr[row];
         };
         int64_t o = o_begin;
+        if (t.kind == Kind::I8) {
+            // I8 codes are plain loads (no tbl/nibble decode), so
+            // four rows share the activation loads with register
+            // room to spare: facc x4 + qa/qb x4 + code x2 on NEON.
+            // Per-row accumulation order is unchanged.
+            for (; o + 3 < o_end; o += 4)
+                decode_rows(std::integral_constant<int, 4>{}, o);
+            if (o + 2 < o_end) {
+                decode_rows(std::integral_constant<int, 3>{}, o);
+                o += 3;
+            }
+        }
         for (; o + 1 < o_end; o += 2)
             decode_rows(std::integral_constant<int, 2>{}, o);
         if (o < o_end)
@@ -1241,6 +1307,14 @@ std::vector<float> quant_linear(const Tensor & t,
         for (auto & e : errors) if (e) std::rethrow_exception(e);
     }
     return y;
+}
+
+std::vector<float> quant_linear(const Tensor & t,
+                                const std::vector<float> & x, int64_t seq,
+                                int64_t in, int64_t out,
+                                const std::vector<float> * bias) {
+    return quant_linear_xform<ActXform::None>(t, x, seq, in, out, bias,
+                                              nullptr);
 }
 
 namespace {
@@ -1516,7 +1590,9 @@ const std::vector<float> & Graph::w(const std::string & name) const {
 std::vector<float> Graph::lin(const std::string & wname,
                               const std::vector<float> & x, int64_t seq,
                               int64_t in, int64_t out,
-                              const std::string * bias_name) const {
+                              const std::string * bias_name,
+                              ActXform xform,
+                              const std::vector<float> * col_mul) const {
     auto it = by_name_.find(wname);
     if (it == by_name_.end()) fail("missing tensor " + wname);
     const Tensor & t = *it->second;
@@ -1530,8 +1606,36 @@ std::vector<float> Graph::lin(const std::string & wname,
         else bp = &b;
     }
     if (fast_ && (t.kind == Kind::N9 || t.kind == Kind::I4
-                  || t.kind == Kind::I8))
-        return quant_linear(t, x, seq, in, out, bp);
+                  || t.kind == Kind::I8)) {
+        const float * cm = col_mul ? col_mul->data() : nullptr;
+        switch (xform) {
+            case ActXform::Relu2:
+                return quant_linear_xform<ActXform::Relu2>(
+                    t, x, seq, in, out, bp, cm);
+            case ActXform::ColMul:
+                return quant_linear_xform<ActXform::ColMul>(
+                    t, x, seq, in, out, bp, cm);
+            default:
+                return quant_linear_xform<ActXform::None>(
+                    t, x, seq, in, out, bp, cm);
+        }
+    }
+    if (xform != ActXform::None) {
+        if (xform == ActXform::ColMul && !col_mul)
+            fail("lin ColMul without multipliers");
+        std::vector<float> xt = x;
+        for (int64_t s = 0; s < seq; s++)
+            for (int64_t i = 0; i < in; i++) {
+                float & v = xt[(size_t) s * in + i];
+                if (xform == ActXform::Relu2) {
+                    v = std::max(v, 0.0f);
+                    v = v * v;
+                } else {
+                    v = v * (*col_mul)[(size_t) i];
+                }
+            }
+        return linear(xt, seq, in, w(wname), out, bp);
+    }
     return linear(x, seq, in, w(wname), out, bp);
 }
 
@@ -1547,6 +1651,7 @@ const std::vector<float> & Graph::conditioner(double progress,
     auto key = std::make_tuple(progress, budget, fast_);
     auto cit = conditioner_cache_.find(key);
     if (cit != conditioner_cache_.end()) return cit->second;
+    stats_.conditioner_executions++;
     int64_t d = cfg_.cond_hidden, half = d / 2;
     std::vector<float> x((size_t) 2 * d);
     auto embed = [&](double value, float * out) {
@@ -1583,6 +1688,7 @@ void Graph::cond_vectors(int64_t layer, int64_t loops, int64_t loop_idx,
     auto key = std::make_tuple(layer, loops, loop_idx);
     auto it = precomp_.find(key);
     if (it != precomp_.end()) {
+        stats_.conditioning_precomputed_hits++;
         auto cit = cond_f32_.find(key);
         if (cit == cond_f32_.end()) {
             const auto & p = it->second;
@@ -1604,6 +1710,7 @@ void Graph::cond_vectors(int64_t layer, int64_t loops, int64_t loop_idx,
     }
     std::string pre = layer_prefix(layer) + "loop_conditioning.";
     auto head = [&](const char * name, int64_t out) {
+        stats_.conditioning_head_executions++;
         std::string bn = pre + name + ".bias";
         return lin(pre + name + ".weight", cond, 1, cfg_.cond_hidden,
                    out, &bn);
@@ -1620,10 +1727,52 @@ void Graph::cond_vectors(int64_t layer, int64_t loops, int64_t loop_idx,
     branch_gate = &cond_owned_[3];
 }
 
+// Warm every loop-only cache at load: conditioner MLP outputs,
+// fp32 conditioning vectors, and seam heads, for the current
+// fast_ mode. First decode then executes no conditioning or seam
+// head at all (stats counters prove it after reset_stats()).
+// Values are exactly what the first forward would compute.
+void Graph::warm_loop_caches() {
+    for (int64_t loops = 1; loops <= cfg_.max_loops; loops++) {
+        double budget = (double) std::min(loops, cfg_.max_loops)
+                      / cfg_.max_loops;
+        for (int64_t t = 0; t < loops; t++) {
+            const auto & cond =
+                conditioner((double) (t + 1) / loops, budget);
+            auto key = std::make_tuple(loops, t, fast_);
+            if (seam_cache_.find(key) != seam_cache_.end()) continue;
+            const char * names[4] = {"entry_gamma", "entry_beta",
+                                     "input_mix", "exit_gate"};
+            bool have = true;
+            for (const char * name : names)
+                have = have && by_name_.count(
+                    std::string("model.loop_seam.") + name + ".weight");
+            if (!have) continue;
+            std::array<std::vector<float>, 4> v;
+            for (int k = 0; k < 4; k++) {
+                stats_.seam_head_executions++;
+                std::string bn = std::string("model.loop_seam.")
+                               + names[k] + ".bias";
+                v[k] = lin(std::string("model.loop_seam.") + names[k]
+                               + ".weight",
+                           cond, 1, cfg_.cond_hidden, cfg_.hidden, &bn);
+            }
+            seam_cache_.emplace(key, std::move(v));
+        }
+    }
+    std::vector<float> unused;
+    for (auto & kv : precomp_) {
+        const std::vector<float> *s, *sh, *ag, *bg;
+        cond_vectors(std::get<0>(kv.first), std::get<1>(kv.first),
+                     std::get<2>(kv.first), unused, s, sh, ag, bg);
+    }
+}
+
 uint64_t Graph::precompute_conditioning() {
     if (!precomp_.empty()) {
         uint64_t bytes = 0;
         for (auto & kv : precomp_) bytes += 2 * kv.second.size();
+        warm_loop_caches();
         return bytes;
     }
     // Exact reference math for the stored vectors. On failure the
@@ -1660,6 +1809,7 @@ uint64_t Graph::precompute_conditioning() {
         throw;
     }
     fast_ = saved_fast;
+    warm_loop_caches();
     return bytes;
 }
 
@@ -1731,14 +1881,11 @@ std::vector<float> Graph::run_layer(int64_t layer,
         });
         auto low = lin(pre + "loop_conditioning.down_proj.weight", h, seq,
                        H, cfg_.adapter_rank);
-        parallel_ranges(seq, 8, [&](int64_t s0, int64_t s1) {
-            for (int64_t s = s0; s < s1; s++)
-                for (int64_t i = 0; i < cfg_.adapter_rank; i++)
-                    low[(size_t) s * cfg_.adapter_rank + i] *=
-                        (*agate)[(size_t) i];
-        });
+        // Adapter gate fused into up_proj's quantizer (ColMul):
+        // same float products, no pass over low.
         auto adapt = lin(pre + "loop_conditioning.up_proj.weight", low, seq,
-                         cfg_.adapter_rank, H);
+                         cfg_.adapter_rank, H, nullptr, ActXform::ColMul,
+                         agate);
         parallel_ranges((int64_t) h.size(), 32768,
                         [&](int64_t i0, int64_t i1) {
             for (int64_t i = i0; i < i1; i++)
@@ -1751,15 +1898,10 @@ std::vector<float> Graph::run_layer(int64_t layer,
     if (type == "mlp") {
         auto mid = lin(pre + "mixer.up_proj.weight", h, seq, H,
                        cfg_.intermediate);
-        parallel_ranges((int64_t) mid.size(), 32768,
-                        [&](int64_t i0, int64_t i1) {
-            for (int64_t i = i0; i < i1; i++) {
-                float v = std::max(mid[(size_t) i], 0.0f);
-                mid[(size_t) i] = v * v;
-            }
-        });
+        // relu2 fused into down_proj's quantizer: same float
+        // values, no pass over seq*intermediate.
         y = lin(pre + "mixer.down_proj.weight", mid, seq,
-                cfg_.intermediate, H);
+                cfg_.intermediate, H, nullptr, ActXform::Relu2);
     } else if (type == "full_attention") {
         int64_t qh = cfg_.attn_heads, kvh = cfg_.kv_heads, hd = cfg_.head_dim;
         auto q = lin(pre + "mixer.q_proj.weight", h, seq, H, qh * hd);
@@ -2062,7 +2204,7 @@ std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
     }
     for (int64_t i = 0; i < cfg_.n_input; i++)
         h = run_layer(i, h, seq, loops, 0, nullptr, cache);
-    std::vector<float> input_h = h, state = h;
+    std::vector<float> input_h = h, state = std::move(h);
     double budget = (double) std::min(loops, cfg_.max_loops) / cfg_.max_loops;
     std::vector<const std::vector<float> *> conds;
     for (int64_t t = 0; t < loops; t++)
@@ -2086,6 +2228,7 @@ std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
         auto seam_it = seam_cache_.find(seam_key);
         if (seam_it == seam_cache_.end()) {
             auto seam_head = [&](const char * name) {
+                stats_.seam_head_executions++;
                 std::string bn =
                     std::string("model.loop_seam.") + name + ".bias";
                 return lin(std::string("model.loop_seam.") + name
@@ -2104,8 +2247,20 @@ std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
         const auto & entry_beta = seam_it->second[1];
         const auto & input_mix = seam_it->second[2];
         const auto & exit_gate = seam_it->second[3];
-        std::vector<float> x = loop_input;
-        if (loop > 0) {
+        // state_update proj depends only on loop_input: compute
+        // it before the recurrent layers so loop_input can move
+        // into x at loop 0 instead of being copied (same values).
+        auto proj = lin("model.state_update.proj.weight", loop_input,
+                        seq, H, H, &su_proj_bn);
+        parallel_ranges((int64_t) proj.size(), 32768,
+                        [&](int64_t i0, int64_t i1) {
+            sigmoid_inplace(proj.data() + i0, i1 - i0);
+        });
+        std::vector<float> x;
+        if (loop == 0) {
+            x = std::move(loop_input);
+        } else {
+            x.resize(state.size());
             parallel_ranges(seq, 4, [&](int64_t s0, int64_t s1) {
                 thread_local std::vector<float> normed;
                 normed.resize((size_t) H);
@@ -2125,12 +2280,7 @@ std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
         }
         for (int64_t i = cfg_.n_input; i < cfg_.n_input + cfg_.n_recurrent; i++)
             x = run_layer(i, x, seq, loops, loop, conds[(size_t) loop], cache);
-        // state update
-        auto proj = lin("model.state_update.proj.weight", loop_input, seq, H, H, &su_proj_bn);
-        parallel_ranges((int64_t) proj.size(), 32768,
-                        [&](int64_t i0, int64_t i1) {
-            sigmoid_inplace(proj.data() + i0, i1 - i0);
-        });
+        // state update (proj computed above, before the layers)
         if (softplus_alpha_.empty()) {
             softplus_alpha_.resize((size_t) H);
             for (int64_t i = 0; i < H; i++)
@@ -2153,18 +2303,20 @@ std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
                 }
         });
     }
-    h = state;
+    h = std::move(state);
     for (int64_t i = cfg_.n_input + cfg_.n_recurrent; i < cfg_.n_layers(); i++)
         h = run_layer(i, h, seq, loops, loops - 1, conds.back(), cache);
     cache.positions += seq;
     if (logits == 2) return {};
     const auto & norm_f = w("model.norm_f.weight");
     if (logits == 1) {
+        stats_.lm_head_rows += 1;
         std::vector<float> hidden((size_t) H);
         rms_norm(&h[(size_t) (seq - 1) * H], norm_f.data(), hidden.data(),
                  H, cfg_.rms_eps);
         return lin("lm_head.weight", hidden, 1, H, cfg_.vocab);
     }
+    stats_.lm_head_rows += (uint64_t) seq;
     std::vector<float> hidden(h.size());
     for (int64_t s = 0; s < seq; s++)
         rms_norm(&h[(size_t) s * H], norm_f.data(), &hidden[(size_t) s * H], H,
