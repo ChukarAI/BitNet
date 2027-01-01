@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <set>
 #include <string>
 #include <vector>
@@ -112,7 +113,12 @@ int main(int argc, char ** argv) {
         graph.set_fast_kernels(true);
         uint64_t precomp = graph.precompute_conditioning();
         uint64_t freed = graph.drop_conditioning_heads(model);
-        uint64_t arena = graph.repack_execution_order(model);
+        uint64_t arena = 0;
+        try {
+            arena = graph.repack_execution_order(model);
+        } catch (const std::bad_alloc &) {
+            std::fprintf(stderr, "arena repack skipped (memory)\n");
+        }
         auto t2 = Clock::now();
         std::printf(
             "{\"event\":\"loaded\",\"load_secs\":%.3f,"

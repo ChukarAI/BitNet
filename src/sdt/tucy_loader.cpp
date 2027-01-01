@@ -516,6 +516,8 @@ Model load(const std::string & path, bool keep) {
 }
 
 std::vector<float> dequantize(const Tensor & t) {
+    if (t.resident_empty())
+        fail("dequantize on dropped tensor " + t.name);
     uint64_t n = t.n_codes;
     std::vector<float> out((size_t) n);
     const uint8_t * r = t.data();

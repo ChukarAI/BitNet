@@ -172,8 +172,9 @@ int quant_threads();
 
 // quant_linear execution profile (all callers, cumulative).
 // bytes counts resident weight bytes streamed (groups*stride +
-// N9 beta), ns is wall time inside quant_linear including the
-// activation quantizer; quantize_ns is the quantizer part alone.
+// N9 beta), ns is wall time inside quant_linear (for grouped
+// calls the shared quantize is in quantize_ns only, not in
+// each spec's ns); quantize_ns is the quantizer part alone.
 struct QuantStats {
     uint64_t calls = 0;
     uint64_t bytes = 0;

@@ -1908,14 +1908,19 @@ static std::vector<float> quant_linear_xform(
                     yptr[(size_t) (s0 + tk) * ystride + o + row] =
                         (float) accr[row][tk];
         };
-        for (int64_t s0 = 0; s0 < seq; s0 += 4) {
-            int64_t tt = std::min<int64_t>(4, seq - s0);
-            int64_t o = o_begin;
-            for (; o + 1 < o_end; o += 2)
-                tile(std::integral_constant<int, 2>{}, o, s0, tt);
-            if (o < o_end)
-                tile(std::integral_constant<int, 1>{}, o, s0, tt);
-        }
+        // Row pair outer, token tiles inner: at seq 5..8 the
+        // second token tile re-reads the row pair's weights
+        // from cache instead of streaming the whole matrix
+        // twice.
+        int64_t o = o_begin;
+        for (; o + 1 < o_end; o += 2)
+            for (int64_t s0 = 0; s0 < seq; s0 += 4)
+                tile(std::integral_constant<int, 2>{}, o, s0,
+                     std::min<int64_t>(4, seq - s0));
+        if (o < o_end)
+            for (int64_t s0 = 0; s0 < seq; s0 += 4)
+                tile(std::integral_constant<int, 1>{}, o, s0,
+                     std::min<int64_t>(4, seq - s0));
     };
 #endif
     (void) run_small;  // AVX2 path keeps run_rows (see below)
@@ -2064,6 +2069,11 @@ void quant_linear_group(const std::vector<QuantGroupSpec> & specs,
                         std::vector<std::vector<float>> & outs) {
     outs.assign(specs.size(), {});
     if (specs.empty()) return;
+    if (seq <= 0 || in <= 0 || (int64_t) x.size() != seq * in)
+        fail("quant_linear_group dims");
+    for (auto & spec : specs)
+        if (!spec.t || spec.out <= 0)
+            fail("quant_linear_group spec");
     if (in % 128 != 0) {
         for (size_t i = 0; i < specs.size(); i++)
             outs[i] = quant_linear_xform<ActXform::None>(
@@ -2732,6 +2742,17 @@ CacheSnapshot Graph::snapshot_cache(const Cache & cache) const {
 
 void Graph::restore_cache(Cache & cache,
                           const CacheSnapshot & snap) const {
+    // Validate before mutating: a stale or cross-cache
+    // snapshot must fail with the cache untouched.
+    for (auto & [key, h] : snap.attn) {
+        auto it = cache.attn.find(key);
+        if (it == cache.attn.end()) continue;
+        const auto & kv = it->second;
+        if (kv.cold_k.size() < h.cold_k || kv.cold_v.size() < h.cold_v
+                || kv.cold_k_scale.size() < h.cold_k_scale
+                || kv.cold_v_scale.size() < h.cold_v_scale)
+            fail("restore_cache cold archive shrank");
+    }
     cache.loops = snap.loops;
     cache.positions = snap.positions;
     cache.gdp = snap.gdp;
@@ -2745,13 +2766,8 @@ void Graph::restore_cache(Cache & cache,
         kv.hot = h.hot;
         kv.kv_heads = h.kv_heads;
         kv.head_dim = h.head_dim;
-        // Cold archive is append-only, so truncation restores it
-        // exactly; a larger snapshot than current state would
-        // mean bytes were lost and must fail closed.
-        if (kv.cold_k.size() < h.cold_k || kv.cold_v.size() < h.cold_v
-                || kv.cold_k_scale.size() < h.cold_k_scale
-                || kv.cold_v_scale.size() < h.cold_v_scale)
-            fail("restore_cache cold archive shrank");
+        // Cold archive is append-only, so truncation restores
+        // it exactly (sizes validated above, before mutation).
         kv.cold_k.resize(h.cold_k);
         kv.cold_v.resize(h.cold_v);
         kv.cold_k_scale.resize(h.cold_k_scale);
@@ -2808,14 +2824,15 @@ uint64_t Graph::repack_execution_order(Model & model) {
         }
         if (same) return total;
     }
+    struct Pending { Tensor * t; uint64_t off; uint64_t size; };
+    std::vector<Pending> pending;
+    pending.reserve(order.size());
     auto arena = std::make_shared<std::vector<uint8_t>>((size_t) total);
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
     // Best effort only: transparent huge pages cut TLB misses on
     // a multi-GB sequential stream; failure changes nothing.
     madvise(arena->data(), arena->size(), MADV_HUGEPAGE);
 #endif
-    struct Pending { Tensor * t; uint64_t off; uint64_t size; };
-    std::vector<Pending> pending;
     uint64_t off = 0;
     for (Tensor * t : order) {
         off = (off + 63) & ~63ULL;
@@ -2830,6 +2847,7 @@ uint64_t Graph::repack_execution_order(Model & model) {
         pd.t->arena_off = pd.off;
         pd.t->resident_bytes = pd.size;
     }
+    model.resident_bytes = total;
     return total;
 }
 
@@ -2966,6 +2984,23 @@ std::vector<float> Graph::run_layer(int64_t layer,
                         else if (p < past) {
                             kv.read_k(p, kv_head, kvec.data());
                             kp = kvec.data();
+                        } else if (p - past < s) {
+                            // Exact chunk semantics: in plain
+                            // seq=1 decode this earlier token was
+                            // appended to HKV (bf16 pack) before
+                            // the current token attended to it.
+                            // Round-trip its K through bf16 so
+                            // chunk logits are bit-identical to
+                            // single-step decode, which exact
+                            // n-gram verify depends on. The
+                            // current token's own K stays raw.
+                            const float * src =
+                                &k[((size_t) (p - past) * kvh
+                                    + kv_head) * hd];
+                            for (int64_t d = 0; d < hd; d++)
+                                kvec[(size_t) d] = bf16_to_f32(
+                                    f32_to_bf16(src[d]));
+                            kp = kvec.data();
                         } else
                             kp = &k[((size_t) (p - past) * kvh
                                      + kv_head) * hd];
@@ -2991,6 +3026,14 @@ std::vector<float> Graph::run_layer(int64_t layer,
                             vp = &v_all[((size_t) p * kvh + kv_head) * hd];
                         else if (p < past) {
                             kv.read_v(p, kv_head, vvec.data());
+                            vp = vvec.data();
+                        } else if (p - past < s) {
+                            const float * src =
+                                &v[((size_t) (p - past) * kvh
+                                    + kv_head) * hd];
+                            for (int64_t d = 0; d < hd; d++)
+                                vvec[(size_t) d] = bf16_to_f32(
+                                    f32_to_bf16(src[d]));
                             vp = vvec.data();
                         } else
                             vp = &v[((size_t) (p - past) * kvh

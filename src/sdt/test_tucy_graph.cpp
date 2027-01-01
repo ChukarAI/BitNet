@@ -128,8 +128,12 @@ int main(int argc, char ** argv) {
     auto cache2 = graph.make_cache(2);
     std::vector<int64_t> first5(tokens.begin(), tokens.begin() + 5);
     auto pre = graph.forward(first5, cache2);
+    // Tolerance is looser than decode: chunk attention uses
+    // bf16 round-tripped K/V for earlier intra-chunk tokens
+    // (exact single-step semantics), while the numpy prefill
+    // reference uses raw intra-chunk K/V.
     check("prefill5 loops2 reference vs numpy",
-          max_err(pre, prefill_want, 0), 2e-4);
+          max_err(pre, prefill_want, 0), 1e-2);
     graph.set_fast_kernels(true);
     auto cache2_fast = graph.make_cache(2);
     auto pre_fast = graph.forward(first5, cache2_fast);
@@ -515,6 +519,26 @@ int main(int argc, char ** argv) {
             e_rb = std::max(e_rb, std::fabs((double) rb_tail[i]
                                             - ref_tail[i]));
         check("cache rollback vs uninterrupted", e_rb, 0.0);
+
+        // Chunk forward must be bit-identical to single steps
+        // (exact n-gram verify depends on it): intra-chunk K/V
+        // is bf16 round-tripped like the HKV append in decode.
+        {
+            auto cache_chunk = graph.make_cache(2);
+            auto chunk_logits = graph.forward(
+                std::vector<int64_t>(tokens.begin(), tokens.begin() + 5),
+                cache_chunk, 0);
+            auto cache_single = graph.make_cache(2);
+            double e_cs = 0;
+            for (size_t s2 = 0; s2 < 5; s2++) {
+                auto lg = graph.forward({tokens[s2]}, cache_single);
+                for (size_t i = 0; i < lg.size(); i++)
+                    e_cs = std::max(e_cs, std::fabs(
+                        (double) chunk_logits[s2 * cfg.vocab + i]
+                        - lg[i]));
+            }
+            check("chunk5 vs single steps", e_cs, 0.0);
+        }
 
         // Verify-chunk rollback: chunk forward, restore, same
         // chunk again must reproduce logits exactly.

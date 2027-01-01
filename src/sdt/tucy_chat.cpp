@@ -35,6 +35,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <new>
 #include <random>
 #include <set>
 #include <string>
@@ -641,7 +642,9 @@ struct Chat {
         // max_new) so the next turn sees the complete reply.
         if (feed_last >= 0) {
             graph.forward({feed_last}, cache, 2);
-            history.push_back(feed_last);
+            // Stop token enters history here; a max_new token
+            // was already pushed at emission.
+            if (stop == "stop_token") history.push_back(feed_last);
         }
         std::string emit = take_emittable(pending, true);
         if (!emit.empty()) on_text(emit);
@@ -802,7 +805,15 @@ int main(int argc, char ** argv) {
         graph.set_fast_kernels(true);
         graph.precompute_conditioning();
         graph.drop_conditioning_heads(model);
-        uint64_t arena_bytes = graph.repack_execution_order(model);
+        uint64_t arena_bytes = 0;
+        try {
+            arena_bytes = graph.repack_execution_order(model);
+        } catch (const std::bad_alloc &) {
+            // Arena allocation happens before any tensor is
+            // freed, so the per-tensor form is untouched.
+            std::fprintf(stderr,
+                         "[tucy-chat] arena repack skipped (memory)\n");
+        }
         // Profile baseline: conditioning heads are dropped, so
         // conditioning_head_executions must stay 0 from here.
         graph.reset_stats();
@@ -868,6 +879,13 @@ int main(int argc, char ** argv) {
             }
             int64_t decode_tokens =
                 generated_tokens > 0 ? generated_tokens - 1 : 0;
+            if (chat.ngram_rounds > 0)
+                std::fprintf(stderr,
+                             "[tucy-chat] ngram rounds=%lld drafted=%lld "
+                             "accepted=%lld\n",
+                             (long long) chat.ngram_rounds,
+                             (long long) chat.ngram_drafted,
+                             (long long) chat.ngram_accepted);
             std::fprintf(stderr,
                          "[tucy-chat] stop=%s prompt=%lld prefill=%.2f tok/s "
                          "generated=%lld decode=%.2f tok/s\n",
