@@ -28,6 +28,13 @@ struct Tensor {
     std::string scheme;
     std::vector<int64_t> shape;
     Kind kind = Kind::RawBf16;
+    // dual_gptq only: resident is the exact packed form (two
+    // ternary planes, 5 trits/byte per plane, row-rounded; then
+    // fp16 gp pairs, then fp16 beta/row) instead of N9 nibble
+    // blocks. Same codes/gp/beta values, fewer resident bytes:
+    // loop2 logical traffic drops by exactly 113,372,160 B/token
+    // on the final file (Dory traffic-reallocation audit).
+    bool dual_packed = false;
     // Canonical resident bytes. For N9 the fp16 beta row vector is
     // appended after the blocks. Empty when loaded with keep=false.
     std::vector<uint8_t> resident;
@@ -64,7 +71,22 @@ struct Model {
 // Throws std::runtime_error on any format/hash/bounds violation
 // (fail closed). keep=false verifies and transcodes every tensor
 // but discards resident bytes, for counting on small machines.
-Model load(const std::string & path, bool keep = true);
+Model load(const std::string & path, bool keep = true,
+           bool dual_packed = false);
+
+// Exact packed dual resident bytes for a rows x cols matrix:
+// 2 planes * rows * ceil(cols/5) + gp (rows*ceil(cols/128)*4)
+// + beta (rows*2).
+uint64_t dual_packed_resident_bytes(int64_t rows, int64_t cols);
+
+// Repack a canonical N9 dual tensor into the exact packed form.
+// Codes, gp and beta values are preserved bit for bit.
+Tensor repack_dual_packed(const Tensor & t);
+
+// Decode one packed dual row into ternary planes t1/t2 in
+// {-1,0,1}, cols entries each. Throws on a non-packed tensor.
+void dual_packed_decode_row(const Tensor & t, int64_t row,
+                            int8_t * t1, int8_t * t2);
 
 // Dequantize one resident tensor back to fp32 weights, row-major,
 // for roundtrip tests. N9 includes beta. F32/RawBf16 widen exactly.

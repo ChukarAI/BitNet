@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -263,6 +264,95 @@ int main(int argc, char ** argv) {
         }
         tn.resident_bytes = tn.resident.size();
         run_case("quant_linear N9 aligned vs dequant", tn);
+
+        // Exact packed dual: same values, fewer resident bytes,
+        // quant_linear matches canonical within float rounding.
+        {
+            tn.scheme = "dual_gptq";
+            // Vary gp/beta per group/row so index swaps are caught.
+            for (size_t g = 0; g < tn.resident.size() / 68; g++) {
+                uint16_t a = (uint16_t) (0x2000 + g * 0x40);
+                uint16_t b = (uint16_t) (0x1c00 + g * 0x40);
+                std::memcpy(&tn.resident[g*68+64], &a, 2);
+                std::memcpy(&tn.resident[g*68+66], &b, 2);
+            }
+            for (int64_t o = 0; o < OUT; o++) {
+                uint16_t beta = (uint16_t) (0x3400 + o * 0x40);
+                size_t at = tn.resident.size() - (OUT - o) * 2;
+                std::memcpy(&tn.resident[at], &beta, 2);
+            }
+            tucy::Tensor tp = tucy::repack_dual_packed(tn);
+            if (!tp.dual_packed) fails++;
+            if (tp.resident_bytes
+                    != tucy::dual_packed_resident_bytes(OUT, IN)) fails++;
+            if (tp.resident_bytes >= tn.resident_bytes) fails++;
+            auto wc = tucy::dequantize(tn);
+            auto wp = tucy::dequantize(tp);
+            double ew = 0;
+            for (size_t i = 0; i < wc.size(); i++)
+                ew = std::max(ew, std::fabs((double) wc[i] - wp[i]));
+            check("dual packed dequant exact vs canonical", ew, 0.0);
+            auto rowp = tucy::dequantize_row(tp, 5);
+            double er = 0;
+            for (int64_t i = 0; i < IN; i++)
+                er = std::max(er, std::fabs((double) rowp[(size_t) i]
+                                            - wc[(size_t) 5*IN+i]));
+            check("dual packed dequantize_row exact", er, 0.0);
+            for (int64_t seq : {1, 3, 8}) {
+                std::vector<float> xs((size_t) seq * IN);
+                for (size_t i = 0; i < xs.size(); i++)
+                    xs[i] = std::sin((double) i * 0.37) * 0.8f;
+                auto yc = tucy::quant_linear(tn, xs, seq, IN, OUT, nullptr);
+                auto yp = tucy::quant_linear(tp, xs, seq, IN, OUT, nullptr);
+                double e = 0;
+                for (size_t i = 0; i < yc.size(); i++)
+                    e = std::max(e, std::fabs((double) yc[i] - yp[i]));
+                check(seq == 1 ? "dual packed quant seq1 vs canonical"
+                      : seq == 3 ? "dual packed quant seq3 vs canonical"
+                                 : "dual packed quant seq8 vs canonical",
+                      e, 1e-4);
+            }
+            // Arena view (execution-order repack in chat): packed
+            // bytes at an offset, resident empty, same results.
+            {
+                tucy::Tensor ta = tp;
+                auto arena = std::make_shared<std::vector<uint8_t>>(
+                    64 + tp.resident.size(), 0);
+                std::memcpy(arena->data() + 64, tp.resident.data(),
+                            tp.resident.size());
+                ta.arena = arena;
+                ta.arena_off = 64;
+                std::vector<uint8_t>().swap(ta.resident);
+                auto wa = tucy::dequantize(ta);
+                double ea = 0;
+                for (size_t i = 0; i < wc.size(); i++)
+                    ea = std::max(ea,
+                                  std::fabs((double) wc[i] - wa[i]));
+                check("dual packed arena dequant exact", ea, 0.0);
+                std::vector<float> xs((size_t) IN);
+                for (size_t i = 0; i < xs.size(); i++)
+                    xs[i] = std::sin((double) i * 0.37) * 0.8f;
+                auto yc = tucy::quant_linear(tn, xs, 1, IN, OUT,
+                                             nullptr);
+                auto ya = tucy::quant_linear(ta, xs, 1, IN, OUT,
+                                             nullptr);
+                double eq = 0;
+                for (size_t i = 0; i < yc.size(); i++)
+                    eq = std::max(eq,
+                                  std::fabs((double) yc[i] - ya[i]));
+                check("dual packed arena quant seq1 vs canonical",
+                      eq, 1e-4);
+            }
+            // Real-shape resident arithmetic (Dory table).
+            if (tucy::dual_packed_resident_bytes(12288, 3072)
+                    != 16318464ull) fails++;
+            if (tucy::dual_packed_resident_bytes(3072, 12288)
+                    != 16287744ull) fails++;
+            if (tucy::dual_packed_resident_bytes(9216, 3072)
+                    != 12238848ull) fails++;
+            if (tucy::dual_packed_resident_bytes(3072, 3072)
+                    != 4079616ull) fails++;
+        }
 
         tucy::Tensor t4;
         t4.name = "synthetic_i4"; t4.shape = {OUT, IN};

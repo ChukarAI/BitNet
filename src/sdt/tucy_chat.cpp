@@ -65,6 +65,7 @@ struct Options {
     std::string prompt;
     bool have_prompt = false;
     bool jsonl = false;
+    bool dual_packed = false;
     int64_t loops = 0;  // 0 = from phone_config.json
     int threads = 2;
     int prefill_threads = 0;  // 0 = same as threads
@@ -759,6 +760,8 @@ void usage(const char * argv0) {
         "  --top-p P --top-k K --rep-penalty R --seed S\n"
         "  --system TEXT      system line (package default if omitted)\n"
         "  --prompt TEXT      one turn, then exit\n"
+        "  --dual-packed      exact packed dual resident (5 trits/byte,\n"
+        "                     opt-in A/B; default nibble resident)\n"
         "  --jsonl            JSON lines in/out for an app supervisor\n",
         argv0);
 }
@@ -821,7 +824,8 @@ int main(int argc, char ** argv) {
         else if (a == "--prompt") {
             opt.prompt = next_arg("--prompt");
             opt.have_prompt = true;
-        } else if (a == "--jsonl") opt.jsonl = true;
+        } else if (a == "--dual-packed") opt.dual_packed = true;
+        else if (a == "--jsonl") opt.jsonl = true;
         else if (a == "--help" || a == "-h") {
             usage(argv[0]);
             return 0;
@@ -990,7 +994,8 @@ int main(int argc, char ** argv) {
                          (long long) tucy::Config::real().vocab);
             return 1;
         }
-        tucy::Model model = tucy::load(opt.model_path);
+        tucy::Model model = tucy::load(opt.model_path, true,
+                                       opt.dual_packed);
         tucy::Graph graph(model, tucy::Config::real());
         graph.set_fast_kernels(true);
         graph.precompute_conditioning();

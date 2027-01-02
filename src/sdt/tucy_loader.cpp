@@ -1,5 +1,6 @@
 #include "tucy_loader.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -264,6 +265,55 @@ void unpack_nibble_canon(const uint8_t * in, uint8_t * codes128) {
         }
 }
 
+// Exact packed dual: two ternary planes, 5 trits per byte per
+// plane (digit d in {0,1,2} for trit d-1, first trit least
+// significant: byte = d0 + 3*d1 + 9*d2 + 27*d3 + 81*d4 <= 242),
+// row-rounded, then fp16 gp pairs (a1,a2 per group128), then
+// fp16 beta per row. Same values as the N9 nibble form.
+uint64_t dual_plane_row_bytes(int64_t cols) {
+    return (uint64_t) ((cols + 4) / 5);
+}
+void pack_trit_plane(const uint8_t * digits, int64_t cols,
+                     uint8_t * out) {
+    uint64_t rb = dual_plane_row_bytes(cols);
+    for (uint64_t i = 0; i < rb; i++) {
+        int v = 0, mul = 1;
+        for (int k = 0; k < 5; k++) {
+            int64_t j = (int64_t) i * 5 + k;
+            int d = j < cols ? digits[j] : 1;  // pad trit 0
+            v += d * mul;
+            mul *= 3;
+        }
+        out[i] = (uint8_t) v;
+    }
+}
+void unpack_trit_plane(const uint8_t * in, int64_t cols,
+                       int8_t * out) {
+    // 243-entry digit table, built once; byte > 242 never occurs
+    // in loader-produced resident (codes validated <= 8).
+    static int8_t tab[243][5];
+    static bool init = [] {
+        for (int v = 0; v < 243; v++) {
+            int x = v;
+            for (int k = 0; k < 5; k++) {
+                tab[v][k] = (int8_t) (x % 3 - 1);
+                x /= 3;
+            }
+        }
+        return true;
+    }();
+    (void) init;
+    uint64_t rb = dual_plane_row_bytes(cols);
+    for (uint64_t i = 0; i < rb; i++) {
+        if (in[i] > 242) fail("dual packed trit byte > 242");
+        uint8_t b = in[i];
+        int64_t base = (int64_t) i * 5;
+        int64_t n = std::min<int64_t>(5, cols - base);
+        if (n == 5) std::memcpy(out + base, tab[b], 5);
+        else for (int64_t k = 0; k < n; k++) out[base + k] = tab[b][k];
+    }
+}
+
 // Byte rANS, 14-bit freq (sum 16384), 4 contiguous streams, each
 // stream: u32 state, u32 byte len, renorm bytes forward. This is
 // the Tucy export format; it differs from the GGUF v4 entropy
@@ -323,7 +373,8 @@ struct File {
 
 }  // namespace
 
-Model load(const std::string & path, bool keep) {
+Model load(const std::string & path, bool keep,
+           bool dual_packed) {
     int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) fail("cannot open " + path);
     struct stat st;
@@ -439,18 +490,49 @@ Model load(const std::string & path, bool keep) {
             if (beta_len != rows * 2) fail("beta_len for " + t.name);
             const uint8_t * beta = file.slice(beta_off, beta_len, t.name);
             t.kind = Kind::N9;
-            resident.resize((size_t) (groups * 68 + beta_len));
             for (uint64_t g = 0; g < groups; ++g) {
-                uint8_t * blk = resident.data() + g * 68;
-                pack_nibble_canon(codes.data() + g * 128, blk);
                 uint16_t a1 = gp16(g, 0), a2 = gp16(g, 1);
                 if (!std::isfinite(fp16_to_fp32(a1)) ||
                     !std::isfinite(fp16_to_fp32(a2)))
                     fail("dual gp not finite for " + t.name);
-                std::memcpy(blk + 64, &a1, 2);
-                std::memcpy(blk + 66, &a2, 2);
             }
-            std::memcpy(resident.data() + groups * 68, beta, (size_t) beta_len);
+            if (dual_packed) {
+                t.dual_packed = true;
+                int64_t cols = t.shape[1];
+                uint64_t rb = dual_plane_row_bytes(cols);
+                resident.resize((size_t) dual_packed_resident_bytes(
+                    (int64_t) rows, cols));
+                uint8_t * plane1 = resident.data();
+                uint8_t * plane2 = plane1 + rows * rb;
+                uint8_t * gpd = plane2 + rows * rb;
+                std::vector<uint8_t> d1((size_t) cols), d2((size_t) cols);
+                for (uint64_t row = 0; row < rows; row++) {
+                    const uint8_t * rc = codes.data() + row * cols;
+                    for (int64_t j = 0; j < cols; j++) {
+                        d1[(size_t) j] = (uint8_t) (rc[j] / 3);
+                        d2[(size_t) j] = (uint8_t) (rc[j] % 3);
+                    }
+                    pack_trit_plane(d1.data(), cols, plane1 + row * rb);
+                    pack_trit_plane(d2.data(), cols, plane2 + row * rb);
+                }
+                for (uint64_t g = 0; g < groups; ++g) {
+                    uint16_t a1 = gp16(g, 0), a2 = gp16(g, 1);
+                    std::memcpy(gpd + g * 4, &a1, 2);
+                    std::memcpy(gpd + g * 4 + 2, &a2, 2);
+                }
+                std::memcpy(gpd + groups * 4, beta, (size_t) beta_len);
+            } else {
+                resident.resize((size_t) (groups * 68 + beta_len));
+                for (uint64_t g = 0; g < groups; ++g) {
+                    uint8_t * blk = resident.data() + g * 68;
+                    pack_nibble_canon(codes.data() + g * 128, blk);
+                    uint16_t a1 = gp16(g, 0), a2 = gp16(g, 1);
+                    std::memcpy(blk + 64, &a1, 2);
+                    std::memcpy(blk + 66, &a2, 2);
+                }
+                std::memcpy(resident.data() + groups * 68, beta,
+                            (size_t) beta_len);
+            }
         } else if (t.scheme == "int4_gptq" || t.scheme == "int4_vocab" ||
                    t.scheme == "rest_int4") {
             if (alpha != 16 || n % 128 != 0)
@@ -515,6 +597,77 @@ Model load(const std::string & path, bool keep) {
     return model;
 }
 
+uint64_t dual_packed_resident_bytes(int64_t rows, int64_t cols) {
+    if (rows <= 0 || cols <= 0) fail("dual_packed dims");
+    uint64_t rb = dual_plane_row_bytes(cols);
+    uint64_t groups = (uint64_t) rows * (uint64_t) ((cols + 127) / 128);
+    return 2 * (uint64_t) rows * rb + groups * 4
+         + (uint64_t) rows * 2;
+}
+
+void dual_packed_decode_row(const Tensor & t, int64_t row,
+                            int8_t * t1, int8_t * t2) {
+    if (!t.dual_packed || t.kind != Kind::N9 || t.shape.size() != 2)
+        fail("dual_packed_decode_row on non-packed " + t.name);
+    int64_t rows = t.shape[0], cols = t.shape[1];
+    if (row < 0 || row >= rows) fail("dual_packed row range " + t.name);
+    if (t.resident_empty()
+            || t.resident_size()
+                   < dual_packed_resident_bytes(rows, cols))
+        fail("dual_packed resident size for " + t.name);
+    uint64_t rb = dual_plane_row_bytes(cols);
+    const uint8_t * plane1 = t.data();
+    const uint8_t * plane2 = plane1 + (uint64_t) rows * rb;
+    unpack_trit_plane(plane1 + (uint64_t) row * rb, cols, t1);
+    unpack_trit_plane(plane2 + (uint64_t) row * rb, cols, t2);
+}
+
+Tensor repack_dual_packed(const Tensor & t) {
+    if (t.kind != Kind::N9 || t.dual_packed || t.shape.size() != 2)
+        fail("repack_dual_packed on non-canonical " + t.name);
+    int64_t rows = t.shape[0], cols = t.shape[1];
+    uint64_t groups = t.n_codes / 128;
+    if (t.n_codes != (uint64_t) rows * (uint64_t) cols
+            || cols % 128 != 0
+            || t.resident_empty()
+            || t.resident_size() < groups * 68 + (uint64_t) rows * 2)
+        fail("repack_dual_packed shape for " + t.name);
+    const uint8_t * src = t.data();
+    Tensor out = t;
+    out.dual_packed = true;
+    out.arena.reset();
+    out.arena_off = 0;
+    out.dropped = false;
+    out.resident.assign(
+        (size_t) dual_packed_resident_bytes(rows, cols), 0);
+    uint64_t rb = dual_plane_row_bytes(cols);
+    uint8_t * plane1 = out.resident.data();
+    uint8_t * plane2 = plane1 + (uint64_t) rows * rb;
+    uint8_t * gpd = plane2 + (uint64_t) rows * rb;
+    std::vector<uint8_t> d1((size_t) cols), d2((size_t) cols);
+    uint8_t codes[128];
+    for (int64_t row = 0; row < rows; row++) {
+        for (int64_t g = 0; g < cols / 128; g++) {
+            uint64_t flat = (uint64_t) row * (cols / 128) + g;
+            unpack_nibble_canon(src + flat * 68, codes);
+            for (int j = 0; j < 128; j++) {
+                if (codes[j] > 8) fail("dual code range for " + t.name);
+                d1[(size_t) g * 128 + j] = (uint8_t) (codes[j] / 3);
+                d2[(size_t) g * 128 + j] = (uint8_t) (codes[j] % 3);
+            }
+        }
+        pack_trit_plane(d1.data(), cols, plane1 + (uint64_t) row * rb);
+        pack_trit_plane(d2.data(), cols, plane2 + (uint64_t) row * rb);
+    }
+    for (uint64_t g = 0; g < groups; g++)
+        std::memcpy(gpd + g * 4, src + g * 68 + 64, 4);
+    std::memcpy(gpd + groups * 4, src + groups * 68,
+                (size_t) rows * 2);
+    out.resident_bytes = out.resident.size();
+    return out;
+}
+
+
 std::vector<float> dequantize(const Tensor & t) {
     if (t.resident_empty())
         fail("dequantize on dropped tensor " + t.name);
@@ -527,6 +680,33 @@ std::vector<float> dequantize(const Tensor & t) {
         for (uint64_t i = 0; i < n; ++i) {
             uint32_t bits = ((uint32_t) r[2*i] | ((uint32_t) r[2*i+1] << 8)) << 16;
             std::memcpy(&out[i], &bits, 4);
+        }
+    } else if (t.kind == Kind::N9 && t.dual_packed) {
+        if (t.shape.size() != 2 || t.shape[1] % 128 != 0
+                || t.n_codes != (uint64_t) t.shape[0] * (uint64_t) t.shape[1]
+                || t.resident_size()
+                       < dual_packed_resident_bytes(t.shape[0], t.shape[1]))
+            fail("dequantize dual packed shape for " + t.name);
+        int64_t rows = t.shape[0], cols = t.shape[1];
+        uint64_t rb = dual_plane_row_bytes(cols);
+        uint64_t groups = n / 128;
+        const uint8_t * gpd = r + 2 * (uint64_t) rows * rb;
+        const uint8_t * beta = gpd + groups * 4;
+        std::vector<int8_t> t1((size_t) cols), t2((size_t) cols);
+        for (int64_t row = 0; row < rows; row++) {
+            dual_packed_decode_row(t, row, t1.data(), t2.data());
+            uint16_t bh;
+            std::memcpy(&bh, beta + (uint64_t) row * 2, 2);
+            float b = fp16_to_fp32(bh);
+            for (int64_t j = 0; j < cols; j++) {
+                uint64_t g = (uint64_t) row * (cols / 128) + j / 128;
+                uint16_t a1h, a2h;
+                std::memcpy(&a1h, gpd + g * 4, 2);
+                std::memcpy(&a2h, gpd + g * 4 + 2, 2);
+                out[(size_t) row * cols + j] =
+                    fp16_to_fp32(a1h) * t1[(size_t) j]
+                    + fp16_to_fp32(a2h) * t2[(size_t) j] + b;
+            }
         }
     } else if (t.kind == Kind::N9) {
         uint64_t rows = (uint64_t) t.shape[0];
@@ -589,6 +769,28 @@ void dequantize_row_into(const Tensor & t, int64_t row,
     if (t.resident_empty()) fail("dequantize_row on dropped tensor " + t.name);
     if (t.n_codes != (uint64_t) rows * (uint64_t) cols)
         fail("dequantize_row codes for " + t.name);
+    if (t.kind == Kind::N9 && t.dual_packed) {
+        if (t.resident_size() < dual_packed_resident_bytes(rows, cols))
+            fail("dequantize_row resident size for " + t.name);
+        std::vector<int8_t> t1((size_t) cols), t2((size_t) cols);
+        dual_packed_decode_row(t, row, t1.data(), t2.data());
+        uint64_t rb = dual_plane_row_bytes(cols);
+        uint64_t groups = t.n_codes / 128;
+        const uint8_t * gpd = t.data() + 2 * (uint64_t) rows * rb;
+        uint16_t bh;
+        std::memcpy(&bh, gpd + groups * 4 + (uint64_t) row * 2, 2);
+        float beta = fp16_to_fp32(bh);
+        out.resize((size_t) cols);
+        for (int64_t j = 0; j < cols; j++) {
+            uint64_t g = (uint64_t) row * (cols / 128) + j / 128;
+            uint16_t a1h, a2h;
+            std::memcpy(&a1h, gpd + g * 4, 2);
+            std::memcpy(&a2h, gpd + g * 4 + 2, 2);
+            out[(size_t) j] = fp16_to_fp32(a1h) * t1[(size_t) j]
+                            + fp16_to_fp32(a2h) * t2[(size_t) j] + beta;
+        }
+        return;
+    }
     if (t.kind == Kind::N9 || t.kind == Kind::I4 || t.kind == Kind::I8) {
         uint64_t groups = t.n_codes / 128;
         uint64_t need = t.kind == Kind::I8 ? groups * 132

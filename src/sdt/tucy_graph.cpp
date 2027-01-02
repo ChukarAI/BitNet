@@ -94,8 +94,11 @@ void qs_record(const Tensor & t, int64_t seq, int64_t out,
     uint64_t groups = t.n_codes / 128;
     g_qs_calls.fetch_add(1, std::memory_order_relaxed);
     g_qs_bytes.fetch_add(
-        t.kind == Kind::I8 ? groups * 132
-        : groups * 68 + (t.kind == Kind::N9 ? (uint64_t) out * 2 : 0),
+        t.dual_packed && t.shape.size() == 2
+            ? dual_packed_resident_bytes(out, t.shape[1])
+            : t.kind == Kind::I8 ? groups * 132
+            : groups * 68
+                  + (t.kind == Kind::N9 ? (uint64_t) out * 2 : 0),
         std::memory_order_relaxed);
     g_qs_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
     if (seq == 1) g_qs_decode.fetch_add(1, std::memory_order_relaxed);
@@ -619,6 +622,22 @@ float weight_at(const Tensor & t, uint64_t idx) {
         uint8_t b = blk[k * 16 + (i % 16)];
         return (int) (i < 16 ? (b & 0xF) : (b >> 4));
     };
+    if (t.kind == Kind::N9 && t.dual_packed) {
+        int64_t cols = t.shape[1];
+        uint64_t row = idx / (uint64_t) cols;
+        int64_t jcol = (int64_t) (idx % (uint64_t) cols);
+        thread_local std::vector<int8_t> t1, t2;
+        t1.resize((size_t) cols); t2.resize((size_t) cols);
+        dual_packed_decode_row(t, (int64_t) row, t1.data(), t2.data());
+        uint64_t rb = (uint64_t) ((cols + 4) / 5);
+        uint64_t groups = t.n_codes / 128;
+        const uint8_t * gpd = r + 2 * (uint64_t) t.shape[0] * rb;
+        uint16_t bh;
+        std::memcpy(&bh, gpd + groups * 4 + row * 2, 2);
+        return gp(gpd + g * 4, 0) * t1[(size_t) jcol]
+             + gp(gpd + g * 4, 2) * t2[(size_t) jcol]
+             + fp16_to_f32(bh);
+    }
     if (t.kind == Kind::N9) {
         const uint8_t * blk = r + g * 68;
         int id = nib(blk);
@@ -1757,6 +1776,8 @@ static std::vector<float> quant_linear_xform(
         fail("quant_linear ColMul without multipliers");
     if (t.kind != Kind::N9 && t.kind != Kind::I4 && t.kind != Kind::I8)
         fail("quant_linear on non-quantized tensor " + t.name);
+    if (t.dual_packed && (t.kind != Kind::N9 || in % 128 != 0))
+        fail("dual packed shape for " + t.name);
     if (t.resident_empty()) fail("quant_linear on dropped tensor " + t.name);
     if (in <= 0 || out <= 0 || seq <= 0) fail("quant_linear dims");
     if ((uint64_t) in * (uint64_t) out != t.n_codes)
@@ -1765,7 +1786,9 @@ static std::vector<float> quant_linear_xform(
         fail("quant_linear tensor shape for " + t.name);
     {
         uint64_t groups = t.n_codes / 128;
-        uint64_t need = t.kind == Kind::I8 ? groups * 132
+        uint64_t need = t.dual_packed
+                      ? dual_packed_resident_bytes(out, in)
+                      : t.kind == Kind::I8 ? groups * 132
                       : groups * 68 + (t.kind == Kind::N9
                                        ? (uint64_t) out * 2 : 0);
         if (t.n_codes % 128 != 0 || t.resident_size() < need)
@@ -2627,7 +2650,8 @@ static std::vector<float> quant_linear_xform(
     // decomposition is counted once per call here, before row
     // dispatch. Activations were quantized once above and are
     // shared by every tile and row block of this matmul.
-    const int tile_cap = seq >= 2 ? prefill_tile() : 0;
+    const int tile_cap = seq >= 2 && !t.dual_packed
+        ? prefill_tile() : 0;
     std::vector<std::pair<int64_t, int>> tiles;
     if (tile_cap > 0) {
         int64_t s0 = 0, rem = seq;
@@ -2685,7 +2709,139 @@ static std::vector<float> quant_linear_xform(
                 break;
         }
     };
+
+    // Exact packed dual rows (opt-in resident, --dual-packed):
+    // two ternary planes at 5 trits/byte, row-rounded, gp fp16
+    // pairs and beta fp16/row after the planes. Each row's
+    // planes decode once into int8 buffers and are reused for
+    // every token; integer dots are exact against the same
+    // pre-quantized input as the nibble form, so results match
+    // within float accumulation rounding. Whether unpack cost
+    // eats the byte saving (113,372,160 B/token loop2 on the
+    // final file) is a phone A/B question; default stays off.
+    auto run_dual_packed = [&](int64_t o_begin, int64_t o_end) {
+        const uint64_t rb = (uint64_t) ((in + 4) / 5);
+        const uint64_t groups = t.n_codes / 128;
+        const uint8_t * gpd = r + 2 * (uint64_t) out * rb;
+        thread_local std::vector<int8_t> t1, t2;
+        thread_local std::vector<double> acc;
+        t1.resize((size_t) in);
+        t2.resize((size_t) in);
+        acc.assign((size_t) seq, 0.0);
+        for (int64_t o = o_begin; o < o_end; o++) {
+            int64_t pf = std::min(o + 8, out - 1);
+            __builtin_prefetch(r + (uint64_t) pf * rb, 0, 0);
+            __builtin_prefetch(r + (uint64_t) out * rb
+                               + (uint64_t) pf * rb, 0, 0);
+            dual_packed_decode_row(t, o, t1.data(), t2.data());
+            uint16_t bh;
+            std::memcpy(&bh, gpd + groups * 4 + (uint64_t) o * 2, 2);
+            float beta = fp16_to_f32(bh);
+            for (int64_t s = 0; s < seq; s++)
+                acc[(size_t) s] = (bias ? (*bias)[(size_t) o] : 0.0)
+                                + (double) beta * sumx[(size_t) s];
+            for (int64_t g = 0; g < groups_per_row; g++) {
+                uint64_t flat = (uint64_t) o * groups_per_row + g;
+                float p0, p1;
+                gp2(gpd + flat * 4, 0, p0, p1);
+                for (int64_t s = 0; s < seq; s++) {
+#if defined(TUCY_NEON_DOT)
+                    float32x4_t facc = vdupq_n_f32(0);
+#elif defined(__AVX2__)
+                    __m256 facc = _mm256_setzero_ps();
+#else
+                    double gacc = 0;
+#endif
+                    for (int c = 0; c < 4; c++) {
+                        int64_t chunk = g * 4 + c;
+                        const int8_t * c1 = &t1[(size_t) chunk * 32];
+                        const int8_t * c2 = &t2[(size_t) chunk * 32];
+                        float d = dy[(size_t) s * nchunk + chunk];
+#ifdef TUCY_NEON_DOT
+                        const int8_t * qar =
+                            &qa[(size_t) s * in + chunk * 32];
+                        const int8_t * qbr =
+                            &qb[(size_t) s * in + chunk * 32];
+                        auto sdot32 = [&](const int8_t * code) {
+                            int32x4_t da = vdotq_s32(
+                                vdotq_s32(vdupq_n_s32(0),
+                                          vld1q_s8(code),
+                                          vld1q_s8(qar)),
+                                vld1q_s8(code + 16),
+                                vld1q_s8(qar + 16));
+                            int32x4_t db = vdotq_s32(
+                                vdotq_s32(vdupq_n_s32(0),
+                                          vld1q_s8(code),
+                                          vld1q_s8(qbr)),
+                                vld1q_s8(code + 16),
+                                vld1q_s8(qbr + 16));
+                            return vmlaq_n_s32(db, da, 256);
+                        };
+                        facc = vfmaq_n_f32(facc,
+                            vcvtq_f32_s32(sdot32(c1)), d * p0);
+                        facc = vfmaq_n_f32(facc,
+                            vcvtq_f32_s32(sdot32(c2)), d * p1);
+#elif defined(__AVX2__)
+                        const int16_t * qr =
+                            &q[(size_t) s * in + chunk * 32];
+                        auto madd32 = [&](const int8_t * code) {
+                            __m256i lo = _mm256_madd_epi16(
+                                _mm256_cvtepi8_epi16(
+                                    _mm_loadu_si128(
+                                        (const __m128i *) code)),
+                                _mm256_loadu_si256(
+                                    (const __m256i *) qr));
+                            __m256i hi = _mm256_madd_epi16(
+                                _mm256_cvtepi8_epi16(
+                                    _mm_loadu_si128(
+                                        (const __m128i *) (code + 16))),
+                                _mm256_loadu_si256(
+                                    (const __m256i *) (qr + 16)));
+                            return _mm256_add_epi32(lo, hi);
+                        };
+                        facc = _mm256_add_ps(facc, _mm256_mul_ps(
+                            _mm256_cvtepi32_ps(madd32(c1)),
+                            _mm256_set1_ps(d * p0)));
+                        facc = _mm256_add_ps(facc, _mm256_mul_ps(
+                            _mm256_cvtepi32_ps(madd32(c2)),
+                            _mm256_set1_ps(d * p1)));
+#else
+                        const int16_t * qr =
+                            &q[(size_t) s * in + chunk * 32];
+                        int32_t dot1 = 0, dot2 = 0;
+                        for (int i = 0; i < 32; i++) {
+                            dot1 += (int32_t) c1[i] * qr[i];
+                            dot2 += (int32_t) c2[i] * qr[i];
+                        }
+                        gacc += (double) d
+                            * ((double) p0 * dot1
+                               + (double) p1 * dot2);
+#endif
+                    }
+#if defined(TUCY_NEON_DOT)
+                    acc[(size_t) s] += (double) vaddvq_f32(facc);
+#elif defined(__AVX2__)
+                    __m128 s128 = _mm_add_ps(
+                        _mm256_castps256_ps128(facc),
+                        _mm256_extractf128_ps(facc, 1));
+                    s128 = _mm_hadd_ps(s128, s128);
+                    s128 = _mm_hadd_ps(s128, s128);
+                    acc[(size_t) s] += (double) _mm_cvtss_f32(s128);
+#else
+                    acc[(size_t) s] += gacc;
+#endif
+                }
+            }
+            for (int64_t s = 0; s < seq; s++)
+                yptr[(size_t) s * ystride + o] =
+                    (float) acc[(size_t) s];
+        }
+    };
     auto run_range = [&](int64_t o_begin, int64_t o_end) {
+        if (t.dual_packed) {
+            run_dual_packed(o_begin, o_end);
+            return;
+        }
         if (tile_cap > 0) { run_tile_range(o_begin, o_end); return; }
 #if defined(TUCY_NEON_DOT) || defined(__AVX2__)
         if (seq == 1) { run_decode1(o_begin, o_end); return; }
@@ -3843,9 +3999,13 @@ Traffic Graph::logical_traffic(int64_t loops,
         uint64_t n = t.n_codes;
         uint64_t groups = (n + 127) / 128;
         if (t.scheme == "raw") return n * 2;
-        if (t.scheme == "dual_gptq")
+        if (t.scheme == "dual_gptq") {
+            if (t.dual_packed && t.shape.size() == 2)
+                return dual_packed_resident_bytes(t.shape[0],
+                                                  t.shape[1]);
             return groups * 68
                  + (t.shape.empty() ? 0 : (uint64_t) t.shape[0] * 2);
+        }
         if (t.scheme == "rest_int8") return n + groups * 4;
         return groups * 68;  // int4_gptq/int4_vocab/rest_int4
     };
