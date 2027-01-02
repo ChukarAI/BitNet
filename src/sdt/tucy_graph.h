@@ -137,6 +137,56 @@ struct Cache {
     int64_t positions = 0;
 };
 
+// Full prompt-cache identity. Every field is load-bearing: one
+// changed token, loop count, template, system prompt, model or
+// runtime version must miss. An incomplete key never hits.
+struct PromptCacheKey {
+    std::string model_hash;
+    int64_t loops = 0;
+    std::string template_hash;
+    std::string system_hash;
+    std::vector<int64_t> token_ids;
+    std::string runtime_version;
+    bool complete() const {
+        return !model_hash.empty() && loops > 0
+            && !template_hash.empty() && !system_hash.empty()
+            && !token_ids.empty() && !runtime_version.empty();
+    }
+    bool operator==(const PromptCacheKey & o) const {
+        return model_hash == o.model_hash && loops == o.loops
+            && template_hash == o.template_hash
+            && system_hash == o.system_hash
+            && token_ids == o.token_ids
+            && runtime_version == o.runtime_version;
+    }
+};
+// Complete state snapshot: every per-loop KV cache, every GDP
+// state and conv halo, loops and positions (deep copy; the
+// snapshot never aliases the live cache).
+struct FullCacheSnapshot {
+    PromptCacheKey key;
+    Cache cache;
+    uint64_t bytes = 0;
+};
+uint64_t cache_snapshot_bytes(const Cache & cache);
+// Bounded in-RAM prompt cache (never disk: prompt state is
+// private). LRU eviction by snapshot bytes; get() returns a
+// deep copy so continuing one chat cannot corrupt another.
+class PromptCache {
+  public:
+    explicit PromptCache(uint64_t byte_cap) : cap_(byte_cap) {}
+    bool put(const PromptCacheKey & key, const Cache & cache);
+    bool get(const PromptCacheKey & key, Cache & out);
+    uint64_t bytes() const { return bytes_; }
+    size_t size() const { return entries_.size(); }
+    void clear() { entries_.clear(); bytes_ = 0; }
+
+  private:
+    uint64_t cap_;
+    uint64_t bytes_ = 0;
+    std::vector<FullCacheSnapshot> entries_;  // front = most recent
+};
+
 // Quantized linear y[seq][out] = x[seq][in] @ W[out][in]^T + bias
 // directly on N9/I4/I8 resident blocks, no full dequantize.
 // in % 128 == 0 uses int16 activations (per-32 absmax/32767) and
@@ -252,15 +302,95 @@ struct GraphStats {
 // Heterogeneous worker profile. weights[i] is worker i's relative
 // throughput (big core 1.0, little core e.g. 0.35); cores[i] is the
 // CPU worker i pins itself to (-1 = inherit the caller's mask).
-// Row/element work is pulled in chunks sized by weight, so a
-// little core never receives an equal share and a faster worker
-// naturally takes more chunks. Empty vectors restore equal
-// weights and inherited affinity. Worker 0 is the calling thread;
-// its affinity stays the caller's responsibility.
+// Profiles are separate for decode/prefill and for each work
+// scheme: the optimal little-core share is a measured throughput
+// ratio per scheme, not a core-name constant, and prefill must
+// not silently inherit the decode split (or the reverse).
+// Row work starts from a deterministic weighted split, so a
+// little core never receives an equal share; limited stealing
+// (below) only moves a tail larger than the steal threshold.
+// Empty vectors restore equal weights and inherited affinity.
+// Worker 0 is the calling thread and is hard-pinned for the job
+// when cores[0] >= 0, with the caller's mask restored after.
+enum class WorkPhase : int { Decode = 0, Prefill = 1 };
+enum class WorkScheme : int { N9 = 0, I4 = 1, I8 = 2, Generic = 3 };
+struct WorkerProfile {
+    std::vector<double> weights;
+    std::vector<int> cores;
+};
 void set_quant_worker_profile(std::vector<double> weights,
                               std::vector<int> cores);
+void set_quant_worker_profile(WorkPhase phase, WorkScheme scheme,
+                              WorkerProfile profile);
+WorkerProfile quant_worker_profile(WorkPhase phase, WorkScheme scheme);
 std::vector<double> quant_worker_weights();
 std::vector<int> quant_worker_cores();
+// Phone configurations from the Dory slice-4 audit: 2 big,
+// 2 big + 2/4/6 little, explicit distinct cores, big weight 1.0
+// and little weight `little_weight` (a tunable starting ratio to
+// be replaced by measured per-scheme throughput, not a phone
+// claim). Throws on any other worker count or duplicate cores.
+WorkerProfile phone_worker_profile(
+    int workers, double little_weight = 0.35,
+    std::vector<int> big_cores = {6, 7},
+    std::vector<int> little_cores = {0, 1, 2, 3, 4, 5});
+// Limited work stealing: a tail is stolen only while its weight
+// bytes exceed this threshold (Dory starting value ~256 KiB,
+// to be tuned by phone profile). Steals are counted so a high
+// steal count with no total gain can disable/tighten it.
+constexpr uint64_t kStealThresholdBytes = 256 * 1024;
+struct StealStats {
+    uint64_t count = 0;
+    uint64_t bytes = 0;
+    uint64_t affinity_failures = 0;
+};
+StealStats work_steal_stats();
+void reset_work_steal_stats();
+
+// Default selection is by sustained speed, never burst: a
+// candidate is eligible only when exact and wait_fraction <=
+// 0.10; among candidates within 3% of the best sustained
+// tok/s the fewer-worker (cooler/simpler) one wins. Returns
+// the index, or -1 when nothing is eligible (keep baseline).
+struct ThreadCandidate {
+    std::string name;
+    int workers = 0;
+    double burst_tok_s = 0;
+    double sustained_tok_s = 0;
+    double wait_fraction = 1.0;
+    bool exact = false;
+};
+int choose_sustained_default(
+    const std::vector<ThreadCandidate> & candidates);
+
+// Tile gate (Dory): prefill at prompt 128/512 at least 10%
+// faster than baseline, prompt 32 at most 1% slower, exact.
+struct TileGate {
+    double prompt32_ratio = 0;
+    double prompt128_ratio = 0;
+    double prompt512_ratio = 0;
+    bool exact = false;
+};
+bool tile_gate_pass(const TileGate & gate);
+// N-gram gate (Dory): decode at least 10% faster, worst prompt
+// category at most 3% slower, exact tokens and full rollback.
+struct NgramGate {
+    double decode_ratio = 0;
+    double worst_category_ratio = 0;
+    bool exact = false;
+    bool rollback_verified = false;
+};
+bool ngram_gate_pass(const NgramGate & gate);
+// Acceptance threshold a where E(k,a)=sum_{i=0..k} a^i equals
+// C(k)=1+(beta+draft_cost)*k. beta is the measured extra
+// verify-position cost in decode units; both are phone-measured
+// inputs, never assumed here.
+double ngram_acceptance_threshold(int k, double beta,
+                                  double draft_cost = 0.0);
+// Draft tokens after the most recent previous occurrence of the
+// last `context` history tokens (empty when none / no room).
+std::vector<int64_t> ngram_draft(
+    const std::vector<int64_t> & history, int64_t context, int64_t k);
 // Deterministic weighted split of [0, n), boundaries aligned to
 // grain (except the last). Exposed for tests and profile reports.
 std::vector<std::pair<int64_t, int64_t>> weighted_ranges(
@@ -322,6 +452,22 @@ struct Profile {
     // Per-worker quant rows and busy time (imbalance evidence).
     std::array<uint64_t, 16> worker_rows{};
     std::array<uint64_t, 16> worker_busy_ns{};
+    // Barrier wait per worker (dispatch makespan minus busy),
+    // actual CPU each worker last ran on, and steal evidence.
+    // wait_fraction() > 0.10 rejects a default candidate.
+    std::array<uint64_t, 16> worker_wait_ns{};
+    std::array<int, 16> worker_core_actual{};
+    uint64_t dispatch_worker_ns = 0;  // sum makespan*workers
+    uint64_t steal_count = 0;
+    uint64_t steal_bytes = 0;
+    uint64_t affinity_failures = 0;
+    Profile() { worker_core_actual.fill(-1); }
+    double wait_fraction() const {
+        if (!dispatch_worker_ns) return 0;
+        uint64_t wait = 0;
+        for (uint64_t w : worker_wait_ns) wait += w;
+        return (double) wait / (double) dispatch_worker_ns;
+    }
     const StageStats & stage(ProfileStage s) const {
         return stages[(size_t) s];
     }
@@ -453,6 +599,29 @@ class Graph {
     // baseline, captured at construction and at reset_stats().
     GraphStats stats() const;
     void reset_stats() const;
+    // Complete snapshot / restore (KV + GDP state + conv halo +
+    // positions). Restore fails closed on an incomplete key or a
+    // loop/position mismatch with the key.
+    FullCacheSnapshot full_snapshot(const PromptCacheKey & key,
+                                 const Cache & cache) const;
+    void restore_full_snapshot(const FullCacheSnapshot & snapshot,
+                          Cache & cache) const;
+
+    // Exact greedy n-gram speculative step. `cache` holds the
+    // history before the draft; `last_logits` predicts the next
+    // token. Draft tokens are verified by one full forward;
+    // only the prefix matching greedy argmax at every position
+    // is accepted. On partial rejection the complete snapshot
+    // is restored and only accepted tokens are re-fed, so GDP
+    // state, conv halo, every per-loop KV cache and positions
+    // are exactly the non-speculative state. Returns accepted
+    // count; next_token is the greedy token after the accepted
+    // prefix and next_logits its logits. Sampling is not
+    // speculative here: greedy only, by design.
+    int64_t speculative_ngram_step(
+        Cache & cache, const std::vector<float> & last_logits,
+        const std::vector<int64_t> & draft, int64_t & next_token,
+        std::vector<float> & next_logits) const;
 
   private:
     mutable GraphStats stats_;

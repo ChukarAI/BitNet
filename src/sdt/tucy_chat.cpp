@@ -72,6 +72,14 @@ struct Options {
     int prefill_tile = 0;  // 0 = row-outer (default), 4/8/16 cap
     std::string worker_weights;  // comma list, overrides default
     std::string worker_cores;    // comma list, -1 = inherit
+    std::string prefill_worker_weights;
+    std::string prefill_worker_cores;
+    // Little-core weight per scheme, e.g. "n9=0.30,i4=0.35,
+    // i8=0.40,generic=0.30" (measured ratios replace defaults).
+    std::string decode_scheme_weights;
+    std::string prefill_scheme_weights;
+    double little_weight = 0.35;
+    double prefill_little_weight = 0.35;
     int max_new = 512;
     double temperature = 0.0;  // package default: greedy
     double top_p = 1.0;
@@ -132,37 +140,73 @@ bool pin_cores(int n) {
 #endif
 }
 
-// Heterogeneous worker profile for an 8-core big+little phone
-// (big cores 6,7 weight 1.0; little cores 0..5 weight 0.35, a
-// tunable starting ratio, not a measured phone claim). Work is
-// pulled in weight-sized chunks, never split equally between
-// big and little cores. Returns false when the topology is not
-// the known 8-core one, leaving equal weights/inherited masks.
-bool set_phone_worker_profile(int workers) {
-#if defined(__linux__)
-    if (sysconf(_SC_NPROCESSORS_ONLN) != 8 || workers < 1
-            || workers > 8)
-        return false;
-    std::vector<double> weights;
-    std::vector<int> cores;
-    for (int i = 0; i < workers; i++) {
-        if (i < 2) {
-            weights.push_back(1.0);
-            cores.push_back(6 + i);
-        } else {
-            weights.push_back(0.35);
-            cores.push_back(i - 2);
-        }
+// Heterogeneous worker profiles for an 8-core big+little phone
+// (big cores 6,7 weight 1.0; little cores 0..5 weight
+// `little_weight`, a tunable starting ratio, not a measured
+// phone claim). Decode and prefill profiles are separate in
+// the graph, per scheme, with hard per-worker affinity; work
+// starts from a weighted split, never equal big/little shares.
+bool parse_scheme_weights(const std::string & text,
+                          double out[4]) {
+    if (text.empty()) return true;
+    size_t at = 0;
+    while (at <= text.size()) {
+        size_t comma = text.find(',', at);
+        std::string part = text.substr(
+            at, comma == std::string::npos ? comma : comma - at);
+        size_t eq = part.find('=');
+        if (eq == std::string::npos) return false;
+        std::string name = part.substr(0, eq);
+        char * end = nullptr;
+        double v = std::strtod(part.c_str() + eq + 1, &end);
+        if (!end || *end != '\0' || !(v > 0) || v >= 1.0
+                || !std::isfinite(v))
+            return false;
+        int idx = name == "n9" ? 0 : name == "i4" ? 1
+                : name == "i8" ? 2 : name == "generic" ? 3 : -1;
+        if (idx < 0) return false;
+        out[idx] = v;
+        if (comma == std::string::npos) break;
+        at = comma + 1;
     }
-    tucy::set_quant_worker_profile(weights, cores);
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    CPU_SET(6, &set);
-    return sched_setaffinity(0, sizeof(set), &set) == 0;
+    return true;
+}
+
+bool apply_phase_profiles(tucy::WorkPhase phase, int workers,
+                          double little_weight,
+                          const double scheme_little[4]) {
+    const tucy::WorkScheme schemes[4] = {
+        tucy::WorkScheme::N9, tucy::WorkScheme::I4,
+        tucy::WorkScheme::I8, tucy::WorkScheme::Generic};
+#if defined(__linux__)
+    bool phone = sysconf(_SC_NPROCESSORS_ONLN) == 8;
 #else
-    (void) workers;
-    return false;
+    bool phone = false;
 #endif
+    for (int sc = 0; sc < 4; sc++) {
+        double lw = scheme_little[sc] > 0 ? scheme_little[sc]
+                                          : little_weight;
+        tucy::WorkerProfile profile;
+        if (phone && (workers == 2 || workers == 4
+                      || workers == 6 || workers == 8)) {
+            profile = tucy::phone_worker_profile(workers, lw);
+        } else if (phone && workers > 2 && workers <= 8) {
+            // Non-audit counts still never split equally.
+            for (int i = 0; i < workers; i++) {
+                profile.weights.push_back(i < 2 ? 1.0 : lw);
+                profile.cores.push_back(i < 2 ? 6 + i : i - 2);
+            }
+        } else {
+            profile.weights.assign((size_t) workers, 1.0);
+            profile.cores.assign((size_t) workers, -1);
+            if (phone && workers == 2)
+                profile.cores = {6, 7};
+            if (phone && workers == 1)
+                profile.cores = {6};
+        }
+        tucy::set_quant_worker_profile(phase, schemes[sc], profile);
+    }
+    return phone;
 }
 
 bool parse_csv_doubles(const std::string & text,
@@ -202,79 +246,11 @@ bool parse_csv_ints(const std::string & text, std::vector<int> & out) {
     return !out.empty() && out.size() <= 16;
 }
 
-// Prefill is compute-bound (weights are read once per chunk for
-// every token in it), unlike decode which is traffic-bound on
-// the two big cores. --prefill-threads N (opt-in, default off)
-// widens affinity to every online core and raises the worker
-// count for the prefill chunks only, then restores the exact
-// saved mask and thread count for decode (pool workers apply
-// the dispatching thread's mask to themselves per job, so they
-// re-pin with it). Weighted chunk pulling gives little cores
-// smaller shares; whether widening pays is still device-bound,
-// so this stays
-// opt-in until phone-measured; results are identical either
-// way because every parallel stage writes disjoint ranges.
-struct PrefillThreads {
-    int saved_threads;
-    std::vector<double> saved_weights;
-    std::vector<int> saved_cores;
-    bool active = false;
-#if defined(__linux__)
-    cpu_set_t saved_mask;
-    bool have_mask = false;
-#endif
-    explicit PrefillThreads(int n)
-        : saved_threads(tucy::quant_threads()),
-          saved_weights(tucy::quant_worker_weights()),
-          saved_cores(tucy::quant_worker_cores()) {
-        if (n <= 0 || n == saved_threads) return;
-        if (n < saved_threads) {
-            // Fewer prefill workers than decode: no affinity
-            // change needed, just the worker count.
-            tucy::set_quant_threads(n);
-            active = true;
-            return;
-        }
-#if defined(__linux__)
-        // Only widen when the exact mask can be saved and
-        // restored; on any affinity failure keep the decode
-        // mask and worker count unchanged.
-        if (sched_getaffinity(0, sizeof(saved_mask), &saved_mask) != 0)
-            return;
-        have_mask = true;
-        cpu_set_t all = saved_mask;
-        long online = sysconf(_SC_NPROCESSORS_ONLN);
-        for (long c = 0; c < online && c < CPU_SETSIZE; c++)
-            CPU_SET((int) c, &all);
-        if (sched_setaffinity(0, sizeof(all), &all) != 0) {
-            have_mask = false;
-            return;
-        }
-        cpu_set_t cur;
-        if (sched_getaffinity(0, sizeof(cur), &cur) == 0)
-            n = std::min(n, CPU_COUNT(&cur));
-        if (n <= saved_threads) {
-            sched_setaffinity(0, sizeof(saved_mask), &saved_mask);
-            have_mask = false;
-            return;
-        }
-#endif
-        if (!set_phone_worker_profile(n))
-            tucy::set_quant_threads(n);
-        active = true;
-    }
-    ~PrefillThreads() {
-        if (!active) return;
-        tucy::set_quant_worker_profile(saved_weights, saved_cores);
-        tucy::set_quant_threads(saved_threads);
-#if defined(__linux__)
-        if (have_mask)
-            sched_setaffinity(0, sizeof(saved_mask), &saved_mask);
-#endif
-    }
-    PrefillThreads(const PrefillThreads &) = delete;
-    PrefillThreads & operator=(const PrefillThreads &) = delete;
-};
+// Prefill/decode worker profiles live separately in the graph
+// (per phase and scheme), so no profile switching or affinity
+// widening is needed around prefill chunks: seq>1 work reads
+// the prefill profile, seq==1 work the decode profile, and
+// each worker hard-pins to its profile core per job.
 
 std::string json_escape(const std::string & s) {
     std::string out;
@@ -602,9 +578,9 @@ struct Chat {
         std::vector<float> & last = last_logits;
         const size_t kChunk = 64;
         {
-        PrefillThreads prefill_threads(opt.prefill_threads);
-        for (size_t at = 0; at < ids.size(); at += kChunk) {
+        for (size_t at = 0; at < ids.size();) {
             size_t n = std::min(kChunk, ids.size() - at);
+            if (ids.size() - at - n == 1 && n > 2) n -= 1;
             part_ids.assign(ids.begin() + (ptrdiff_t) at,
                             ids.begin() + (ptrdiff_t) (at + n));
             // Only the final prompt position needs logits; earlier
@@ -613,8 +589,9 @@ struct Chat {
             bool final_chunk = at + n >= ids.size();
             graph.forward_into(part_ids, cache, final_chunk ? 1 : 2,
                                final_chunk ? last : scratch_logits);
+            at += n;
         }
-        }  // restore decode threads/affinity before generating
+        }  // decode profile applies again from here (seq==1)
         auto p1 = Clock::now();
 
         std::vector<int64_t> generated;
@@ -769,6 +746,12 @@ void usage(const char * argv0) {
         "  --worker-weights W comma weights per worker (big 1.0,\n"
         "                     little e.g. 0.35; sets thread count)\n"
         "  --worker-cores C   comma CPU per worker (-1 inherit)\n"
+        "  --prefill-worker-weights W / --prefill-worker-cores C\n"
+        "                     explicit prefill profile (separate)\n"
+        "  --little-weight W  decode little-core weight (default 0.35)\n"
+        "  --prefill-little-weight W  prefill little weight\n"
+        "  --decode-scheme-weights S  n9=..,i4=..,i8=..,generic=..\n"
+        "  --prefill-scheme-weights S same, for prefill\n"
         "  --max-new N        max generated tokens per turn (default 512)\n"
         "  --ngram K          exact n-gram draft verify, K=1..4\n"
         "                     (default off, greedy only)\n"
@@ -821,6 +804,12 @@ int main(int argc, char ** argv) {
         }
         else if (a == "--worker-weights") opt.worker_weights = next_arg("--worker-weights");
         else if (a == "--worker-cores") opt.worker_cores = next_arg("--worker-cores");
+        else if (a == "--prefill-worker-weights") opt.prefill_worker_weights = next_arg("--prefill-worker-weights");
+        else if (a == "--prefill-worker-cores") opt.prefill_worker_cores = next_arg("--prefill-worker-cores");
+        else if (a == "--decode-scheme-weights") opt.decode_scheme_weights = next_arg("--decode-scheme-weights");
+        else if (a == "--prefill-scheme-weights") opt.prefill_scheme_weights = next_arg("--prefill-scheme-weights");
+        else if (a == "--little-weight") opt.little_weight = num("--little-weight");
+        else if (a == "--prefill-little-weight") opt.prefill_little_weight = num("--prefill-little-weight");
         else if (a == "--max-new") opt.max_new = (int) num("--max-new");
         else if (a == "--ngram") opt.ngram = (int) num("--ngram");
         else if (a == "--temp") opt.temperature = num("--temp");
@@ -849,10 +838,13 @@ int main(int argc, char ** argv) {
         return 2;
     }
     if (opt.threads < 1 || opt.threads > 8 ||
-        opt.prefill_threads < 0 || opt.prefill_threads > 16 ||
+        opt.prefill_threads < 0 || opt.prefill_threads > 8 ||
         opt.ngram < 0 || opt.ngram > 4 ||
         (opt.prefill_tile != 0 && opt.prefill_tile != 4 &&
          opt.prefill_tile != 8 && opt.prefill_tile != 16) ||
+        !(opt.little_weight > 0 && opt.little_weight < 1) ||
+        !(opt.prefill_little_weight > 0
+          && opt.prefill_little_weight < 1) ||
         opt.max_new < 1 ||
         opt.max_new > 8192 || opt.temperature < 0 || opt.top_p <= 0 ||
         opt.top_p > 1 || opt.top_k < 0 || opt.rep_penalty <= 0 ||
@@ -891,44 +883,103 @@ int main(int argc, char ** argv) {
     }
 
     bool pinned = false;
-    if (!opt.worker_weights.empty() || !opt.worker_cores.empty()) {
+    double decode_scheme_little[4] = {0, 0, 0, 0};
+    double prefill_scheme_little[4] = {0, 0, 0, 0};
+    if (!parse_scheme_weights(opt.decode_scheme_weights,
+                              decode_scheme_little)
+            || !parse_scheme_weights(opt.prefill_scheme_weights,
+                                     prefill_scheme_little)) {
+        std::fprintf(stderr, "bad scheme weights\n");
+        return 2;
+    }
+    int prefill_workers = opt.prefill_threads > 0
+                        ? opt.prefill_threads : opt.threads;
+    auto apply_explicit = [&](tucy::WorkPhase phase,
+                              const std::string & weights_text,
+                              const std::string & cores_text,
+                              int & workers_out) -> bool {
         std::vector<double> weights;
         std::vector<int> cores;
-        if (!opt.worker_weights.empty()
-                && !parse_csv_doubles(opt.worker_weights, weights)) {
-            std::fprintf(stderr, "bad --worker-weights\n");
-            return 2;
-        }
-        if (!opt.worker_cores.empty()
-                && !parse_csv_ints(opt.worker_cores, cores)) {
-            std::fprintf(stderr, "bad --worker-cores\n");
-            return 2;
-        }
+        if (!weights_text.empty()
+                && !parse_csv_doubles(weights_text, weights))
+            return false;
+        if (!cores_text.empty()
+                && !parse_csv_ints(cores_text, cores))
+            return false;
         if (weights.empty()) weights.assign(cores.size(), 1.0);
         if (cores.empty()) cores.assign(weights.size(), -1);
-        if (weights.size() != cores.size()) {
-            std::fprintf(stderr,
-                         "--worker-weights/--worker-cores size mismatch\n");
+        if (weights.size() != cores.size()) return false;
+        workers_out = (int) weights.size();
+        const tucy::WorkScheme schemes[4] = {
+            tucy::WorkScheme::N9, tucy::WorkScheme::I4,
+            tucy::WorkScheme::I8, tucy::WorkScheme::Generic};
+        for (auto sc : schemes)
+            tucy::set_quant_worker_profile(phase, sc,
+                                           {weights, cores});
+        return true;
+    };
+    if (!opt.worker_weights.empty() || !opt.worker_cores.empty()) {
+        if (!apply_explicit(tucy::WorkPhase::Decode,
+                            opt.worker_weights, opt.worker_cores,
+                            opt.threads)) {
+            std::fprintf(stderr, "bad worker profile\n");
             return 2;
         }
-        opt.threads = (int) weights.size();
-        tucy::set_quant_worker_profile(weights, cores);
+        // Hard-pinned only when every worker names a core.
         pinned = false;
-#if defined(__linux__)
-        if (cores[0] >= 0) {
-            cpu_set_t set;
-            CPU_ZERO(&set);
-            CPU_SET(cores[0], &set);
-            pinned = sched_setaffinity(0, sizeof(set), &set) == 0;
+        {
+            std::vector<int> cores;
+            if (!opt.worker_cores.empty()
+                    && parse_csv_ints(opt.worker_cores, cores)) {
+                pinned = true;
+                for (int core : cores)
+                    if (core < 0) pinned = false;
+            }
         }
-#endif
-    } else if (opt.threads > 2 && set_phone_worker_profile(opt.threads)) {
-        pinned = true;
     } else {
-        tucy::set_quant_threads(opt.threads);
-        pinned = opt.threads == 2 && pin_cores(2);
+        pinned = apply_phase_profiles(
+            tucy::WorkPhase::Decode, opt.threads, opt.little_weight,
+            decode_scheme_little);
+    }
+    if (!opt.prefill_worker_weights.empty()
+            || !opt.prefill_worker_cores.empty()) {
+        if (!apply_explicit(tucy::WorkPhase::Prefill,
+                            opt.prefill_worker_weights,
+                            opt.prefill_worker_cores,
+                            prefill_workers)) {
+            std::fprintf(stderr, "bad prefill worker profile\n");
+            return 2;
+        }
+    } else if (!opt.worker_weights.empty()
+               || !opt.worker_cores.empty()) {
+        // Explicit decode profile also seeds prefill unless a
+        // separate prefill profile/count was given.
+        if (opt.prefill_threads > 0)
+            apply_phase_profiles(tucy::WorkPhase::Prefill,
+                                 prefill_workers,
+                                 opt.prefill_little_weight,
+                                 prefill_scheme_little);
+        else {
+            auto prof = tucy::quant_worker_profile(
+                tucy::WorkPhase::Decode, tucy::WorkScheme::Generic);
+            const tucy::WorkScheme schemes[4] = {
+                tucy::WorkScheme::N9, tucy::WorkScheme::I4,
+                tucy::WorkScheme::I8, tucy::WorkScheme::Generic};
+            for (auto sc : schemes)
+                tucy::set_quant_worker_profile(
+                    tucy::WorkPhase::Prefill, sc, prof);
+            prefill_workers = opt.threads;
+        }
+    } else {
+        apply_phase_profiles(tucy::WorkPhase::Prefill,
+                             prefill_workers,
+                             opt.prefill_little_weight,
+                             prefill_scheme_little);
     }
     tucy::set_prefill_tile(opt.prefill_tile);
+    // Caller mask: big cores only, so serial stages and worker 0
+    // stay off little cores between jobs.
+    if (opt.threads == 2) pinned = pin_cores(2) || pinned;
 
     try {
         auto t0 = Clock::now();
@@ -958,11 +1009,12 @@ int main(int argc, char ** argv) {
         graph.reset_stats();
         auto t1 = Clock::now();
         std::fprintf(stderr,
-                     "[tucy-chat] loaded in %.1fs, loops=%lld threads=%d%s "
+                     "[tucy-chat] loaded in %.1fs, loops=%lld threads=%d/%d%s "
                      "prefill_tile=%d resident=%llu bytes "
                      "arena=%llu bytes\n",
                      secs(t0, t1), (long long) opt.loops, opt.threads,
-                     pinned ? " pinned=big-first" : "",
+                     prefill_workers,
+                     pinned ? " pinned=hard" : "",
                      opt.prefill_tile,
                      (unsigned long long) model.resident_bytes,
                      (unsigned long long) arena_bytes);

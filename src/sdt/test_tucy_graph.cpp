@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <limits>
 #include <cstdlib>
 #include <new>
 #include <cstdint>
@@ -793,6 +794,262 @@ int main(int argc, char ** argv) {
             fails++;
         if (!(tr_after.total < tr_before.total)) fails++;
         if (tr_after.conditioning_heads == 0) fails++;
+        // Invalid gate inputs never pass.
+        {
+            double nan = std::numeric_limits<double>::quiet_NaN();
+            std::vector<tucy::ThreadCandidate> bad = {
+                {"nan", 2, 9.9, nan, 0.0, true},
+                {"wait-nan", 2, 9.9, 9.9, nan, true},
+            };
+            if (tucy::choose_sustained_default(bad) != -1) fails++;
+            if (tucy::tile_gate_pass({1.0, nan, 2.0, true}))
+                fails++;
+            if (tucy::ngram_acceptance_threshold(2, nan) != 1.0)
+                fails++;
+            if (tucy::ngram_acceptance_threshold(2, -0.5) != 1.0)
+                fails++;
+        }
+        // Corrupt/empty snapshot never enters the prompt cache.
+        {
+            tucy::PromptCacheKey pkey;
+            pkey.model_hash = "m"; pkey.loops = 2;
+            pkey.template_hash = "t"; pkey.system_hash = "s";
+            pkey.token_ids = first5; pkey.runtime_version = "r";
+            tucy::Cache empty;
+            empty.loops = 2;
+            empty.positions = (int64_t) first5.size();
+            tucy::PromptCache pc(1 << 20);
+            if (pc.put(pkey, empty)) fails++;
+            auto broken = graph.make_cache(2);
+            graph.reserve_cache(broken, 64);
+            graph.forward(first5, broken, 1);
+            broken.attn.clear();
+            if (pc.put(pkey, broken)) fails++;
+        }
+        // Unset scheme does not inherit another scheme's count.
+        {
+            tucy::set_quant_worker_profile({}, {});
+            tucy::set_quant_worker_profile(
+                tucy::WorkPhase::Decode, tucy::WorkScheme::N9,
+                tucy::phone_worker_profile(8, 0.35));
+            auto generic = tucy::quant_worker_profile(
+                tucy::WorkPhase::Decode, tucy::WorkScheme::Generic);
+            if (generic.weights.size() != 1) fails++;
+            tucy::set_quant_worker_profile({}, {});
+        }
+        graph.set_fast_kernels(false);
+        tucy::set_quant_threads(1);
+    }
+
+
+    // Dory slice 4: phone worker configs, sustained default,
+    // tile/n-gram gates, prompt-cache snapshot, speculative
+    // rollback. No phone speed is claimed by any of these.
+    {
+        for (int workers : {2, 4, 6, 8}) {
+            auto prof = tucy::phone_worker_profile(workers, 0.35);
+            if ((int) prof.weights.size() != workers
+                    || prof.weights[0] != 1.0 || prof.weights[1] != 1.0
+                    || prof.cores[0] != 6 || prof.cores[1] != 7)
+                fails++;
+            for (int i = 2; i < workers; i++)
+                if (prof.weights[(size_t) i] >= 1.0
+                        || prof.cores[(size_t) i] != i - 2)
+                    fails++;
+        }
+        bool threw = false;
+        try { tucy::phone_worker_profile(3, 0.35); }
+        catch (...) { threw = true; }
+        if (!threw) fails++;
+        threw = false;
+        try { tucy::phone_worker_profile(8, 1.0); }
+        catch (...) { threw = true; }
+        if (!threw) fails++;
+        std::printf("gate phone worker configs 2/4/6/8 weighted\n");
+
+        // Sustained, not burst: burst winner with wait>10% and
+        // sustained loser must not become default; within 3%
+        // sustained the fewer-worker candidate wins.
+        std::vector<tucy::ThreadCandidate> cand = {
+            {"2big", 2, 2.0, 1.9, 0.05, true},
+            {"2+6 burst", 8, 3.0, 1.5, 0.20, true},
+            {"2+2", 4, 2.4, 1.95, 0.08, true},
+            {"2+4 inexact", 6, 2.6, 2.5, 0.02, false},
+        };
+        int pick = tucy::choose_sustained_default(cand);
+        std::printf("gate sustained default pick=%s\n",
+                    pick >= 0 ? cand[(size_t) pick].name.c_str()
+                              : "none");
+        if (pick != 0) fails++;  // 1.9 within 3% of 1.95, fewer
+        cand[0].wait_fraction = 0.11;
+        if (tucy::choose_sustained_default(cand) != 2) fails++;
+
+        if (!tucy::tile_gate_pass({0.995, 1.10, 1.25, true}))
+            fails++;
+        if (tucy::tile_gate_pass({0.98, 1.20, 1.20, true}))
+            fails++;
+        if (tucy::tile_gate_pass({1.0, 1.09, 1.20, true}))
+            fails++;
+        if (!tucy::ngram_gate_pass({1.10, 0.97, true, true}))
+            fails++;
+        if (tucy::ngram_gate_pass({1.20, 0.96, true, true}))
+            fails++;
+        if (tucy::ngram_gate_pass({1.20, 1.0, true, false}))
+            fails++;
+        double th1 = tucy::ngram_acceptance_threshold(1, 0.25);
+        double th2 = tucy::ngram_acceptance_threshold(2, 0.25);
+        std::printf("gate ngram threshold k1=%.4f k2=%.4f\n",
+                    th1, th2);
+        if (std::fabs(th1 - 0.25) > 1e-6) fails++;
+        if (std::fabs(th2 - 0.3660) > 1e-3) fails++;
+        auto draft = tucy::ngram_draft({1,2,3,4,1,2}, 2, 2);
+        if (draft != std::vector<int64_t>({3, 4})) fails++;
+
+        // Separate decode/prefill x scheme profiles round-trip.
+        tucy::set_quant_worker_profile(
+            tucy::WorkPhase::Decode, tucy::WorkScheme::N9,
+            tucy::phone_worker_profile(4, 0.30));
+        tucy::set_quant_worker_profile(
+            tucy::WorkPhase::Prefill, tucy::WorkScheme::N9,
+            tucy::phone_worker_profile(8, 0.45));
+        auto dec_prof = tucy::quant_worker_profile(
+            tucy::WorkPhase::Decode, tucy::WorkScheme::N9);
+        auto pre_prof = tucy::quant_worker_profile(
+            tucy::WorkPhase::Prefill, tucy::WorkScheme::N9);
+        if (dec_prof.weights.size() != 4
+                || pre_prof.weights.size() != 8
+                || dec_prof.weights[2] != 0.30
+                || pre_prof.weights[2] != 0.45)
+            fails++;
+        tucy::set_quant_worker_profile({}, {});
+        tucy::set_quant_threads(2);
+
+        // Prompt cache: complete key + full snapshot. Continue
+        // after restore must equal continue without restore;
+        // one changed token / loop / template must miss.
+        graph.set_fast_kernels(true);
+        tucy::PromptCacheKey key;
+        key.model_hash = "fixture-model";
+        key.loops = 2;
+        key.template_hash = "fixture-template";
+        key.system_hash = "fixture-system";
+        key.token_ids = first5;
+        key.runtime_version = "slice4-test";
+        auto cache_snap = graph.make_cache(2);
+        graph.reserve_cache(cache_snap, 64);
+        auto snap_logits = graph.forward(first5, cache_snap, 1);
+        uint64_t snap_bytes = tucy::cache_snapshot_bytes(cache_snap);
+        tucy::PromptCache prompt_cache(snap_bytes * 2);
+        if (!prompt_cache.put(key, cache_snap)) fails++;
+        tucy::Cache restored;
+        if (!prompt_cache.get(key, restored)) fails++;
+        auto cont_orig = graph.forward({tokens[5]}, cache_snap, 1);
+        auto cont_rest = graph.forward({tokens[5]}, restored, 1);
+        double snap_diff = 0;
+        for (size_t i = 0; i < cont_orig.size(); i++)
+            snap_diff = std::max(snap_diff, (double) std::fabs(
+                cont_orig[i] - cont_rest[i]));
+        std::printf("gate prompt snapshot bytes=%llu cont_diff=%.3e\n",
+                    (unsigned long long) snap_bytes, snap_diff);
+        if (snap_diff != 0) fails++;
+        auto bad_key = key;
+        bad_key.token_ids[0] += 1;
+        tucy::Cache miss;
+        if (prompt_cache.get(bad_key, miss)) fails++;
+        bad_key = key; bad_key.loops = 4;
+        if (prompt_cache.get(bad_key, miss)) fails++;
+        bad_key = key; bad_key.template_hash = "other";
+        if (prompt_cache.get(bad_key, miss)) fails++;
+        bad_key = key; bad_key.model_hash.clear();
+        if (prompt_cache.get(bad_key, miss)) fails++;
+
+        // Speculative n-gram: exact greedy acceptance and full
+        // rollback on rejection at first/middle positions.
+        auto greedy_seq = [&](int steps) {
+            auto c = graph.make_cache(2);
+            graph.reserve_cache(c, 64);
+            auto lg = graph.forward(first5, c, 1);
+            std::vector<int64_t> ids;
+            for (int i = 0; i < steps; i++) {
+                int64_t tok = (int64_t) (std::max_element(
+                    lg.begin(), lg.end()) - lg.begin());
+                ids.push_back(tok);
+                if (i + 1 < steps)
+                    lg = graph.forward({tok}, c, 1);
+            }
+            return ids;
+        };
+        auto want_ids = greedy_seq(6);
+        // Full acceptance.
+        {
+            auto c = graph.make_cache(2);
+            graph.reserve_cache(c, 64);
+            auto lg = graph.forward(first5, c, 1);
+            std::vector<int64_t> draft_ids(
+                want_ids.begin(), want_ids.begin() + 4);
+            int64_t next_tok = -1;
+            std::vector<float> next_lg;
+            int64_t acc = graph.speculative_ngram_step(
+                c, lg, draft_ids, next_tok, next_lg);
+            std::printf("gate speculative full acc=%lld next=%lld "
+                        "want=%lld positions=%lld\n",
+                        (long long) acc, (long long) next_tok,
+                        (long long) want_ids[4],
+                        (long long) c.positions);
+            if (acc != 4 || next_tok != want_ids[4]
+                    || c.positions != 9)
+                fails++;
+        }
+        // Middle rejection: draft[2] wrong, rollback must leave
+        // exactly the accepted-prefix state.
+        {
+            auto c = graph.make_cache(2);
+            graph.reserve_cache(c, 64);
+            auto lg = graph.forward(first5, c, 1);
+            std::vector<int64_t> draft_ids(
+                want_ids.begin(), want_ids.begin() + 4);
+            draft_ids[2] = (draft_ids[2] + 1) % cfg.vocab;
+            int64_t next_tok = -1;
+            std::vector<float> next_lg;
+            int64_t acc = graph.speculative_ngram_step(
+                c, lg, draft_ids, next_tok, next_lg);
+            // Continue greedily from rolled-back state.
+            std::vector<int64_t> got(
+                want_ids.begin(), want_ids.begin() + 2);
+            got.push_back(next_tok);
+            auto lg2 = graph.forward({next_tok}, c, 1);
+            for (int i = 0; i < 2; i++) {
+                int64_t tok = (int64_t) (std::max_element(
+                    lg2.begin(), lg2.end()) - lg2.begin());
+                got.push_back(tok);
+                if (i == 0) lg2 = graph.forward({tok}, c, 1);
+            }
+            std::printf("gate speculative rollback acc=%lld "
+                        "next=%lld ids_same=%d\n",
+                        (long long) acc, (long long) next_tok,
+                        got == std::vector<int64_t>(
+                            want_ids.begin(), want_ids.begin() + 5)
+                            ? 1 : 0);
+            if (acc != 2 || next_tok != want_ids[2]
+                    || got != std::vector<int64_t>(
+                           want_ids.begin(), want_ids.begin() + 5))
+                fails++;
+        }
+        // First-token rejection.
+        {
+            auto c = graph.make_cache(2);
+            graph.reserve_cache(c, 64);
+            auto lg = graph.forward(first5, c, 1);
+            std::vector<int64_t> draft_ids = {
+                (want_ids[0] + 1) % cfg.vocab, want_ids[1]};
+            int64_t next_tok = -1;
+            std::vector<float> next_lg;
+            int64_t acc = graph.speculative_ngram_step(
+                c, lg, draft_ids, next_tok, next_lg);
+            if (acc != 0 || next_tok != want_ids[0]
+                    || c.positions != 5)
+                fails++;
+        }
         graph.set_fast_kernels(false);
         tucy::set_quant_threads(1);
     }

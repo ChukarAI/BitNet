@@ -99,34 +99,75 @@ bool pin_cores(int n) {
 int main(int argc, char ** argv) {
     if (argc < 2) {
         std::fprintf(stderr,
-                     "usage: %s model.sdt [max_new=32] [threads=2]\n",
+                     "usage: %s model.sdt [max_new=32] [decode_threads=2] "
+                     "[prefill_threads=decode] [little_weight=0.35] "
+                     "[prefill_little_weight=little]\n",
                      argv[0]);
         return 2;
     }
     const char * path = argv[1];
     int max_new = argc > 2 ? std::atoi(argv[2]) : 32;
     int threads = argc > 3 ? std::atoi(argv[3]) : 2;
+    int prefill_threads = argc > 4 ? std::atoi(argv[4]) : threads;
+    double little_weight = argc > 5 ? std::atof(argv[5]) : 0.35;
+    double prefill_little_weight =
+        argc > 6 ? std::atof(argv[6]) : little_weight;
     max_new = std::max(1, std::min(max_new, 128));
     threads = std::max(1, std::min(threads, 8));
+    prefill_threads = std::max(1, std::min(prefill_threads, 8));
+    if (!(little_weight > 0 && little_weight < 1)
+            || !(prefill_little_weight > 0
+                 && prefill_little_weight < 1)) {
+        std::fprintf(stderr, "little weight must be in (0,1)\n");
+        return 2;
+    }
     bool pinned = false;
-    if (threads > 2
+    {
+        // Separate decode/prefill profiles per scheme, weighted
+        // big+little shares, hard affinity, never equal split.
+        // Audit configurations: 2, 4, 6, 8 workers.
+        const tucy::WorkScheme schemes[4] = {
+            tucy::WorkScheme::N9, tucy::WorkScheme::I4,
+            tucy::WorkScheme::I8, tucy::WorkScheme::Generic};
+        auto apply = [&](tucy::WorkPhase phase, int workers,
+                         double lw) {
+            for (auto sc : schemes) {
+                tucy::WorkerProfile profile;
 #if defined(__linux__)
-            && sysconf(_SC_NPROCESSORS_ONLN) == 8
+                if (sysconf(_SC_NPROCESSORS_ONLN) == 8
+                        && (workers == 2 || workers == 4
+                            || workers == 6 || workers == 8))
+                    profile = tucy::phone_worker_profile(workers, lw);
+                else
 #endif
-            ) {
-        // Weighted big+little shares (big 6,7 = 1.0, little
-        // 0..5 = 0.35 starting ratio), never an equal split.
-        std::vector<double> weights;
-        std::vector<int> cores;
-        for (int i = 0; i < threads; i++) {
-            weights.push_back(i < 2 ? 1.0 : 0.35);
-            cores.push_back(i < 2 ? 6 + i : i - 2);
-        }
-        tucy::set_quant_worker_profile(weights, cores);
+                {
+                    // Non-audit counts on an 8-core phone still
+                    // never split equally.
+#if defined(__linux__)
+                    if (sysconf(_SC_NPROCESSORS_ONLN) == 8
+                            && workers > 2) {
+                        for (int i = 0; i < workers; i++) {
+                            profile.weights.push_back(
+                                i < 2 ? 1.0 : lw);
+                            profile.cores.push_back(
+                                i < 2 ? 6 + i : i - 2);
+                        }
+                    } else
+#endif
+                    {
+                        profile.weights.assign(
+                            (size_t) workers, 1.0);
+                        profile.cores.assign(
+                            (size_t) workers, -1);
+                    }
+                }
+                tucy::set_quant_worker_profile(phase, sc, profile);
+            }
+        };
+        apply(tucy::WorkPhase::Decode, threads, little_weight);
+        apply(tucy::WorkPhase::Prefill, prefill_threads,
+              prefill_little_weight);
         pinned = pin_cores(2);
-    } else {
-        tucy::set_quant_threads(threads);
-        pinned = threads == 2 && pin_cores(2);
     }
 
     try {
@@ -150,13 +191,16 @@ int main(int argc, char ** argv) {
             "\"precompute_secs\":%.3f,\"resident_bytes\":%llu,"
             "\"resident_before_drop\":%llu,\"precompute_bytes\":%llu,"
             "\"conditioning_freed_bytes\":%llu,\"threads\":%d,"
+            "\"prefill_threads\":%d,\"little_weight\":%.3f,"
+            "\"prefill_little_weight\":%.3f,"
             "\"pinned_big_first\":%s,\"arena_bytes\":%llu,"
             "\"prompt_tokens\":%zu}\n",
             secs(t0, t1), secs(t1, t2),
             (unsigned long long) model.resident_bytes,
             (unsigned long long) resident_before,
             (unsigned long long) precomp,
-            (unsigned long long) freed, threads,
+            (unsigned long long) freed, threads, prefill_threads,
+            little_weight, prefill_little_weight,
             pinned ? "true" : "false",
             (unsigned long long) arena, kPrompt.size());
         std::fflush(stdout);
@@ -169,6 +213,9 @@ int main(int argc, char ** argv) {
                                            + max_new + 1);
             graph.reset_stats();
             tucy::reset_quant_stats();
+            tucy::reset_work_steal_stats();
+            graph.set_profile_enabled(true);
+            graph.reset_profile();
             auto p0 = Clock::now();
             // Prefill needs only the last position's logits
             // (logits=1): one lm_head row, not seq rows.
@@ -217,6 +264,9 @@ int main(int argc, char ** argv) {
                 "\"quant_ns\":%llu,\"quantize_ns\":%llu,"
                 "\"quant_decode_calls\":%llu,"
                 "\"quant_prefill_calls\":%llu,"
+                "\"wait_fraction\":%.4f,\"steal_count\":%llu,"
+                "\"steal_bytes\":%llu,\"affinity_failures\":%llu,"
+                "\"worker_cores_actual\":[%d,%d,%d,%d,%d,%d,%d,%d],"
                 "\"output_ids\":%s}\n",
                 (long long) loops, kPrompt.size(), prefill_secs,
                 prefill_secs > 0 ? kPrompt.size() / prefill_secs : 0.0,
@@ -245,7 +295,21 @@ int main(int argc, char ** argv) {
                 (unsigned long long) tucy::quant_stats().quantize_ns,
                 (unsigned long long) tucy::quant_stats().decode_calls,
                 (unsigned long long) tucy::quant_stats().prefill_calls,
+                graph.profile().wait_fraction(),
+                (unsigned long long) tucy::work_steal_stats().count,
+                (unsigned long long) tucy::work_steal_stats().bytes,
+                (unsigned long long)
+                    tucy::work_steal_stats().affinity_failures,
+                graph.profile().worker_core_actual[0],
+                graph.profile().worker_core_actual[1],
+                graph.profile().worker_core_actual[2],
+                graph.profile().worker_core_actual[3],
+                graph.profile().worker_core_actual[4],
+                graph.profile().worker_core_actual[5],
+                graph.profile().worker_core_actual[6],
+                graph.profile().worker_core_actual[7],
                 ids_json(generated).c_str());
+            graph.set_profile_enabled(false);
             std::fflush(stdout);
         }
     } catch (const std::exception & e) {

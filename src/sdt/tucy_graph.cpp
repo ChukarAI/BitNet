@@ -111,43 +111,246 @@ void set_prefill_tile(int tile) {
 int prefill_tile() { return g_prefill_tile.load(); }
 
 namespace {
-std::atomic<double> g_worker_weights[16];
-std::atomic<int> g_worker_cores[16];
+// Separate worker profiles per phase x scheme (Dory slice 4):
+// decode/prefill and N9/I4/I8/generic each keep their own
+// measured-throughput weights and hard cores.
+std::atomic<double> g_worker_weights[2][4][16];
+std::atomic<int> g_worker_cores[2][4][16];
+std::atomic<int> g_worker_sizes[2][4];
 std::atomic<int> g_decode_rows{0};  // 0 = auto per kind/arch
+std::atomic<uint64_t> g_steal_count{0}, g_steal_bytes{0};
+std::atomic<uint64_t> g_affinity_failures{0};
+thread_local WorkPhase g_work_phase = WorkPhase::Decode;
+thread_local WorkScheme g_work_scheme = WorkScheme::Generic;
 struct WorkerProfileInit {
     WorkerProfileInit() {
-        for (int i = 0; i < 16; i++) {
-            g_worker_weights[i].store(1.0);
-            g_worker_cores[i].store(-1);
-        }
+        for (int ph = 0; ph < 2; ph++)
+            for (int sc = 0; sc < 4; sc++) {
+                g_worker_sizes[ph][sc].store(0);
+                for (int i = 0; i < 16; i++) {
+                    g_worker_weights[ph][sc][i].store(1.0);
+                    g_worker_cores[ph][sc][i].store(-1);
+                }
+            }
     }
 } g_worker_profile_init;
+inline double worker_weight(WorkPhase ph, WorkScheme sc, int w) {
+    if (w < 0 || w >= 16) return 1.0;
+    double v = g_worker_weights[(int) ph][(int) sc][w].load(
+        std::memory_order_relaxed);
+    return v > 0 && std::isfinite(v) ? v : 1.0;
+}
+std::atomic<bool> g_any_worker_profile{false};
+inline int worker_count(WorkPhase ph, WorkScheme sc) {
+    int n = g_worker_sizes[(int) ph][(int) sc].load(
+        std::memory_order_relaxed);
+    if (n > 0) return n;
+    if (!g_any_worker_profile.load(std::memory_order_relaxed))
+        return quant_threads();
+    // A profile exists for some phase/scheme: an unset scheme
+    // must not inherit another scheme's worker count. Fall back
+    // to this phase's generic profile, else serial.
+    int generic = g_worker_sizes[(int) ph]
+                                [(int) WorkScheme::Generic]
+                      .load(std::memory_order_relaxed);
+    return generic > 0 ? generic : 1;
+}
+struct WorkSelection {
+    WorkPhase phase, prev_phase;
+    WorkScheme scheme, prev_scheme;
+    WorkSelection(WorkPhase ph, WorkScheme sc)
+        : phase(ph), prev_phase(g_work_phase), scheme(sc),
+          prev_scheme(g_work_scheme) {
+        g_work_phase = ph;
+        g_work_scheme = sc;
+    }
+    ~WorkSelection() {
+        g_work_phase = prev_phase;
+        g_work_scheme = prev_scheme;
+    }
+};
 }  // namespace
 
-void set_quant_worker_profile(std::vector<double> weights,
-                              std::vector<int> cores) {
+void set_quant_worker_profile(WorkPhase phase, WorkScheme scheme,
+                              WorkerProfile profile) {
+    int ph = (int) phase, sc = (int) scheme;
+    size_t n = std::min<size_t>(profile.weights.size(), 16);
     for (int i = 0; i < 16; i++) {
-        double w = i < (int) weights.size() ? weights[(size_t) i] : 1.0;
+        double w = i < (int) n ? profile.weights[(size_t) i] : 1.0;
         if (!(w > 0.0) || !std::isfinite(w)) w = 1.0;
-        g_worker_weights[i].store(w, std::memory_order_relaxed);
-        int c = i < (int) cores.size() ? cores[(size_t) i] : -1;
-        g_worker_cores[i].store(c, std::memory_order_relaxed);
+        g_worker_weights[ph][sc][i].store(w, std::memory_order_relaxed);
+        int c = i < (int) profile.cores.size()
+              ? profile.cores[(size_t) i] : -1;
+        if (c < -1 || c >= 1024) c = -1;  // CPU_SETSIZE bound
+        g_worker_cores[ph][sc][i].store(c, std::memory_order_relaxed);
     }
-    if (!weights.empty())
-        set_quant_threads((int) weights.size());
+    g_worker_sizes[ph][sc].store((int) n, std::memory_order_relaxed);
+    bool any = false;
+    for (int p2 = 0; p2 < 2 && !any; p2++)
+        for (int s2 = 0; s2 < 4; s2++)
+            if (g_worker_sizes[p2][s2].load(
+                    std::memory_order_relaxed) > 0)
+                any = true;
+    g_any_worker_profile.store(any, std::memory_order_relaxed);
     g_profile_gen.fetch_add(1, std::memory_order_relaxed);
 }
-std::vector<double> quant_worker_weights() {
-    std::vector<double> out;
-    for (int i = 0; i < quant_threads(); i++)
-        out.push_back(g_worker_weights[i].load(std::memory_order_relaxed));
+void set_quant_worker_profile(std::vector<double> weights,
+                              std::vector<int> cores) {
+    // Legacy form: one profile for every phase and scheme.
+    if (!weights.empty())
+        set_quant_threads((int) weights.size());
+    for (int ph = 0; ph < 2; ph++)
+        for (int sc = 0; sc < 4; sc++)
+            set_quant_worker_profile((WorkPhase) ph, (WorkScheme) sc,
+                                     {weights, cores});
+    g_profile_gen.fetch_add(1, std::memory_order_relaxed);
+}
+WorkerProfile quant_worker_profile(WorkPhase phase, WorkScheme scheme) {
+    WorkerProfile out;
+    int n = worker_count(phase, scheme);
+    for (int i = 0; i < n; i++) {
+        out.weights.push_back(worker_weight(phase, scheme, i));
+        out.cores.push_back(g_worker_cores[(int) phase][(int) scheme][i]
+                                .load(std::memory_order_relaxed));
+    }
     return out;
 }
+std::vector<double> quant_worker_weights() {
+    return quant_worker_profile(WorkPhase::Decode,
+                                WorkScheme::Generic).weights;
+}
 std::vector<int> quant_worker_cores() {
-    std::vector<int> out;
-    for (int i = 0; i < quant_threads(); i++)
-        out.push_back(g_worker_cores[i].load(std::memory_order_relaxed));
+    return quant_worker_profile(WorkPhase::Decode,
+                                WorkScheme::Generic).cores;
+}
+WorkerProfile phone_worker_profile(int workers, double little_weight,
+                                   std::vector<int> big_cores,
+                                   std::vector<int> little_cores) {
+    if (workers != 2 && workers != 4 && workers != 6 && workers != 8)
+        throw std::runtime_error(
+            "tucy graph: phone workers must be 2, 4, 6 or 8");
+    if (!(little_weight > 0.0) || !std::isfinite(little_weight)
+            || little_weight >= 1.0)
+        throw std::runtime_error(
+            "tucy graph: little weight must be in (0,1), never equal");
+    if ((int) big_cores.size() < 2
+            || (int) little_cores.size() < workers - 2)
+        throw std::runtime_error("tucy graph: phone cores missing");
+    WorkerProfile out;
+    for (int i = 0; i < workers; i++) {
+        int core = i < 2 ? big_cores[(size_t) i]
+                         : little_cores[(size_t) (i - 2)];
+        if (core < 0 || core >= 1024
+                || std::find(out.cores.begin(), out.cores.end(), core)
+                       != out.cores.end())
+            throw std::runtime_error(
+                "tucy graph: phone cores must be explicit and distinct");
+        out.cores.push_back(core);
+        out.weights.push_back(i < 2 ? 1.0 : little_weight);
+    }
     return out;
+}
+StealStats work_steal_stats() {
+    return {g_steal_count.load(std::memory_order_relaxed),
+            g_steal_bytes.load(std::memory_order_relaxed),
+            g_affinity_failures.load(std::memory_order_relaxed)};
+}
+void reset_work_steal_stats() {
+    g_steal_count.store(0, std::memory_order_relaxed);
+    g_steal_bytes.store(0, std::memory_order_relaxed);
+    g_affinity_failures.store(0, std::memory_order_relaxed);
+}
+int choose_sustained_default(
+        const std::vector<ThreadCandidate> & candidates) {
+    auto eligible = [](const ThreadCandidate & c) {
+        return c.exact && c.workers >= 1
+            && std::isfinite(c.sustained_tok_s)
+            && c.sustained_tok_s > 0
+            && std::isfinite(c.wait_fraction)
+            && c.wait_fraction >= 0 && c.wait_fraction <= 0.10;
+    };
+    double best = 0;
+    for (auto & c : candidates)
+        if (eligible(c))
+            best = std::max(best, c.sustained_tok_s);
+    if (best <= 0) return -1;
+    int pick = -1;
+    for (int i = 0; i < (int) candidates.size(); i++) {
+        auto & c = candidates[(size_t) i];
+        if (!eligible(c) || c.sustained_tok_s < best * 0.97)
+            continue;
+        if (pick < 0
+                || c.workers < candidates[(size_t) pick].workers
+                || (c.workers == candidates[(size_t) pick].workers
+                    && c.wait_fraction
+                           < candidates[(size_t) pick].wait_fraction))
+            pick = i;
+    }
+    return pick;
+}
+bool tile_gate_pass(const TileGate & g) {
+    auto ratio = [](double v, double lo) {
+        return std::isfinite(v) && v >= lo && v <= 100.0;
+    };
+    return g.exact && ratio(g.prompt128_ratio, 1.10)
+        && ratio(g.prompt512_ratio, 1.10)
+        && ratio(g.prompt32_ratio, 0.99);
+}
+bool ngram_gate_pass(const NgramGate & g) {
+    auto ratio = [](double v, double lo) {
+        return std::isfinite(v) && v >= lo && v <= 100.0;
+    };
+    return g.exact && g.rollback_verified
+        && ratio(g.decode_ratio, 1.10)
+        && ratio(g.worst_category_ratio, 0.97);
+}
+double ngram_acceptance_threshold(int k, double beta,
+                                  double draft_cost) {
+    // Unknown/invalid beta never reads as "free": threshold 1
+    // means no acceptance rate can justify the draft.
+    if (k < 1 || k > 16 || !std::isfinite(beta)
+            || !std::isfinite(draft_cost) || beta < 0
+            || draft_cost < 0)
+        return 1.0;
+    double cost = 1.0 + (beta + draft_cost) * k;
+    if (cost <= 1.0) return 0.0;
+    if (cost >= k + 1.0) return 1.0;
+    double lo = 0.0, hi = 1.0;
+    for (int it = 0; it < 80; it++) {
+        double mid = 0.5 * (lo + hi), e = 0, p = 1;
+        for (int i = 0; i <= k; i++) { e += p; p *= mid; }
+        if (e < cost) lo = mid; else hi = mid;
+    }
+    return 0.5 * (lo + hi);
+}
+std::vector<int64_t> ngram_draft(
+        const std::vector<int64_t> & history, int64_t context,
+        int64_t k) {
+    if (context < 1 || k < 1 || k > 16
+            || (int64_t) history.size() < context + 1)
+        return {};
+    int64_t n = (int64_t) history.size();
+    int64_t best_at = -1, best_len = 0;
+    for (int64_t at = n - context - 1; at >= 0; at--) {
+        bool match = true;
+        for (int64_t i = 0; i < context; i++)
+            if (history[(size_t) (at + i)]
+                    != history[(size_t) (n - context + i)]) {
+                match = false;
+                break;
+            }
+        if (!match) continue;
+        int64_t len = std::min(k, n - (at + context));
+        if (len > best_len) {
+            best_len = len;
+            best_at = at;
+            if (len == k) break;  // most recent full draft
+        }
+    }
+    if (best_at < 0) return {};
+    return std::vector<int64_t>(
+        history.begin() + (best_at + context),
+        history.begin() + (best_at + context + best_len));
 }
 void set_decode_rows(int rows) {
     g_decode_rows.store(rows <= 0 ? 0 : rows <= 2 ? 2 : 4,
@@ -306,11 +509,6 @@ struct ProfileActivation {
 inline void profile_add_bytes(ProfileStage stage, uint64_t bytes) {
     if (g_active_profile)
         g_active_profile->stages[(size_t) stage].bytes_read += bytes;
-}
-inline double worker_weight(int w) {
-    if (w < 0 || w >= 16) return 1.0;
-    double v = g_worker_weights[w].load(std::memory_order_relaxed);
-    return v > 0 && std::isfinite(v) ? v : 1.0;
 }
 }  // namespace
 
@@ -481,6 +679,12 @@ struct QuantPool {
     std::atomic<int64_t> generation{0};
     std::atomic<int> done{0};
     std::atomic<int> active{0};  // workers in the current job
+    WorkPhase job_phase = WorkPhase::Decode;
+    WorkScheme job_scheme = WorkScheme::Generic;
+    // Per-worker job timing / actual CPU for wait accounting.
+    std::atomic<uint64_t> worker_start_ticks[16]{};
+    std::atomic<uint64_t> worker_end_ticks[16]{};
+    std::atomic<int> worker_core_actual[16]{};
     std::vector<std::thread> threads;
 #if defined(__linux__)
     // Affinity for the current job, written before the
@@ -495,6 +699,8 @@ struct QuantPool {
     int job_cores[16];
     bool have_job_cores = false;
     int64_t cached_gen = -1;
+    int cached_phase = -1;
+    int cached_scheme = -1;
     uint64_t dispatch_count = 0;
 #endif
     QuantPool() {
@@ -562,15 +768,34 @@ struct QuantPool {
                     {
                         thread_local cpu_set_t applied;
                         thread_local bool have_applied = false;
+                        thread_local cpu_set_t initial;
+                        thread_local bool have_initial = false;
+                        if (!have_initial) {
+                            have_initial = sched_getaffinity(
+                                0, sizeof(initial), &initial) == 0;
+                        }
                         cpu_set_t want;
                         bool have_want = false;
                         if (have_job_cores && idx < 16
-                                && job_cores[idx] >= 0) {
+                                && job_cores[idx] >= 0
+                                && job_cores[idx] < CPU_SETSIZE) {
                             CPU_ZERO(&want);
                             CPU_SET(job_cores[idx], &want);
                             have_want = true;
+                        } else if (have_job_cores) {
+                            // Mixed profile, this worker inherit:
+                            // restore its initial mask instead of
+                            // keeping a previous hard pin or
+                            // competing on the caller's cores.
+                            if (have_initial) {
+                                want = initial;
+                                have_want = true;
+                            }
                         } else if (have_job_mask) {
                             want = job_mask;
+                            have_want = true;
+                        } else if (have_initial) {
+                            want = initial;
                             have_want = true;
                         }
                         if (have_want && (!have_applied
@@ -579,11 +804,27 @@ struct QuantPool {
                                                   &want) == 0) {
                                 applied = want;
                                 have_applied = true;
+                            } else {
+                                // Hard affinity failed: counted,
+                                // never silently claimed pinned.
+                                g_affinity_failures.fetch_add(
+                                    1, std::memory_order_relaxed);
+                                have_applied = false;
                             }
                         }
+                        if (idx < 16)
+                            worker_core_actual[idx].store(
+                                sched_getcpu(),
+                                std::memory_order_relaxed);
                     }
 #endif
+                    if (idx < 16)
+                        worker_start_ticks[idx].store(
+                            profile_ticks(), std::memory_order_relaxed);
                     invoke(ctx, idx);
+                    if (idx < 16)
+                        worker_end_ticks[idx].store(
+                            profile_ticks(), std::memory_order_relaxed);
                     if (done.fetch_add(1, std::memory_order_acq_rel) + 1
                             >= active.load(std::memory_order_relaxed)) {
                         std::lock_guard<std::mutex> lk(m);
@@ -600,6 +841,8 @@ void run_parallel(int workers, Job && job) {
     static QuantPool pool;
     static std::mutex dispatch_m;
     std::lock_guard<std::mutex> dispatch(dispatch_m);
+    WorkPhase phase = g_work_phase;
+    WorkScheme scheme = g_work_scheme;
     if (workers <= 1) { job(0); return; }
     if (g_active_profile) g_active_profile->barrier_dispatches++;
     pool.ensure(workers - 1);
@@ -607,34 +850,65 @@ void run_parallel(int workers, Job && job) {
     pool.job_invoke = [](void * ctx, int w) {
         (*static_cast<Job *>(ctx))(w);
     };
+    pool.job_phase = phase;
+    pool.job_scheme = scheme;
 #if defined(__linux__)
     // Refresh the cached mask/cores when the worker profile
-    // changed (prefill widen/restore goes through the setter)
-    // and every 1024 dispatches as a backstop for external
-    // re-pinning; the steady decode path then has no syscall.
+    // changed, when phase/scheme changes, and every 1024
+    // dispatches as a backstop for external re-pinning; the
+    // steady decode path then has no affinity syscall.
     int64_t gen = g_profile_gen.load(std::memory_order_relaxed);
-    if (gen != pool.cached_gen || (pool.dispatch_count & 1023) == 0) {
+    if (gen != pool.cached_gen
+            || pool.cached_phase != (int) phase
+            || pool.cached_scheme != (int) scheme
+            || (pool.dispatch_count & 1023) == 0) {
         pool.cached_gen = gen;
+        pool.cached_phase = (int) phase;
+        pool.cached_scheme = (int) scheme;
         pool.have_job_mask = sched_getaffinity(
             0, sizeof(pool.job_mask), &pool.job_mask) == 0;
         pool.have_job_cores = false;
         for (int i = 0; i < 16; i++) {
             pool.job_cores[i] =
-                g_worker_cores[i].load(std::memory_order_relaxed);
+                g_worker_cores[(int) phase][(int) scheme][i].load(
+                    std::memory_order_relaxed);
             if (pool.job_cores[i] >= 0) pool.have_job_cores = true;
         }
     }
     pool.dispatch_count++;
+    // Hard-pin worker 0 (calling thread) for this job when the
+    // profile names its core; restore the caller's mask after.
+    cpu_set_t saved_mask;
+    bool restore_mask = false;
+    if (pool.have_job_cores && pool.job_cores[0] >= 0
+            && pool.job_cores[0] < CPU_SETSIZE
+            && sched_getaffinity(0, sizeof(saved_mask),
+                                 &saved_mask) == 0) {
+        cpu_set_t want;
+        CPU_ZERO(&want);
+        CPU_SET(pool.job_cores[0], &want);
+        if (sched_setaffinity(0, sizeof(want), &want) == 0) {
+            restore_mask = true;
+        } else {
+            g_affinity_failures.fetch_add(1,
+                                          std::memory_order_relaxed);
+        }
+    }
+    pool.worker_core_actual[0].store(sched_getcpu(),
+                                     std::memory_order_relaxed);
 #endif
     pool.active.store(workers - 1, std::memory_order_relaxed);
     pool.done.store(0, std::memory_order_relaxed);
+    uint64_t dispatch_start = profile_ticks();
     {
         std::lock_guard<std::mutex> lk(pool.m);
         pool.generation.fetch_add(1, std::memory_order_release);
     }
     pool.cv_start.notify_all();
     std::exception_ptr main_err;
+    uint64_t main_start = profile_ticks();
     try { job(0); } catch (...) { main_err = std::current_exception(); }
+    uint64_t main_end = profile_ticks();
     // Main-thread wait for the workers is profiled as thread
     // wait (imbalance evidence), not hidden inside the stage.
     ProfileScope wait_scope(ProfileStage::ThreadWait);
@@ -655,8 +929,43 @@ void run_parallel(int workers, Job && job) {
                 >= pool.active.load(std::memory_order_relaxed);
         });
     }
+    wait_scope.reset();
+    uint64_t dispatch_end = profile_ticks();
+    if (g_active_profile) {
+        uint64_t makespan_ns = ticks_to_ns(
+            dispatch_end - dispatch_start);
+        g_active_profile->dispatch_worker_ns
+            += makespan_ns * (uint64_t) workers;
+        uint64_t main_busy = ticks_to_ns(main_end - main_start);
+        g_active_profile->worker_wait_ns[0] +=
+            makespan_ns > main_busy ? makespan_ns - main_busy : 0;
+        g_active_profile->worker_core_actual[0] =
+            pool.worker_core_actual[0].load(
+                std::memory_order_relaxed);
+        for (int w = 1; w < workers && w < 16; w++) {
+            uint64_t a = pool.worker_start_ticks[w].load(
+                std::memory_order_relaxed);
+            uint64_t b = pool.worker_end_ticks[w].load(
+                std::memory_order_relaxed);
+            uint64_t busy = b > a ? ticks_to_ns(b - a) : 0;
+            g_active_profile->worker_wait_ns[(size_t) w] +=
+                makespan_ns > busy ? makespan_ns - busy : 0;
+            g_active_profile->worker_core_actual[(size_t) w] =
+                pool.worker_core_actual[w].load(
+                    std::memory_order_relaxed);
+        }
+        auto steal = work_steal_stats();
+        g_active_profile->steal_count = steal.count;
+        g_active_profile->steal_bytes = steal.bytes;
+        g_active_profile->affinity_failures =
+            steal.affinity_failures;
+    }
     pool.job_ctx = nullptr;
     pool.job_invoke = nullptr;
+#if defined(__linux__)
+    if (restore_mask)
+        sched_setaffinity(0, sizeof(saved_mask), &saved_mask);
+#endif
     if (main_err) std::rethrow_exception(main_err);
 }
 
@@ -670,7 +979,9 @@ void run_parallel(int workers, Job && job) {
 // is not free.
 template <typename Fn>
 void parallel_ranges_w(int64_t n, int64_t grain, Fn && fn) {
-    int workers = std::min(quant_threads(), 16);
+    WorkPhase phase = g_work_phase;
+    WorkScheme scheme = g_work_scheme;
+    int workers = worker_count(phase, scheme);
     if (workers <= 1 || n < grain * 2) { fn(0, 0, n); return; }
     workers = (int) std::min<int64_t>(workers, (n + grain - 1) / grain);
     if (workers <= 1) { fn(0, 0, n); return; }
@@ -688,7 +999,9 @@ void parallel_ranges_w(int64_t n, int64_t grain, Fn && fn) {
     run_parallel(workers, [&](int w) {
         int64_t chunk = std::max<int64_t>(
             align, (int64_t) std::llround((double) base
-                                          * worker_weight(w)));
+                                          * worker_weight(phase,
+                                                          scheme,
+                                                          w)));
         chunk = (chunk + align - 1) / align * align;
         try {
             for (;;) {
@@ -1425,6 +1738,11 @@ static std::vector<float> quant_linear_xform(
     if (t.kind == Kind::I8) qstage = ProfileStage::QuantRestI8;
     else if (t.scheme == "rest_int4") qstage = ProfileStage::QuantRestI4;
     ProfileScope qscope(qstage);
+    WorkSelection selection(
+        seq == 1 ? WorkPhase::Decode : WorkPhase::Prefill,
+        t.kind == Kind::N9 ? WorkScheme::N9
+        : t.kind == Kind::I4 ? WorkScheme::I4
+                             : WorkScheme::I8);
     if (g_active_profile) {
         g_active_profile->quant_calls++;
         // lm_head bytes stay attributed to the lm_head stage
@@ -2388,82 +2706,153 @@ static std::vector<float> quant_linear_xform(
         // activation quantization above.
         run_rows(o_begin, o_end);
     };
+    WorkPhase phase = seq == 1 ? WorkPhase::Decode
+                               : WorkPhase::Prefill;
+    WorkScheme scheme = t.kind == Kind::N9 ? WorkScheme::N9
+                      : t.kind == Kind::I4 ? WorkScheme::I4
+                                           : WorkScheme::I8;
     int workers = (int) std::min<int64_t>(
-        std::min<int64_t>(quant_threads(), 16), out);
+        worker_count(phase, scheme), out);
     if (workers <= 1 || out < 64) {
         if (g_active_profile)
             g_active_profile->worker_rows[0] += (uint64_t) out;
         run_range(0, out);
     } else {
-        // Weighted chunk pulling: chunk rows scale with worker
-        // weight (big core larger chunks, little core smaller),
-        // and faster workers pull more chunks, so unequal cores
-        // never finish at the slowest core's pace. Adapter down
-        // (256 rows) uses small chunks so no worker idles on a
-        // long tail. Large-seq prefill with two equal workers
-        // keeps static halves instead: interleaved blocks
-        // measured slower at seq=32 on x86 (both workers traverse
-        // the whole matrix, TLB and prefetch locality lost).
-        // Per-row math is unchanged either way.
-        std::exception_ptr errors[16];  // stack: no hot alloc
-        // Capture the profile pointer on the calling thread:
-        // g_active_profile is thread_local and null on workers.
-        Profile * prof = g_active_profile;
-        if (seq > 8 && workers <= 2
-                && worker_weight(0) == 1.0
-                && (workers < 2 || worker_weight(1) == 1.0)) {
-            int64_t chunk = (out + workers - 1) / workers;
-            run_parallel(workers, [&](int w) {
-                int64_t begin = w * chunk;
-                int64_t end = std::min(out, begin + chunk);
-                if (begin >= end) return;
-                uint64_t busy0 = prof ? profile_ticks() : 0;
-                try { run_range(begin, end); }
-                catch (...) {
-                    errors[w] = std::current_exception();
-                }
-                if (prof && w < 16) {
-                    prof->worker_rows[(size_t) w]
-                        += (uint64_t) (end - begin);
-                    prof->worker_busy_ns[(size_t) w]
-                        += ticks_to_ns(profile_ticks() - busy0);
-                }
-            });
-        } else {
-            bool adapter_down =
-                t.name.find("loop_conditioning.down_proj")
-                    != std::string::npos;
-            int64_t base = adapter_down
-                ? 16
-                : std::max<int64_t>(4,
-                      (out / (workers * 16) + 3) / 4 * 4);
-            std::atomic<int64_t> next{0};
-            run_parallel(workers, [&, prof](int w) {
-                int64_t chunk = std::max<int64_t>(
-                    1, (int64_t) std::llround((double) base
-                                              * worker_weight(w)));
-                uint64_t busy0 = prof ? profile_ticks() : 0;
-                int64_t rows_done = 0;
-                try {
-                    for (;;) {
-                        int64_t begin = next.fetch_add(
-                            chunk, std::memory_order_relaxed);
-                        if (begin >= out) break;
-                        int64_t end = std::min(out, begin + chunk);
-                        run_range(begin, end);
-                        rows_done += end - begin;
-                    }
-                } catch (...) {
-                    errors[w] = std::current_exception();
-                }
-                if (prof && w < 16) {
-                    prof->worker_rows[(size_t) w]
-                        += (uint64_t) rows_done;
-                    prof->worker_busy_ns[(size_t) w]
-                        += ticks_to_ns(profile_ticks() - busy0);
-                }
-            });
+        // Deterministic weighted split first (big core larger
+        // share, little core never equal), then limited work
+        // stealing: an idle worker may take half the tail of
+        // the largest remaining range only while that tail's
+        // weight bytes exceed kStealThresholdBytes (~256 KiB).
+        // Small tails are never stolen, so atomic traffic and
+        // activation migration stay bounded; every steal is
+        // counted. Rows are claimed by CAS on the range begin
+        // (owner) / end (stealer), so each row runs exactly
+        // once with unchanged per-row arithmetic.
+        // Stack weighted split (same rounding as
+        // weighted_ranges, grain 4): no hot-path allocation.
+        double weights[16], total_weight = 0;
+        for (int w = 0; w < workers; w++) {
+            weights[w] = worker_weight(phase, scheme, w);
+            total_weight += weights[w];
         }
+        std::atomic<int64_t> range_begin[16], range_end[16];
+        int64_t begin = 0;
+        double acc_weight = 0;
+        for (int w = 0; w < 16; w++) {
+            int64_t end = out;
+            if (w < workers && w + 1 < workers) {
+                acc_weight += weights[w];
+                end = (int64_t) std::llround(
+                    (double) out * acc_weight / total_weight);
+                end = (end + 2) / 4 * 4;
+                end = std::max(begin, std::min(out, end));
+            }
+            range_begin[w].store(w < workers ? begin : out,
+                                 std::memory_order_relaxed);
+            range_end[w].store(end, std::memory_order_relaxed);
+            begin = end;
+        }
+        uint64_t row_bytes = (uint64_t) (in / 128)
+            * (t.kind == Kind::I8 ? 132 : 68)
+            + (t.kind == Kind::N9 ? 2 : 0);
+        std::exception_ptr errors[16];
+        Profile * prof = g_active_profile;
+        run_parallel(workers, [&, prof](int w) {
+            uint64_t busy0 = prof ? profile_ticks() : 0;
+            int64_t rows_done = 0;
+            try {
+                int owner = w;
+                for (;;) {
+                    // Claim the next block of the current range.
+                    int64_t begin = range_begin[owner].load(
+                        std::memory_order_relaxed);
+                    int64_t end = range_end[owner].load(
+                        std::memory_order_relaxed);
+                    if (begin < end) {
+                        int64_t block = std::min<int64_t>(
+                            end - begin, owner == w ? 16 : 64);
+                        if (!range_begin[owner].compare_exchange_weak(
+                                begin, begin + block,
+                                std::memory_order_relaxed))
+                            continue;
+                        run_range(begin, begin + block);
+                        rows_done += block;
+                        continue;
+                    }
+                    // Own range done: look for a stealable tail.
+                    int victim = -1;
+                    int64_t victim_tail = 0;
+                    for (int v = 0; v < workers; v++) {
+                        if (v == w) continue;
+                        int64_t tail = range_end[v].load(
+                                std::memory_order_relaxed)
+                            - range_begin[v].load(
+                                std::memory_order_relaxed);
+                        // A little core does not steal a big
+                        // core's critical-path tail unless the
+                        // tail is huge (>4x threshold).
+                        if (weights[w] < weights[v] * 0.99
+                                && (uint64_t) tail * row_bytes
+                                       <= 4 * kStealThresholdBytes)
+                            continue;
+                        if (tail > victim_tail) {
+                            victim_tail = tail;
+                            victim = v;
+                        }
+                    }
+                    if (victim < 0
+                            || (uint64_t) victim_tail * row_bytes
+                                   <= kStealThresholdBytes)
+                        break;
+                    int64_t vend = range_end[victim].load(
+                        std::memory_order_relaxed);
+                    int64_t vbegin = range_begin[victim].load(
+                        std::memory_order_relaxed);
+                    int64_t tail = vend - vbegin;
+                    if (tail <= 0
+                            || (uint64_t) tail * row_bytes
+                                   <= kStealThresholdBytes)
+                        continue;
+                    int64_t steal = std::max<int64_t>(
+                        4, (tail / 2 + 3) / 4 * 4);
+                    // Bounded steal: at most ~512 KiB of
+                    // weight, and always leave the owner at
+                    // least one 16-row block so a block the
+                    // owner already read (but not yet CASed)
+                    // can never overlap the stolen tail.
+                    int64_t cap_rows = (int64_t) (
+                        (2 * kStealThresholdBytes) / row_bytes);
+                    steal = std::min(steal,
+                                     std::max<int64_t>(4, cap_rows));
+                    steal = std::min(steal, tail - 16);
+                    if (steal < 4) continue;
+                    int64_t new_end = vend - steal;
+                    if (new_end < vbegin + 16) continue;
+                    if (!range_end[victim].compare_exchange_weak(
+                            vend, new_end,
+                            std::memory_order_relaxed))
+                        continue;
+                    g_steal_count.fetch_add(
+                        1, std::memory_order_relaxed);
+                    g_steal_bytes.fetch_add(
+                        (uint64_t) steal * row_bytes,
+                        std::memory_order_relaxed);
+                    // Process the stolen tail directly; it is
+                    // exclusively ours by the end CAS.
+                    run_range(new_end, vend);
+                    rows_done += steal;
+                    owner = w;
+                }
+            } catch (...) {
+                errors[w] = std::current_exception();
+            }
+            if (prof && w < 16) {
+                prof->worker_rows[(size_t) w]
+                    += (uint64_t) rows_done;
+                prof->worker_busy_ns[(size_t) w]
+                    += ticks_to_ns(profile_ticks() - busy0);
+            }
+        });
         for (int w = 0; w < workers; w++)
             if (errors[w]) std::rethrow_exception(errors[w]);
     }
@@ -2475,6 +2864,9 @@ void quant_linear_group(const std::vector<QuantGroupSpec> & specs,
                         const std::vector<float> & x, int64_t seq,
                         int64_t in,
                         std::vector<std::vector<float>> & outs) {
+    WorkSelection selection(
+        seq == 1 ? WorkPhase::Decode : WorkPhase::Prefill,
+        WorkScheme::Generic);
     outs.assign(specs.size(), {});
     if (specs.empty()) return;
     if (seq <= 0 || in <= 0 || (int64_t) x.size() != seq * in)
@@ -4001,6 +4393,9 @@ void Graph::forward_into(const std::vector<int64_t> & tokens,
     stats_.forward_calls++;
     stats_.forward_tokens += (uint64_t) seq;
     uint64_t t_embed = now_ns();
+    WorkSelection selection(seq == 1 ? WorkPhase::Decode
+                                     : WorkPhase::Prefill,
+                            WorkScheme::Generic);
     std::vector<float> * hcur = &ws_.fwd_a;
     std::vector<float> * hnext = &ws_.fwd_b;
     hcur->resize((size_t) seq * H);
@@ -4195,6 +4590,242 @@ std::vector<float> Graph::forward(const std::vector<int64_t> & tokens,
     std::vector<float> out;
     forward_into(tokens, cache, logits, out);
     return out;
+}
+
+
+uint64_t cache_snapshot_bytes(const Cache & cache) {
+    // Stored bytes plus map/vector overhead allowance: a deep
+    // copy allocates size, not the live cache's reserved
+    // capacity, but the cap must not undercount containers.
+    uint64_t bytes = 256;
+    for (auto & [key, kv] : cache.attn) {
+        (void) key;
+        bytes += kv.stored_bytes() + 192;
+    }
+    for (auto & [key, st] : cache.gdp) {
+        (void) key;
+        bytes += 4 * (st.conv.size() + st.state.size()) + 128;
+    }
+    return bytes;
+}
+
+namespace {
+// Structural validation, fail-closed: every KV entry must hold
+// exactly `positions` positions with consistent cold/hot sizes,
+// every GDP entry non-empty conv+state. An empty or truncated
+// cache is never a valid snapshot.
+bool cache_structure_valid(const Cache & cache) {
+    if (cache.loops < 1 || cache.positions < 1) return false;
+    // Tucy always has both attention KV and GDP state.
+    if (cache.attn.empty() || cache.gdp.empty()) return false;
+    for (auto & [key, kv] : cache.attn) {
+        (void) key;
+        if (kv.kv_heads <= 0 || kv.head_dim <= 0 || kv.hot <= 0)
+            return false;
+        int64_t hd = kv.kv_heads * kv.head_dim;
+        if ((int64_t) kv.cold_k.size() % hd != 0
+                || kv.cold_k.size() != kv.cold_v.size()
+                || kv.hot_k.size() != kv.hot_v.size()
+                || (int64_t) kv.hot_k.size() % hd != 0)
+            return false;
+        if ((int64_t) kv.cold_k_scale.size()
+                != kv.cold_len() * kv.kv_heads
+                || kv.cold_k_scale.size() != kv.cold_v_scale.size())
+            return false;
+        if (kv.length() != cache.positions
+                || kv.hot_len() > kv.hot)
+            return false;
+    }
+    for (auto & [key, st] : cache.gdp) {
+        (void) key;
+        if (st.conv.empty() || st.state.empty()) return false;
+    }
+    return true;
+}
+uint64_t prompt_key_bytes(const PromptCacheKey & key) {
+    return 256 + key.model_hash.size() + key.template_hash.size()
+        + key.system_hash.size() + key.runtime_version.size()
+        + key.token_ids.size() * sizeof(int64_t);
+}
+}  // namespace
+
+bool PromptCache::put(const PromptCacheKey & key,
+                      const Cache & cache) {
+    if (!key.complete() || cache.loops != key.loops
+            || cache.positions != (int64_t) key.token_ids.size()
+            || !cache_structure_valid(cache))
+        return false;
+    uint64_t bytes = cache_snapshot_bytes(cache)
+                   + prompt_key_bytes(key);
+    if (bytes > cap_) return false;
+    for (size_t i = 0; i < entries_.size(); i++)
+        if (entries_[i].key == key) {
+            bytes_ -= entries_[i].bytes;
+            entries_.erase(entries_.begin() + (ptrdiff_t) i);
+            break;
+        }
+    while (bytes_ + bytes > cap_ && !entries_.empty()) {
+        bytes_ -= entries_.back().bytes;
+        entries_.pop_back();
+    }
+    FullCacheSnapshot snap;
+    snap.key = key;
+    snap.cache = cache;  // deep copy, no aliasing
+    snap.bytes = bytes;
+    entries_.insert(entries_.begin(), std::move(snap));
+    bytes_ += bytes;
+    return true;
+}
+
+bool PromptCache::get(const PromptCacheKey & key, Cache & out) {
+    if (!key.complete()) return false;
+    for (size_t i = 0; i < entries_.size(); i++) {
+        if (!(entries_[i].key == key)) continue;
+        out = entries_[i].cache;  // deep copy
+        if (i > 0) {
+            FullCacheSnapshot hit = std::move(entries_[i]);
+            entries_.erase(entries_.begin() + (ptrdiff_t) i);
+            entries_.insert(entries_.begin(), std::move(hit));
+        }
+        return true;
+    }
+    return false;
+}
+
+FullCacheSnapshot Graph::full_snapshot(const PromptCacheKey & key,
+                                    const Cache & cache) const {
+    if (!key.complete()) fail("snapshot key incomplete");
+    if (cache.loops != key.loops
+            || cache.positions != (int64_t) key.token_ids.size()
+            || !cache_structure_valid(cache))
+        fail("snapshot cache/key mismatch");
+    // Every expected (layer, loop) entry must exist with the
+    // config's exact dimensions.
+    for (int64_t layer = 0; layer < cfg_.n_layers(); layer++) {
+        int64_t loop_begin = 0, loop_end = 1;
+        if (layer >= cfg_.n_input
+                && layer < cfg_.n_input + cfg_.n_recurrent) {
+            loop_begin = 0; loop_end = cache.loops;
+        } else if (layer >= cfg_.n_input + cfg_.n_recurrent) {
+            loop_begin = cache.loops - 1; loop_end = cache.loops;
+        }
+        const std::string & type = cfg_.layer_types[(size_t) layer];
+        for (int64_t loop = loop_begin; loop < loop_end; loop++) {
+            if (type == "full_attention") {
+                auto it = cache.attn.find({layer, loop});
+                if (it == cache.attn.end()
+                        || it->second.kv_heads != cfg_.kv_heads
+                        || it->second.head_dim != cfg_.head_dim
+                        || it->second.hot != cfg_.hkv_hot)
+                    fail("snapshot attention entry mismatch");
+            } else if (type == "linear_attention") {
+                auto it = cache.gdp.find({layer, loop});
+                if (it == cache.gdp.end()
+                        || (int64_t) it->second.conv.size()
+                               != (cfg_.conv_kernel - 1)
+                                      * cfg_.gdp_conv_dim()
+                        || (int64_t) it->second.state.size()
+                               != cfg_.gdp_value_heads
+                                      * cfg_.gdp_value_dim
+                                      * cfg_.gdp_key_dim)
+                    fail("snapshot gdp entry mismatch");
+            }
+        }
+    }
+    FullCacheSnapshot snap;
+    snap.key = key;
+    snap.cache = cache;
+    snap.bytes = cache_snapshot_bytes(cache);
+    return snap;
+}
+
+void Graph::restore_full_snapshot(const FullCacheSnapshot & snapshot,
+                             Cache & cache) const {
+    if (!snapshot.key.complete()) fail("restore key incomplete");
+    if (snapshot.cache.loops != snapshot.key.loops
+            || snapshot.cache.positions
+                   != (int64_t) snapshot.key.token_ids.size()
+            || !cache_structure_valid(snapshot.cache))
+        fail("restore snapshot mismatch");
+    cache = snapshot.cache;  // deep copy
+}
+
+int64_t Graph::speculative_ngram_step(
+        Cache & cache, const std::vector<float> & last_logits,
+        const std::vector<int64_t> & draft, int64_t & next_token,
+        std::vector<float> & next_logits) const {
+    if ((int64_t) last_logits.size() != cfg_.vocab)
+        fail("speculative last_logits size");
+    auto argmax = [](const float * v, int64_t n) {
+        int64_t best = 0;
+        for (int64_t i = 1; i < n; i++)
+            if (v[i] > v[best]) best = i;
+        return best;
+    };
+    if (draft.empty()) {
+        next_token = argmax(last_logits.data(), cfg_.vocab);
+        next_logits = last_logits;
+        return 0;
+    }
+    if ((int64_t) draft.size() > 8)
+        fail("speculative draft too long (max 8)");
+    for (int64_t tok : draft)
+        if (tok < 0 || tok >= cfg_.vocab)
+            fail("speculative draft token out of vocab");
+    // Complete snapshot for rollback: KV, GDP state, conv halo,
+    // positions. The key is synthetic-internal; identity fields
+    // are filled so restore validation stays fail-closed.
+    PromptCacheKey key;
+    key.model_hash = "speculative-internal";
+    key.loops = cache.loops;
+    key.template_hash = "speculative-internal";
+    key.system_hash = "speculative-internal";
+    key.token_ids.assign((size_t) std::max<int64_t>(cache.positions, 1),
+                         0);
+    key.runtime_version = "speculative-internal";
+    FullCacheSnapshot snap;
+    snap.key = key;
+    snap.cache = cache;
+    snap.bytes = cache_snapshot_bytes(cache);
+    std::vector<float> verify_logits;
+    try {
+        forward_into(draft, cache, 0, verify_logits);
+    } catch (...) {
+        cache = snap.cache;  // never leave a half-mutated cache
+        throw;
+    }
+    int64_t accepted = 0;
+    int64_t predicted = argmax(last_logits.data(), cfg_.vocab);
+    while (accepted < (int64_t) draft.size()
+            && draft[(size_t) accepted] == predicted) {
+        accepted++;
+        predicted = argmax(
+            &verify_logits[(size_t) (accepted - 1) * cfg_.vocab],
+            cfg_.vocab);
+    }
+    next_token = predicted;
+    if (accepted == (int64_t) draft.size()) {
+        next_logits.assign(
+            verify_logits.end() - cfg_.vocab, verify_logits.end());
+        return accepted;
+    }
+    // Partial rejection: restore the complete snapshot and
+    // re-feed only the accepted prefix. The resulting cache is
+    // exactly the non-speculative state.
+    cache = snap.cache;
+    if (accepted > 0) {
+        std::vector<int64_t> prefix(
+            draft.begin(), draft.begin() + (ptrdiff_t) accepted);
+        try {
+            forward_into(prefix, cache, 1, next_logits);
+        } catch (...) {
+            cache = snap.cache;
+            throw;
+        }
+    } else {
+        next_logits = last_logits;
+    }
+    return accepted;
 }
 
 }  // namespace tucy
