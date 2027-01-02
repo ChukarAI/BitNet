@@ -747,7 +747,8 @@ struct Chat {
                 std::vector<int64_t> refeed(chunk.begin(),
                                             chunk.begin()
                                                 + (ptrdiff_t) accept + 1);
-                graph.forward(refeed, cache, 2);
+                graph.forward_into(refeed, cache, 2,
+                                   scratch_logits);
                 for (int64_t i = 0; i < accept; i++)
                     queue.push_back({draft[(size_t) i], true});
                 queue.push_back({bonus, false});

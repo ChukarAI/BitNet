@@ -759,6 +759,7 @@ int main(int argc, char ** argv) {
         check("arena repack twice", e_a2, 0.0);
         graph.set_fast_kernels(false);
     }
+
     // Dory speed gates: exact decode rows, weighted workers,
     // staged profile residual, conditioning head executions,
     // hot-path allocation, logical traffic identity.

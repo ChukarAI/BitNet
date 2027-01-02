@@ -94,6 +94,20 @@ bool pin_cores(int n) {
 #endif
 }
 
+bool pin_big_cores() {
+#if defined(__linux__)
+    long online = sysconf(_SC_NPROCESSORS_ONLN);
+    if (online < 8) return false;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(6, &set);
+    CPU_SET(7, &set);
+    return sched_setaffinity(0, sizeof(set), &set) == 0;
+#else
+    return false;
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {

@@ -415,6 +415,7 @@ struct GraphStats {
     uint64_t forward_calls = 0;
     uint64_t forward_tokens = 0;
 };
+
 // Heterogeneous worker profile. weights[i] is worker i's relative
 // throughput (big core 1.0, little core e.g. 0.35); cores[i] is the
 // CPU worker i pins itself to (-1 = inherit the caller's mask).
@@ -548,6 +549,35 @@ void quant_linear_into(const Tensor & t,
                        int64_t in, int64_t out,
                        const std::vector<float> * bias,
                        std::vector<float> & y);
+
+// Pre-quantized activation shared by every projection with the
+// same input. Buffers are reused across calls (resize only).
+struct QuantInput {
+    int64_t seq = 0, in = 0;
+    std::vector<float> dy;      // [seq][in/32] per-32 absmax scale
+    std::vector<float> sumq_d;  // [seq][in/32] dy * sum(q)
+    std::vector<int32_t> sumq;  // [seq][in/32]
+    std::vector<double> sumx;   // [seq]
+    std::vector<int8_t> qa, qb; // NEON split q = 256*qa + qb
+    std::vector<int16_t> q;     // x86/scalar int16 codes
+};
+// need_sumx=false skips the serial sum(x) loop: sumx feeds only
+// the N9 beta term, so I4/I8-only callers never read it.
+void quantize_input(QuantInput & qi, const std::vector<float> & x,
+                    int64_t seq, int64_t in, bool need_sumx = true);
+void quant_linear_q(const Tensor & t, const QuantInput & qi, int64_t out,
+                    const std::vector<float> * bias,
+                    std::vector<float> & y);
+struct QuantJob {
+    const Tensor * t;
+    int64_t out;
+    const std::vector<float> * bias;
+    std::vector<float> * y;
+};
+// Several matrices sharing one quantized input in a single
+// dispatch (GDP v/k/q/a/b/z, attention q/k/v).
+void quant_linear_multi(const std::vector<QuantJob> & jobs,
+                        const QuantInput & qi);
 
 // ---- Stage profile (Dory speed gates) ---------------------------
 // Exclusive stage times sum with the residual (Other exclusive)
@@ -833,6 +863,7 @@ class Graph {
         std::vector<float> k_all, v_all;
         std::array<std::vector<float>, 16> attn_scores;
         std::vector<const std::vector<float> *> conds;
+        std::vector<const Tensor *> group_tensors;
         std::vector<QuantGroupSpec> group_specs;
         std::vector<std::vector<float>> group_outs;
         std::vector<float> group_tmp;
@@ -862,18 +893,18 @@ class Graph {
                            ActXform xform = ActXform::None,
                            const std::vector<float> * col_mul = nullptr)
         const;
-    void lin_group(const std::vector<std::string> & wnames,
-                   const std::vector<int64_t> & outs_dim,
-                   const std::vector<float> & x, int64_t seq, int64_t in,
-                   std::vector<std::vector<float>> & outs,
-                   const std::vector<float *> & y_outs = {},
-                   const std::vector<int64_t> & y_strides = {}) const;
+    // Grouped linears sharing one input and one activation
+    // quantization, writing into caller-owned buffers (y_outs[i]
+    // at row stride y_strides[i], or outs_dim[i] when null).
+    // Suffixes are appended to pre. Scratch is workspace-owned,
+    // so the decode hot path allocates nothing after warmup.
     void lin_group_into(const std::string & pre,
                         const char * const * suffixes,
                         const int64_t * outs_dim, int n,
                         const std::vector<float> & x, int64_t seq,
                         int64_t in, float * const * y_outs,
                         const int64_t * y_strides) const;
+
     void lin_into(const std::string & wname,
                   const std::vector<float> & x, int64_t seq,
                   int64_t in, int64_t out,
@@ -881,6 +912,15 @@ class Graph {
                   ActXform xform,
                   const std::vector<float> * col_mul,
                   std::vector<float> & y) const;
+    // Batched projections sharing one quantized input (fast path
+    // only; caller checks fast_ and aligned width). Falls back
+    // to per-tensor lin_into for non-quantized kinds.
+    void lin_batch(const std::string & pre,
+                   const char * const * suffixes,
+                   const int64_t * outs,
+                   std::vector<float> * const * ys, int n,
+                   const std::vector<float> & x, int64_t seq,
+                   int64_t in) const;
     const std::vector<float> & conditioner(double progress,
                                            double budget) const;
     void warm_loop_caches();

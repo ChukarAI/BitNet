@@ -58,7 +58,9 @@ std::array<uint64_t, 17> prefill_tiles_snapshot() {
 }
 // Bumped when the worker profile or thread count changes so
 // the pool can cache affinity mask + per-worker cores across
-// dispatches (see run_parallel).
+// dispatches instead of a sched_getaffinity syscall plus 16
+// atomic loads on every one of the ~467 dispatches per decode
+// token (see run_parallel).
 std::atomic<int64_t> g_profile_gen{0};
 }  // namespace
 
@@ -695,6 +697,8 @@ struct QuantPool {
     std::condition_variable cv_start, cv_done;
     void * job_ctx = nullptr;
     void (*job_invoke)(void *, int) = nullptr;
+    std::atomic<int> parked{0};       // workers in cv_start wait
+    std::atomic<bool> main_parked{false};
     std::atomic<int64_t> generation{0};
     std::atomic<int> done{0};
     std::atomic<int> active{0};  // workers in the current job
@@ -769,12 +773,14 @@ struct QuantPool {
                         }
                         if (!ready) {
                             std::unique_lock<std::mutex> lk(m);
+                            parked.fetch_add(1, std::memory_order_release);
                             cv_start.wait(lk, [&] {
                                 int64_t g = generation.load(
                                     std::memory_order_acquire);
                                 return g < 0
                                     || (g != seen && idx <= active.load(std::memory_order_relaxed));
                             });
+                            parked.fetch_sub(1, std::memory_order_release);
                             gen = generation.load(
                                 std::memory_order_acquire);
                             if (gen < 0) return;
@@ -841,13 +847,29 @@ struct QuantPool {
                         worker_start_ticks[idx].store(
                             profile_ticks(), std::memory_order_relaxed);
                     invoke(ctx, idx);
+                    // Notify only when the dispatcher actually
+                    // parked; during decode it spin-waits and
+                    // the futex is serial latency on every
+                    // dispatch. The check must be under m: a
+                    // lock-free read of main_parked is a Dekker
+                    // race against the dispatcher's predicate
+                    // check of done (store-load to different
+                    // addresses is not ordered by release/
+                    // acquire) and could lose the wakeup. Under
+                    // m both orderings close: either the worker
+                    // locks first and the dispatcher then sees
+                    // done >= active in its predicate, or the
+                    // dispatcher set main_parked first and the
+                    // worker sees it and notifies.
                     if (idx < 16)
                         worker_end_ticks[idx].store(
                             profile_ticks(), std::memory_order_relaxed);
                     if (done.fetch_add(1, std::memory_order_acq_rel) + 1
                             >= active.load(std::memory_order_relaxed)) {
                         std::lock_guard<std::mutex> lk(m);
-                        cv_done.notify_one();
+                        if (main_parked.load(
+                                std::memory_order_relaxed))
+                            cv_done.notify_one();
                     }
                 }
             });
@@ -893,8 +915,8 @@ void run_parallel(int workers, Job && job) {
                     std::memory_order_relaxed);
             if (pool.job_cores[i] >= 0) pool.have_job_cores = true;
         }
+        pool.dispatch_count++;
     }
-    pool.dispatch_count++;
     // Hard-pin worker 0 (calling thread) for this job when the
     // profile names its core; restore the caller's mask after.
     cpu_set_t saved_mask;
@@ -923,7 +945,12 @@ void run_parallel(int workers, Job && job) {
         std::lock_guard<std::mutex> lk(pool.m);
         pool.generation.fetch_add(1, std::memory_order_release);
     }
-    pool.cv_start.notify_all();
+    // Skip the futex when every worker is still spin-waiting
+    // (the decode case). Safe: a worker that parks after this
+    // read rechecks the generation in its wait predicate, and
+    // a worker already blocked implies parked >= 1.
+    if (pool.parked.load(std::memory_order_acquire) > 0)
+        pool.cv_start.notify_all();
     std::exception_ptr main_err;
     uint64_t main_start = profile_ticks();
     try { job(0); } catch (...) { main_err = std::current_exception(); }
@@ -943,10 +970,12 @@ void run_parallel(int workers, Job && job) {
     if (pool.done.load(std::memory_order_acquire)
             < pool.active.load(std::memory_order_relaxed)) {
         std::unique_lock<std::mutex> lk(pool.m);
+        pool.main_parked.store(true, std::memory_order_release);
         pool.cv_done.wait(lk, [&] {
             return pool.done.load(std::memory_order_acquire)
                 >= pool.active.load(std::memory_order_relaxed);
         });
+        pool.main_parked.store(false, std::memory_order_release);
     }
     wait_scope.reset();
     uint64_t dispatch_end = profile_ticks();
@@ -1526,15 +1555,14 @@ void tile_dispatch(
 
 
 // Quantized activations shared by one linear or a whole group of
-// linears with the same input (quant_linear_group). Buffers are
-// reused across calls by the caller.
-struct QuantScratch {
-    std::vector<float> dy;
-    std::vector<int32_t> sumq;
-    std::vector<double> sumx;
-    std::vector<int8_t> qa, qb;
-    std::vector<int16_t> q;
-};
+// linears with the same input (quant_linear_group). QuantInput
+// is the single buffer set; QuantScratch is its group-path name.
+using QuantScratch = QuantInput;
+template <ActXform XF>
+static void quantize_input_into(QuantInput & qi,
+                                const std::vector<float> & x,
+                                int64_t seq, int64_t in,
+                                const float * col_mul, bool need_sumx);
 
 struct ArgmaxSink {
     const ArgmaxOptions * opt = nullptr;
@@ -1583,28 +1611,47 @@ struct ArgmaxSink {
 template <ActXform XF>
 static void quantize_scratch(const std::vector<float> & x, int64_t seq,
                              int64_t in, const float * col_mul,
-                             QuantScratch & scratch,
-                             bool need_sumx) {
+                             QuantScratch & scratch, bool need_sumx) {
+    quantize_input_into<XF>(scratch, x, seq, in, col_mul, need_sumx);
+}
+
+// Quantize an activation once so every projection sharing the
+// same input (GDP v/k/q/a/b/z, attention q/k/v: six and three
+// quantizations of the same h per layer visit before) reuses
+// it, and batched projections share one dispatch. q values are
+// identical to the per-call form. sumq_d = dy*sum(q) is
+// precomputed so the NEON min-term correction is one scalar
+// FMA per row-chunk instead of a double multiply chain.
+template <ActXform XF>
+static void quantize_input_into(QuantInput & qi,
+                                const std::vector<float> & x,
+                                int64_t seq, int64_t in,
+                                const float * col_mul, bool need_sumx) {
+    if constexpr (XF == ActXform::ColMul) if (!col_mul)
+        fail("quantize ColMul without multipliers");
+    if (seq <= 0 || in <= 0 || in % 32 != 0) fail("quantize dims");
+    if ((int64_t) x.size() != seq * in) fail("quantize input size");
     ProfileScope ascope(ProfileStage::ActivationQuant);
     int64_t nchunk = in / 32;
-    scratch.dy.resize((size_t) seq * nchunk);
-    scratch.sumq.resize((size_t) seq * nchunk);
-    scratch.sumx.assign((size_t) seq, 0.0);
+    qi.dy.resize((size_t) seq * nchunk);
+    qi.sumq.resize((size_t) seq * nchunk);
+    qi.sumq_d.resize((size_t) seq * nchunk);
+    qi.sumx.assign((size_t) seq, 0.0);
 #ifdef TUCY_NEON_DOT
-    scratch.qa.resize((size_t) seq * in);
-    scratch.qb.resize((size_t) seq * in);
+    qi.qa.resize((size_t) seq * in);
+    qi.qb.resize((size_t) seq * in);
 #else
-    scratch.q.resize((size_t) seq * in);
+    qi.q.resize((size_t) seq * in);
 #endif
-    std::vector<float> & dy = scratch.dy;
-    std::vector<int32_t> & sumq = scratch.sumq;
-    std::vector<double> & sumx = scratch.sumx;
+    std::vector<float> & dy = qi.dy;
+    std::vector<int32_t> & sumq = qi.sumq;
+    std::vector<double> & sumx = qi.sumx;
 #ifdef TUCY_NEON_DOT
-    std::vector<int8_t> & qa = scratch.qa;
-    std::vector<int8_t> & qb = scratch.qb;
+    std::vector<int8_t> & qa = qi.qa;
+    std::vector<int8_t> & qb = qi.qb;
     const float qmax = 32511.0f;  // qa = (q+128)>>8 stays int8
 #else
-    std::vector<int16_t> & q = scratch.q;
+    std::vector<int16_t> & q = qi.q;
     const float qmax = 32767.0f;
 #endif
     // Quantize tokens in parallel in prefill: this loop is
@@ -1650,9 +1697,9 @@ static void quantize_scratch(const std::vector<float> & x, int64_t seq,
     for (int64_t s = s_begin; s < s_end; s++) {
         const float * xr = &x[(size_t) s * in];
         // sumx feeds only the N9 beta term; I4/I8 (most of the
-        // traffic) never read it, so the serial double loop over
-        // `in` per call is skipped there. N9 keeps the exact
-        // serial double sum, bit-identical.
+        // traffic) never read it, so the serial double loop
+        // over `in` per call is skipped there. N9 keeps the
+        // exact serial double sum, bit-identical.
         if (need_sumx)
             for (int64_t i = 0; i < in; i++)
                 sumx[(size_t) s] += xv_scalar(xr[i], i);
@@ -1772,6 +1819,7 @@ static void quantize_scratch(const std::vector<float> & x, int64_t seq,
 #endif
             }
             sumq[(size_t) s * nchunk + c] = sq;
+            qi.sumq_d[(size_t) s * nchunk + c] = d * (float) sq;
         }
     }
     };
@@ -1780,130 +1828,38 @@ static void quantize_scratch(const std::vector<float> & x, int64_t seq,
     else
         quantize_tokens(0, seq);
     ascope.reset();
-
+    qi.seq = seq;
+    qi.in = in;
 }
 
-template <ActXform XF>
-static std::vector<float> quant_linear_xform(
-                                const Tensor & t,
-                                const std::vector<float> & x, int64_t seq,
-                                int64_t in, int64_t out,
-                                const std::vector<float> * bias,
-                                const float * col_mul,
-                                const QuantScratch * pre = nullptr,
-                                float * y_out = nullptr,
-                                int64_t y_stride = 0,
-                                ArgmaxSink * sink = nullptr) {
-    uint64_t qs_t0 = now_ns();
-    // Profile stage by scheme/name: body int4/dual, rest I8
-    // (adapter included), rest I4 (a/b proj), lm_head separate.
-    // Counted here so the shared-quantize group path is included.
-    ProfileStage qstage = ProfileStage::QuantBody;
-    if (t.kind == Kind::I8) qstage = ProfileStage::QuantRestI8;
-    else if (t.scheme == "rest_int4") qstage = ProfileStage::QuantRestI4;
-    ProfileScope qscope(qstage);
-    WorkSelection selection(
-        seq == 1 ? WorkPhase::Decode : WorkPhase::Prefill,
-        t.kind == Kind::N9 ? WorkScheme::N9
-        : t.kind == Kind::I4 ? WorkScheme::I4
-                             : WorkScheme::I8);
-    if (g_active_profile) {
-        g_active_profile->quant_calls++;
-        // lm_head bytes stay attributed to the lm_head stage
-        // (its scope wraps this call in forward); the time here
-        // is quant_body exclusive under it.
-        profile_add_bytes(t.name == "lm_head.weight"
-                              ? ProfileStage::LmHead : qstage,
-                          t.resident_bytes);
-    }
-    const int64_t ystride = y_stride > 0 ? y_stride : out;
-    if constexpr (XF == ActXform::ColMul) if (!col_mul)
-        fail("quant_linear ColMul without multipliers");
-    if (t.kind != Kind::N9 && t.kind != Kind::I4 && t.kind != Kind::I8)
-        fail("quant_linear on non-quantized tensor " + t.name);
-    if (t.dual_packed && (t.kind != Kind::N9 || in % 128 != 0))
-        fail("dual packed shape for " + t.name);
-    if (t.resident_empty()) fail("quant_linear on dropped tensor " + t.name);
-    if (in <= 0 || out <= 0 || seq <= 0) fail("quant_linear dims");
-    if ((uint64_t) in * (uint64_t) out != t.n_codes)
-        fail("quant_linear shape for " + t.name);
-    if (t.shape.size() != 2 || t.shape[0] != out || t.shape[1] != in)
-        fail("quant_linear tensor shape for " + t.name);
-    {
-        uint64_t groups = t.n_codes / 128;
-        uint64_t need = t.dual_packed
-                      ? dual_packed_resident_bytes(out, in)
-                      : t.kind == Kind::I8 ? groups * 132
-                      : groups * 68 + (t.kind == Kind::N9
-                                       ? (uint64_t) out * 2 : 0);
-        if (t.n_codes % 128 != 0 || t.resident_size() < need)
-            fail("quant_linear resident size for " + t.name);
-    }
-    if ((int64_t) x.size() != seq * in) fail("quant_linear input size");
-    if (bias && (int64_t) bias->size() != out) fail("quant_linear bias size");
-    if (y_stride < 0 || (y_out && y_stride > 0 && y_stride < out))
-        fail("quant_linear y_stride");
-    if (sink && seq != 1) fail("quant_linear argmax needs seq=1");
-    std::vector<float> y_storage;
-    float * yptr = y_out;
-    if (!yptr && !sink) {
-        y_storage.resize((size_t) seq * out);
-        yptr = y_storage.data();
-    }
-
-    if (in % 128 != 0) {
-        // Exact fp32 code decode on the fly (fixture widths).
-        for (int64_t s = 0; s < seq; s++)
-            for (int64_t o = 0; o < out; o++) {
-                double acc = bias ? (*bias)[(size_t) o] : 0.0;
-                uint64_t base = (uint64_t) o * (uint64_t) in;
-                const float * xr = &x[(size_t) s * in];
-                for (int64_t i = 0; i < in; i++) {
-                    float xv = xr[i];
-                    if (XF == ActXform::Relu2) {
-                        xv = std::max(xv, 0.0f); xv = xv * xv;
-                    } else if (XF == ActXform::ColMul) {
-                        xv = xv * col_mul[i];
-                    }
-                    acc += (double) weight_at(t, base + (uint64_t) i) * xv;
-                }
-                if (sink) sink->consider(0, o, (float) acc);
-                else yptr[(size_t) s * ystride + o] = (float) acc;
-            }
-        qs_record(t, seq, out, qs_t0);
-        return y_storage;
-    }
-
-    // int16 activations: per-32 absmax, dy and sum(q) hoisted once
-    // per call and shared by every row. Rounding is 256x finer
-    // than Q8_0, so logits stay at reference precision (fixture
-    // max_err reported in the test), unlike an 8-bit activation.
-    // 467 calls per decode token (loop2) re-quantize 1.56M
-    // activation values on the serial path, so the quantizer is
-    // vectorized (identical q values: round-to-nearest-even and
-    // clamp are exact in both forms) and its buffers are
-    // thread_local scratch instead of five allocations per call.
-    // Scratch is per calling thread and quant_linear never nests,
-    // so concurrent callers do not share it.
-    int64_t nchunk = in / 32;
-    thread_local QuantScratch owned_scratch;
-    if (!pre) {
-        uint64_t tq = now_ns();
-        quantize_scratch<XF>(x, seq, in, col_mul, owned_scratch,
-                             t.kind == Kind::N9);
-        g_qs_quantize_ns.fetch_add(now_ns() - tq,
-                                   std::memory_order_relaxed);
-    }
-    const QuantScratch & scratch = pre ? *pre : owned_scratch;
-    const std::vector<float> & dy = scratch.dy;
-    const std::vector<int32_t> & sumq = scratch.sumq;
-    const std::vector<double> & sumx = scratch.sumx;
+// Rows [o_begin, o_end) of one quantized matrix against a
+// pre-quantized input. Writes yv[s * y_stride + o] for those
+// rows. Shared by quant_linear_xform (group/tile caller),
+// quant_linear_q and quant_linear_multi (single dispatch), so
+// every path runs the same row kernel: decode1 at seq == 1,
+// NEON small-seq tile at seq <= 8, row-outer decode-once
+// otherwise. Per-row accumulation order is identical on all
+// paths, so results are bit-identical between them.
+static void quant_kernel_range(const Tensor & t, const QuantInput & qi,
+                               int64_t /*out*/,
+                               const std::vector<float> * bias,
+                               float * yv, int64_t y_stride,
+                               int64_t o_begin, int64_t o_end,
+                               int worker = 0,
+                               ArgmaxSink * sink = nullptr) {
+    const int64_t seq = qi.seq, in = qi.in;
+    const int64_t nchunk = in / 32;
+    const std::vector<float> & dy = qi.dy;
+    const std::vector<int32_t> & sumq = qi.sumq;
+    const std::vector<double> & sumx = qi.sumx;
 #ifdef TUCY_NEON_DOT
-    const std::vector<int8_t> & qa = scratch.qa;
-    const std::vector<int8_t> & qb = scratch.qb;
+    const std::vector<int8_t> & qa = qi.qa;
+    const std::vector<int8_t> & qb = qi.qb;
 #else
-    const std::vector<int16_t> & q = scratch.q;
+    const std::vector<int16_t> & q = qi.q;
 #endif
+    float * yptr = yv;
+    const int64_t ystride = y_stride;
     const uint8_t * r = t.data();
     int64_t groups_per_row = in / 128;
     [[maybe_unused]] auto gp = [&](const uint8_t * blk, int off) {
@@ -1935,11 +1891,10 @@ static std::vector<float> quant_linear_xform(
     thread_local std::vector<double> acc;
     acc.assign((size_t) seq, 0.0);
     // Per-token vector accumulators persist across groups (one
-    // horizontal reduction per row-token, not per group), same
-    // float-order-only change as the decode kernel. Only while
-    // faccs fits L1 (seq <= 128); larger seq keeps the old
-    // per-group reduction instead of streaming faccs/corrs
-    // through memory for every group.
+    // horizontal reduction per row-token, not per group); only
+    // float accumulation order changes, integer dots stay
+    // exact. Only while faccs fits L1 (seq <= 128); larger seq
+    // keeps the per-group reduction.
     [[maybe_unused]] const bool persist_facc = seq <= 128;
     thread_local std::vector<double> corrs;
     corrs.assign(persist_facc ? (size_t) seq : 0, 0.0);
@@ -1996,10 +1951,8 @@ static std::vector<float> quant_linear_xform(
                 __builtin_prefetch(blk + 68 * 24, 0, 0);
                 for (int k = 0; k < 4; k++) {
                     uint8x16_t b = vld1q_u8(blk + k * 16);
-                    ca[k*2]   = vsubq_s8(
-                        vreinterpretq_s8_u8(vandq_u8(b, vmask)), veight);
-                    ca[k*2+1] = vsubq_s8(
-                        vreinterpretq_s8_u8(vshrq_n_u8(b, 4)), veight);
+                    ca[k*2]   = vreinterpretq_s8_u8(vandq_u8(b, vmask));
+                    ca[k*2+1] = vreinterpretq_s8_u8(vshrq_n_u8(b, 4));
                 }
                 gp2(blk, 64, p0, p1);
             } else {  // I8: codes already signed in resident
@@ -2014,7 +1967,10 @@ static std::vector<float> quant_linear_xform(
                 const int8_t * qbr = &qb[(size_t) s * in + g * 128];
                 float32x4_t facc = persist_facc
                     ? faccs[(size_t) s] : vdupq_n_f32(0);
-                double corr = persist_facc ? corrs[(size_t) s] : 0;
+                float corr = persist_facc
+                    ? (float) corrs[(size_t) s] : 0;
+                float p1adj = t.kind == Kind::I4
+                    ? std::fma(-8.0f, p0, p1) : p1;
                 for (int c = 0; c < 4; c++) {
                     int64_t chunk = g * 4 + c;
                     float d = dy[(size_t) s * nchunk + chunk];
@@ -2029,8 +1985,8 @@ static std::vector<float> quant_linear_xform(
                     int32x4_t dot = vmlaq_n_s32(db, da, 256);
                     facc = vfmaq_n_f32(facc, vcvtq_f32_s32(dot), d * p0);
                     if (t.kind != Kind::N9)
-                        corr += (double) d * p1
-                              * sumq[(size_t) s * nchunk + chunk];
+                        corr = std::fma(p1adj,
+                            qi.sumq_d[(size_t) s * nchunk + chunk], corr);
                     if (t.kind == Kind::N9) {
                         int32x4_t ea = vdotq_s32(vdupq_n_s32(0),
                             cb[c*2], vld1q_s8(qar + c * 32));
@@ -2050,7 +2006,7 @@ static std::vector<float> quant_linear_xform(
                     corrs[(size_t) s] = corr;
                 } else {
                     acc[(size_t) s] += (double) vaddvq_f32(facc)
-                                     + corr;
+                                     + (double) corr;
                 }
             }
 #elif defined(__AVX2__)
@@ -2256,22 +2212,27 @@ static std::vector<float> quant_linear_xform(
                 accr[row] = (bias ? (*bias)[(size_t) (o + row)] : 0.0)
                           + (double) beta * sumx[0];
             }
-            // facc/corr persist across groups: one horizontal
-            // reduction per row instead of one per 128-weight
-            // group (24-96 per row). Integer dots stay exact;
-            // only float accumulation order changes, far inside
-            // the exact gate (logits diff <= 0.00025).
-            double corr[4] = {0, 0, 0, 0};
 #ifdef TUCY_NEON_DOT
-            float32x4_t facc[4] = {vdupq_n_f32(0), vdupq_n_f32(0),
-                                    vdupq_n_f32(0), vdupq_n_f32(0)};
+            // facc/corr_f persist across groups, flush to double
+            // every 8 groups: per-group horizontal reduction +
+            // double correction was ~6 instr per 128 weights/row.
+            // Integer dots exact; float combine rounding moves
+            // at 1e-7 relative level typically (fixture checked).
+            float32x4_t facc_p[4] = {vdupq_n_f32(0), vdupq_n_f32(0),
+                                     vdupq_n_f32(0), vdupq_n_f32(0)};
+            float corr_f[4] = {0, 0, 0, 0};
 #else
+            // facc/corr persist across groups: one horizontal
+            // reduction per row instead of one per group.
+            // Integer dots exact; float order only.
             __m256 facc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(),
                               _mm256_setzero_ps(), _mm256_setzero_ps()};
+            double corr_p[4] = {0, 0, 0, 0};
 #endif
             for (int64_t g = 0; g < groups_per_row; g++) {
                 const uint8_t * blk[4];
                 float p0[4], p1[4];
+                [[maybe_unused]] double corr[4] = {0, 0, 0, 0};
                 for (int row = 0; row < ROWS; row++) {
                     blk[row] = r + ((uint64_t) (o + row) * groups_per_row
                                     + g) * stride;
@@ -2299,13 +2260,12 @@ static std::vector<float> quant_linear_xform(
                             ca1 = vqtbl1q_s8(vt1, hi);
                             cb1 = vqtbl1q_s8(vt2, hi);
                         } else if (t.kind == Kind::I4) {
+                            // Unsigned nibbles 0..15 as int8:
+                            // w = p0*code + (p1 - 8*p0) folds -8
+                            // into min term, drops 2 subs/chunk.
                             uint8x16_t b = vld1q_u8(blk[row] + c * 16);
-                            ca0 = vsubq_s8(vreinterpretq_s8_u8(
-                                               vandq_u8(b, vmask)),
-                                           veight);
-                            ca1 = vsubq_s8(vreinterpretq_s8_u8(
-                                               vshrq_n_u8(b, 4)),
-                                           veight);
+                            ca0 = vreinterpretq_s8_u8(vandq_u8(b, vmask));
+                            ca1 = vreinterpretq_s8_u8(vshrq_n_u8(b, 4));
                             cb0 = cb1 = ca0;
                         } else {
                             ca0 = vld1q_s8((const int8_t *) blk[row]
@@ -2319,23 +2279,34 @@ static std::vector<float> quant_linear_xform(
                         int32x4_t db = vdotq_s32(vdotq_s32(
                             vdupq_n_s32(0), ca0, qb0), ca1, qb1);
                         int32x4_t dot = vmlaq_n_s32(db, da, 256);
-                        facc[row] = vfmaq_n_f32(
-                            facc[row], vcvtq_f32_s32(dot), d * p0[row]);
+                        facc_p[row] = vfmaq_n_f32(
+                            facc_p[row], vcvtq_f32_s32(dot), d * p0[row]);
                         if (t.kind == Kind::N9) {
                             int32x4_t ea = vdotq_s32(vdotq_s32(
                                 vdupq_n_s32(0), cb0, qa0), cb1, qa1);
                             int32x4_t eb = vdotq_s32(vdotq_s32(
                                 vdupq_n_s32(0), cb0, qb0), cb1, qb1);
                             int32x4_t dot2 = vmlaq_n_s32(eb, ea, 256);
-                            facc[row] = vfmaq_n_f32(
-                                facc[row], vcvtq_f32_s32(dot2),
+                            facc_p[row] = vfmaq_n_f32(
+                                facc_p[row], vcvtq_f32_s32(dot2),
                                 d * p1[row]);
                         } else {
-                            corr[row] += (double) d * p1[row]
-                                       * sumq[(size_t) chunk];
+                            float p1adj = t.kind == Kind::I4
+                                ? std::fma(-8.0f, p0[row], p1[row])
+                                : p1[row];
+                            corr_f[row] = std::fma(
+                                p1adj, qi.sumq_d[(size_t) chunk],
+                                corr_f[row]);
                         }
                     }
                 }
+                if ((g & 7) == 7 || g + 1 == groups_per_row)
+                    for (int row = 0; row < ROWS; row++) {
+                        accr[row] += (double) vaddvq_f32(facc_p[row])
+                                   + (double) corr_f[row];
+                        facc_p[row] = vdupq_n_f32(0);
+                        corr_f[row] = 0;
+                    }
 #else  // AVX2
                 const int16_t * qr = &q[(size_t) g * 128];
                 for (int c = 0; c < 4; c++) {
@@ -2394,24 +2365,22 @@ static std::vector<float> quant_linear_xform(
                                     _mm256_cvtepi32_ps(dot32(cb)),
                                     _mm256_set1_ps(d * p1[row])));
                         } else {
-                            corr[row] += (double) d * p1[row]
-                                       * sumq[(size_t) chunk];
+                            corr_p[row] += (double) d * p1[row]
+                                         * sumq[(size_t) chunk];
                         }
                     }
                 }
 #endif
             }
-#ifdef TUCY_NEON_DOT
-            for (int row = 0; row < ROWS; row++)
-                accr[row] += (double) vaddvq_f32(facc[row]) + corr[row];
-#else
+#ifndef TUCY_NEON_DOT
             for (int row = 0; row < ROWS; row++) {
                 __m128 s128 = _mm_add_ps(
                     _mm256_castps256_ps128(facc[row]),
                     _mm256_extractf128_ps(facc[row], 1));
                 s128 = _mm_hadd_ps(s128, s128);
                 s128 = _mm_hadd_ps(s128, s128);
-                accr[row] += (double) _mm_cvtss_f32(s128) + corr[row];
+                accr[row] += (double) _mm_cvtss_f32(s128)
+                           + corr_p[row];
             }
 #endif
             for (int row = 0; row < ROWS; row++) {
@@ -2693,8 +2662,139 @@ static std::vector<float> quant_linear_xform(
                      std::min<int64_t>(4, seq - s0));
     };
 #endif
-#if defined(TUCY_NEON_DOT) || defined(__AVX2__)
     (void) run_small;  // AVX2 path keeps run_rows (see below)
+#if defined(TUCY_NEON_DOT) || defined(__AVX2__)
+    if (seq == 1) { run_decode1(o_begin, o_end, worker); return; }
+#ifdef TUCY_NEON_DOT
+    // NEON tile only: on AVX2 the 2x4 tile measured slower
+    // than run_rows at seq=8 (register pressure, 8 facc
+    // vectors), so x86 keeps the row-outer form.
+    if (seq <= 8) { run_small(o_begin, o_end); return; }
+#endif
+#endif
+    run_rows(o_begin, o_end, worker);
+}
+
+template <ActXform XF>
+static std::vector<float> quant_linear_xform(
+                                const Tensor & t,
+                                const std::vector<float> & x, int64_t seq,
+                                int64_t in, int64_t out,
+                                const std::vector<float> * bias,
+                                const float * col_mul,
+                                const QuantScratch * pre = nullptr,
+                                float * y_out = nullptr,
+                                int64_t y_stride = 0,
+                                ArgmaxSink * sink = nullptr) {
+    uint64_t qs_t0 = now_ns();
+    // Profile stage by scheme/name: body int4/dual, rest I8
+    // (adapter included), rest I4 (a/b proj), lm_head separate.
+    // Grouped calls count each spec linear here; the shared
+    // activation quantization is profiled once in
+    // quantize_scratch under ActivationQuant.
+    ProfileStage qstage = ProfileStage::QuantBody;
+    if (t.kind == Kind::I8) qstage = ProfileStage::QuantRestI8;
+    else if (t.scheme == "rest_int4") qstage = ProfileStage::QuantRestI4;
+    ProfileScope qscope(qstage);
+    WorkSelection selection(
+        seq == 1 ? WorkPhase::Decode : WorkPhase::Prefill,
+        t.kind == Kind::N9 ? WorkScheme::N9
+        : t.kind == Kind::I4 ? WorkScheme::I4
+                             : WorkScheme::I8);
+    if (sink && seq != 1) fail("quant_linear argmax needs seq=1");
+    if (g_active_profile) {
+        g_active_profile->quant_calls++;
+        // lm_head bytes stay attributed to the lm_head stage
+        // (its scope wraps this call in forward); the time here
+        // is quant_body exclusive under it.
+        profile_add_bytes(t.name == "lm_head.weight"
+                              ? ProfileStage::LmHead : qstage,
+                          t.resident_bytes);
+    }
+    const int64_t ystride = y_stride > 0 ? y_stride : out;
+    if constexpr (XF == ActXform::ColMul) if (!col_mul)
+        fail("quant_linear ColMul without multipliers");
+    if (t.kind != Kind::N9 && t.kind != Kind::I4 && t.kind != Kind::I8)
+        fail("quant_linear on non-quantized tensor " + t.name);
+    if (t.resident_empty()) fail("quant_linear on dropped tensor " + t.name);
+    if (in <= 0 || out <= 0 || seq <= 0) fail("quant_linear dims");
+    if ((uint64_t) in * (uint64_t) out != t.n_codes)
+        fail("quant_linear shape for " + t.name);
+    if (t.shape.size() != 2 || t.shape[0] != out || t.shape[1] != in)
+        fail("quant_linear tensor shape for " + t.name);
+    {
+        uint64_t groups = t.n_codes / 128;
+        uint64_t need = t.dual_packed
+                      ? dual_packed_resident_bytes(out, in)
+                      : t.kind == Kind::I8 ? groups * 132
+                      : groups * 68 + (t.kind == Kind::N9
+                                       ? (uint64_t) out * 2 : 0);
+        if (t.n_codes % 128 != 0 || t.resident_size() < need)
+            fail("quant_linear resident size for " + t.name);
+    }
+    if ((int64_t) x.size() != seq * in) fail("quant_linear input size");
+    if (bias && (int64_t) bias->size() != out) fail("quant_linear bias size");
+    if (y_stride < 0 || (y_out && y_stride > 0 && y_stride < out))
+        fail("quant_linear y_stride");
+    std::vector<float> y_storage;
+    float * yptr = y_out;
+    if (!yptr && !sink) {
+        y_storage.resize((size_t) seq * out);
+        yptr = y_storage.data();
+    }
+
+    if (in % 128 != 0) {
+        // Exact fp32 code decode on the fly (fixture widths).
+        for (int64_t s = 0; s < seq; s++)
+            for (int64_t o = 0; o < out; o++) {
+                double acc = bias ? (*bias)[(size_t) o] : 0.0;
+                uint64_t base = (uint64_t) o * (uint64_t) in;
+                const float * xr = &x[(size_t) s * in];
+                for (int64_t i = 0; i < in; i++) {
+                    float xv = xr[i];
+                    if (XF == ActXform::Relu2) {
+                        xv = std::max(xv, 0.0f); xv = xv * xv;
+                    } else if (XF == ActXform::ColMul) {
+                        xv = xv * col_mul[i];
+                    }
+                    acc += (double) weight_at(t, base + (uint64_t) i) * xv;
+                }
+                if (sink) sink->consider(0, o, (float) acc);
+                else yptr[(size_t) s * ystride + o] = (float) acc;
+            }
+        qs_record(t, seq, out, qs_t0);
+        return y_storage;
+    }
+
+    // int16 activations: per-32 absmax, dy and sum(q) hoisted once
+    // per call and shared by every row. Rounding is 256x finer
+    // than Q8_0, so logits stay at reference precision (fixture
+    // max_err reported in the test), unlike an 8-bit activation.
+    // 467 calls per decode token (loop2) re-quantize 1.56M
+    // activation values on the serial path, so the quantizer is
+    // vectorized (identical q values: round-to-nearest-even and
+    // clamp are exact in both forms) and its buffers are
+    // thread_local scratch instead of five allocations per call.
+    // Scratch is per calling thread and quant_linear never nests,
+    // so concurrent callers do not share it.
+    int64_t nchunk = in / 32;
+    thread_local QuantScratch owned_scratch;
+    if (!pre) {
+        uint64_t tq = now_ns();
+        quantize_scratch<XF>(x, seq, in, col_mul, owned_scratch,
+                             t.kind == Kind::N9);
+        g_qs_quantize_ns.fetch_add(now_ns() - tq,
+                                   std::memory_order_relaxed);
+    }
+    const QuantScratch & scratch = pre ? *pre : owned_scratch;
+    const std::vector<float> & dy = scratch.dy;
+    const std::vector<int32_t> & sumq = scratch.sumq;
+    const std::vector<double> & sumx = scratch.sumx;
+#ifdef TUCY_NEON_DOT
+    const std::vector<int8_t> & qa = scratch.qa;
+    const std::vector<int8_t> & qb = scratch.qb;
+#else
+    const std::vector<int16_t> & q = scratch.q;
 #endif
     // Prefill tile path (opt-in via set_prefill_tile, default
     // 0 = row-outer below). Greedy decomposition of seq into
@@ -2723,9 +2823,9 @@ static std::vector<float> quant_linear_xform(
                 1, std::memory_order_relaxed);
     }
     TileCtx tile_ctx;
-    tile_ctx.r = r;
+    tile_ctx.r = t.data();
     tile_ctx.beta_base = t.kind == Kind::N9
-        ? r + (t.n_codes / 128) * 68 : nullptr;
+        ? t.data() + (t.n_codes / 128) * 68 : nullptr;
     tile_ctx.dy = dy.data();
     tile_ctx.sumq = sumq.data();
     tile_ctx.sumx = sumx.data();
@@ -2744,7 +2844,7 @@ static std::vector<float> quant_linear_xform(
     tile_ctx.in = in;
     tile_ctx.out = out;
     tile_ctx.nchunk = nchunk;
-    tile_ctx.groups_per_row = groups_per_row;
+    tile_ctx.groups_per_row = in / 128;
     auto run_tile_range = [&](int64_t o_begin, int64_t o_end) {
         switch (t.kind) {
             case Kind::N9:
@@ -2772,6 +2872,10 @@ static std::vector<float> quant_linear_xform(
     // eats the byte saving (113,372,160 B/token loop2 on the
     // final file) is a phone A/B question; default stays off.
     auto run_dual_packed = [&](int64_t o_begin, int64_t o_end, int worker) {
+        const uint8_t * r = t.data();
+        const int64_t groups_per_row = in / 128;
+        auto gp2 = [&](const uint8_t * blk, int off, float & p0,
+                       float & p1) { read_gp2(blk, off, p0, p1); };
         const uint64_t rb = (uint64_t) ((in + 4) / 5);
         const uint64_t groups = t.n_codes / 128;
         const uint8_t * gpd = r + 2 * (uint64_t) out * rb;
@@ -2899,21 +3003,14 @@ static std::vector<float> quant_linear_xform(
             return;
         }
         if (tile_cap > 0) { run_tile_range(o_begin, o_end); return; }
-#if defined(TUCY_NEON_DOT) || defined(__AVX2__)
-        if (seq == 1) { run_decode1(o_begin, o_end, worker); return; }
-#ifdef TUCY_NEON_DOT
-        if (seq <= 8) { run_small(o_begin, o_end); return; }
-#endif
-#endif
         // Prefill default (tile cap 0) keeps the row-outer
-        // decode-once form: earlier tiled kernels were measured
-        // slower or level on x86 (real shapes, seq 4..32, load
-        // ~13) and phone tile speed is UNMEASURED, so the tile
-        // above is opt-in for a phone A/B only. The prefill
-        // bottleneck is the serial graph stages around the
-        // matmul, parallelized in run_layer/forward, plus the
-        // activation quantization above.
-        run_rows(o_begin, o_end, worker);
+        // decode-once form in quant_kernel_range: earlier tiled
+        // kernels were measured slower or level on x86 (real
+        // shapes, seq 4..32, load ~13) and phone tile speed is
+        // UNMEASURED, so the tile above is opt-in for a phone
+        // A/B only.
+        quant_kernel_range(t, scratch, out, bias, yptr, ystride,
+                           o_begin, o_end, worker, sink);
     };
     WorkPhase phase = seq == 1 ? WorkPhase::Decode
                                : WorkPhase::Prefill;
@@ -3068,6 +3165,308 @@ static std::vector<float> quant_linear_xform(
     qs_record(t, seq, out, qs_t0);
     return y_storage;
 }
+static ProfileStage quant_stage_for(const Tensor & t) {
+    if (t.kind == Kind::I8) return ProfileStage::QuantRestI8;
+    if (t.scheme == "rest_int4") return ProfileStage::QuantRestI4;
+    return ProfileStage::QuantBody;
+}
+static void note_quant_call(const Tensor & t, ProfileStage qstage) {
+    if (g_active_profile) {
+        g_active_profile->quant_calls++;
+        // lm_head bytes stay attributed to the lm_head stage
+        // (its scope wraps this call in forward); the time here
+        // is quant_body exclusive under it.
+        profile_add_bytes(t.name == "lm_head.weight"
+                              ? ProfileStage::LmHead : qstage,
+                          t.resident_bytes);
+    }
+}
+static void validate_quant_tensor(const Tensor & t, int64_t in,
+                                  int64_t out) {
+    if (t.kind != Kind::N9 && t.kind != Kind::I4 && t.kind != Kind::I8)
+        fail("quant_linear on non-quantized tensor " + t.name);
+    if (t.resident_empty()) fail("quant_linear on dropped tensor " + t.name);
+    if (in <= 0 || out <= 0) fail("quant_linear dims");
+    if ((uint64_t) in * (uint64_t) out != t.n_codes)
+        fail("quant_linear shape for " + t.name);
+    if (t.shape.size() != 2 || t.shape[0] != out || t.shape[1] != in)
+        fail("quant_linear tensor shape for " + t.name);
+    uint64_t groups = t.n_codes / 128;
+    // Batched/q paths run the nibble kernel; packed dual must
+    // go through quant_linear_xform (run_dual_packed) instead.
+    if (t.dual_packed)
+        fail("quant_linear packed dual needs xform path " + t.name);
+    uint64_t need = t.kind == Kind::I8 ? groups * 132
+                  : groups * 68 + (t.kind == Kind::N9
+                                   ? (uint64_t) out * 2 : 0);
+    if (t.n_codes % 128 != 0 || t.resident_size() < need)
+        fail("quant_linear resident size for " + t.name);
+}
+
+// Weighted chunk pulling over [0, total) rows: chunk rows scale
+// with worker weight (big core larger chunks, little core
+// smaller), faster workers pull more chunks. run_span(begin,
+// end) computes those rows; per-row math is unchanged.
+template <typename Span>
+static void dispatch_rows(int64_t total, int64_t base, Span && run_span) {
+    WorkPhase phase = g_work_phase;
+    WorkScheme scheme = g_work_scheme;
+    int workers = (int) std::min<int64_t>(
+        worker_count(phase, scheme), total);
+    if (workers <= 1 || total < 64) {
+        if (g_active_profile)
+            g_active_profile->worker_rows[0] += (uint64_t) total;
+        run_span(0, total);
+        return;
+    }
+    std::exception_ptr errors[16];
+    std::atomic<int64_t> next{0};
+    Profile * prof = g_active_profile;
+    run_parallel(workers, [&, prof](int w) {
+        int64_t chunk = std::max<int64_t>(
+            1, (int64_t) std::llround((double) base
+                                      * worker_weight(phase, scheme,
+                                                      w)));
+        uint64_t busy0 = prof ? profile_ticks() : 0;
+        int64_t rows_done = 0;
+        try {
+            for (;;) {
+                int64_t begin = next.fetch_add(
+                    chunk, std::memory_order_relaxed);
+                if (begin >= total) break;
+                int64_t end = std::min(total, begin + chunk);
+                run_span(begin, end);
+                rows_done += end - begin;
+            }
+        } catch (...) { errors[w] = std::current_exception(); }
+        if (prof && w < 16) {
+            prof->worker_rows[(size_t) w] += (uint64_t) rows_done;
+            prof->worker_busy_ns[(size_t) w]
+                += ticks_to_ns(profile_ticks() - busy0);
+        }
+    });
+    for (int w = 0; w < workers; w++)
+        if (errors[w]) std::rethrow_exception(errors[w]);
+}
+
+void quantize_input(QuantInput & qi, const std::vector<float> & x,
+                    int64_t seq, int64_t in, bool need_sumx) {
+    quantize_input_into<ActXform::None>(qi, x, seq, in, nullptr,
+                                        need_sumx);
+}
+
+static void validate_quant_input(const QuantInput & qi) {
+    if (qi.seq <= 0 || qi.in <= 0 || qi.in % 128 != 0)
+        fail("quant input dims");
+    size_t chunks = (size_t) qi.seq * (qi.in / 32);
+    if (qi.dy.size() < chunks || qi.sumq.size() < chunks
+            || qi.sumq_d.size() < chunks
+            || qi.sumx.size() < (size_t) qi.seq)
+        fail("quant input buffers");
+#ifdef TUCY_NEON_DOT
+    if (qi.qa.size() < (size_t) qi.seq * qi.in
+            || qi.qb.size() < (size_t) qi.seq * qi.in)
+        fail("quant input buffers");
+#else
+    if (qi.q.size() < (size_t) qi.seq * qi.in)
+        fail("quant input buffers");
+#endif
+}
+
+void quant_linear_q(const Tensor & t, const QuantInput & qi, int64_t out,
+                    const std::vector<float> * bias,
+                    std::vector<float> & y) {
+    validate_quant_input(qi);
+    ProfileStage qstage = quant_stage_for(t);
+    ProfileScope qscope(qstage);
+    WorkSelection selection(
+        qi.seq == 1 ? WorkPhase::Decode : WorkPhase::Prefill,
+        t.kind == Kind::N9 ? WorkScheme::N9
+        : t.kind == Kind::I4 ? WorkScheme::I4
+                             : WorkScheme::I8);
+    note_quant_call(t, qstage);
+    validate_quant_tensor(t, qi.in, out);
+    if (bias && (int64_t) bias->size() != out)
+        fail("quant_linear bias size");
+    y.resize((size_t) qi.seq * out);
+    bool adapter_down =
+        t.name.find("loop_conditioning.down_proj") != std::string::npos;
+    int workers = (int) std::min<int64_t>(
+        worker_count(g_work_phase, g_work_scheme), out);
+    int64_t base = adapter_down
+        ? 16
+        : std::max<int64_t>(4, (out / (std::max(1, workers) * 16) + 3)
+                                   / 4 * 4);
+    dispatch_rows(out, base, [&](int64_t begin, int64_t end) {
+        quant_kernel_range(t, qi, out, bias, y.data(), out,
+                           begin, end);
+    });
+}
+
+// Several matrices sharing one quantized input in a single
+// dispatch: GDP v/k/q/a/b/z and attention q/k/v were six and
+// three separate dispatches (plus six quantizations of the
+// same h) per layer visit. Row space is the concatenation of
+// the jobs; each worker walks the jobs its chunk intersects.
+// Per-row arithmetic is unchanged.
+void quant_linear_multi(const std::vector<QuantJob> & jobs,
+                        const QuantInput & qi) {
+    validate_quant_input(qi);
+    if (jobs.empty()) return;
+    ProfileScope qscope(ProfileStage::QuantBody);
+    // Mixed schemes share one dispatch: Generic profile.
+    WorkSelection selection(
+        qi.seq == 1 ? WorkPhase::Decode : WorkPhase::Prefill,
+        WorkScheme::Generic);
+    int64_t total = 0;
+    for (auto & j : jobs) {
+        note_quant_call(*j.t, quant_stage_for(*j.t));
+        validate_quant_tensor(*j.t, qi.in, j.out);
+        if (j.bias && (int64_t) j.bias->size() != j.out)
+            fail("quant_linear bias size");
+        j.y->resize((size_t) qi.seq * j.out);
+        total += j.out;
+    }
+    auto run_span = [&](int64_t begin, int64_t end) {
+        int64_t base = 0;
+        for (auto & j : jobs) {
+            int64_t lo = std::max(begin, base);
+            int64_t hi = std::min(end, base + j.out);
+            if (lo < hi)
+                quant_kernel_range(*j.t, qi, j.out, j.bias,
+                                   j.y->data(), j.out,
+                                   lo - base, hi - base);
+            base += j.out;
+            if (base >= end) break;
+        }
+    };
+    int workers = (int) std::min<int64_t>(
+        worker_count(g_work_phase, g_work_scheme), total);
+    int64_t base = std::max<int64_t>(
+        4, (total / (std::max(1, workers) * 16) + 3) / 4 * 4);
+    dispatch_rows(total, base, run_span);
+}
+
+template <ActXform XF>
+static void quant_linear_xform_into(
+                                const Tensor & t,
+                                const std::vector<float> & x, int64_t seq,
+                                int64_t in, int64_t out,
+                                const std::vector<float> * bias,
+                                const float * col_mul,
+                                std::vector<float> & y) {
+    // Prefill tile A/B (opt-in): route through the tile kernel
+    // in quant_linear_xform, which profiles and records itself.
+    if ((seq >= 2 && prefill_tile() > 0 && in % 128 == 0)
+            || t.dual_packed) {
+        if (&x == &y) fail("quant_linear_into x/y alias");
+        if (in <= 0 || out <= 0) fail("quant_linear dims");
+        if ((int64_t) x.size() != seq * in)
+            fail("quant_linear input size");
+        y.resize((size_t) seq * out);
+        quant_linear_xform<XF>(t, x, seq, in, out, bias, col_mul,
+                               nullptr, y.data(), out);
+        return;
+    }
+    // Profile stage by scheme/name: body int4/dual, rest I8
+    // (adapter included), rest I4 (a/b proj), lm_head separate.
+    ProfileStage qstage = ProfileStage::QuantBody;
+    if (t.kind == Kind::I8) qstage = ProfileStage::QuantRestI8;
+    else if (t.scheme == "rest_int4") qstage = ProfileStage::QuantRestI4;
+    ProfileScope qscope(qstage);
+    WorkSelection selection(
+        seq == 1 ? WorkPhase::Decode : WorkPhase::Prefill,
+        t.kind == Kind::N9 ? WorkScheme::N9
+        : t.kind == Kind::I4 ? WorkScheme::I4
+                             : WorkScheme::I8);
+    if (&x == &y) fail("quant_linear_into x/y alias");
+    if (g_active_profile) {
+        g_active_profile->quant_calls++;
+        // lm_head bytes stay attributed to the lm_head stage
+        // (its scope wraps this call in forward); the time here
+        // is quant_body exclusive under it.
+        profile_add_bytes(t.name == "lm_head.weight"
+                              ? ProfileStage::LmHead : qstage,
+                          t.resident_bytes);
+    }
+    if constexpr (XF == ActXform::ColMul) if (!col_mul)
+        fail("quant_linear ColMul without multipliers");
+    if (t.kind != Kind::N9 && t.kind != Kind::I4 && t.kind != Kind::I8)
+        fail("quant_linear on non-quantized tensor " + t.name);
+    if (t.resident_empty()) fail("quant_linear on dropped tensor " + t.name);
+    if (in <= 0 || out <= 0 || seq <= 0) fail("quant_linear dims");
+    if ((uint64_t) in * (uint64_t) out != t.n_codes)
+        fail("quant_linear shape for " + t.name);
+    if (t.shape.size() != 2 || t.shape[0] != out || t.shape[1] != in)
+        fail("quant_linear tensor shape for " + t.name);
+    {
+        uint64_t groups = t.n_codes / 128;
+        uint64_t need = t.dual_packed
+                      ? dual_packed_resident_bytes(out, in)
+                      : t.kind == Kind::I8 ? groups * 132
+                      : groups * 68 + (t.kind == Kind::N9
+                                       ? (uint64_t) out * 2 : 0);
+        if (t.n_codes % 128 != 0 || t.resident_size() < need)
+            fail("quant_linear resident size for " + t.name);
+    }
+    if ((int64_t) x.size() != seq * in) fail("quant_linear input size");
+    if (bias && (int64_t) bias->size() != out) fail("quant_linear bias size");
+    y.resize((size_t) seq * out);
+
+    if (in % 128 != 0) {
+        // Exact fp32 code decode on the fly (fixture widths).
+        for (int64_t s = 0; s < seq; s++)
+            for (int64_t o = 0; o < out; o++) {
+                double acc = bias ? (*bias)[(size_t) o] : 0.0;
+                uint64_t base = (uint64_t) o * (uint64_t) in;
+                const float * xr = &x[(size_t) s * in];
+                for (int64_t i = 0; i < in; i++) {
+                    float xv = xr[i];
+                    if (XF == ActXform::Relu2) {
+                        xv = std::max(xv, 0.0f); xv = xv * xv;
+                    } else if (XF == ActXform::ColMul) {
+                        xv = xv * col_mul[i];
+                    }
+                    acc += (double) weight_at(t, base + (uint64_t) i) * xv;
+                }
+                y[(size_t) s * out + o] = (float) acc;
+            }
+        return;
+    }
+
+    // int16 activations: per-32 absmax, dy and sum(q) hoisted once
+    // per call and shared by every row. Rounding is 256x finer
+    // than Q8_0, so logits stay at reference precision (fixture
+    // max_err reported in the test), unlike an 8-bit activation.
+    // 467 calls per decode token (loop2) re-quantize 1.56M
+    // activation values on the serial path, so the quantizer is
+    // vectorized (identical q values: round-to-nearest-even and
+    // clamp are exact in both forms) and its buffers are
+    // thread_local scratch instead of five allocations per call.
+    // Scratch is per calling thread and quant_linear never nests,
+    // so concurrent callers do not share it.
+    thread_local QuantInput scratch;
+    quantize_input_into<XF>(scratch, x, seq, in, col_mul,
+                            t.kind == Kind::N9);
+    // Pointer, not the thread_local name: a lambda capturing the
+    // thread_local scratch by reference resolves it in the
+    // executing worker thread under GCC (empty there), silently
+    // skipping worker rows. The pointer pins the caller's
+    // instance.
+    QuantInput * scratch_ptr = &scratch;
+    bool adapter_down =
+        t.name.find("loop_conditioning.down_proj") != std::string::npos;
+    int workers = (int) std::min<int64_t>(
+        worker_count(g_work_phase, g_work_scheme), out);
+    int64_t base = adapter_down
+        ? 16
+        : std::max<int64_t>(4, (out / (std::max(1, workers) * 16) + 3)
+                                   / 4 * 4);
+    dispatch_rows(out, base, [&](int64_t begin, int64_t end) {
+        quant_kernel_range(t, *scratch_ptr, out, bias, y.data(),
+                           out, begin, end);
+    });
+}
 
 void quant_linear_group(const std::vector<QuantGroupSpec> & specs,
                         const std::vector<float> & x, int64_t seq,
@@ -3103,23 +3502,7 @@ void quant_linear_group(const std::vector<QuantGroupSpec> & specs,
         outs[i] = quant_linear_xform<ActXform::None>(
             *specs[i].t, x, seq, in, specs[i].out, specs[i].bias,
             nullptr, &scratch, specs[i].y_out, specs[i].y_stride);
-
 }
-
-template <ActXform XF>
-static void quant_linear_xform_into(
-                                const Tensor & t,
-                                const std::vector<float> & x, int64_t seq,
-                                int64_t in, int64_t out,
-                                const std::vector<float> * bias,
-                                const float * col_mul,
-                                std::vector<float> & y) {
-    if (&x == &y) fail("quant_linear_into x/y alias");
-    y.resize((size_t) seq * out);
-    quant_linear_xform<XF>(t, x, seq, in, out, bias, col_mul,
-                           nullptr, y.data(), out);
-}
-
 
 void quant_linear_into(const Tensor & t,
                        const std::vector<float> & x, int64_t seq,
@@ -3531,96 +3914,92 @@ std::vector<float> Graph::lin(const std::string & wname,
 }
 
 
-void Graph::lin_group(const std::vector<std::string> & wnames,
-                      const std::vector<int64_t> & outs_dim,
-                      const std::vector<float> & x, int64_t seq,
-                      int64_t in,
-                      std::vector<std::vector<float>> & outs,
-                      const std::vector<float *> & y_outs,
-                      const std::vector<int64_t> & y_strides) const {
-    if (wnames.size() != outs_dim.size())
-        fail("lin_group size mismatch");
-    outs.assign(wnames.size(), {});
-    bool groupable = fast_ && in % 128 == 0;
-    std::vector<const Tensor *> tensors;
-    for (auto & name : wnames) {
-        auto it = by_name_.find(name);
-        if (it == by_name_.end()) fail("missing tensor " + name);
-        tensors.push_back(it->second);
-        if (it->second->kind != Kind::N9
-                && it->second->kind != Kind::I4
-                && it->second->kind != Kind::I8)
-            groupable = false;
-    }
-    if (groupable) {
-        std::vector<QuantGroupSpec> specs(wnames.size());
-        for (size_t i = 0; i < wnames.size(); i++) {
-            specs[i].t = tensors[i];
-            specs[i].out = outs_dim[i];
-            specs[i].y_out = i < y_outs.size() ? y_outs[i] : nullptr;
-            specs[i].y_stride =
-                i < y_strides.size() ? y_strides[i] : 0;
-        }
-        quant_linear_group(specs, x, seq, in, outs);
-        return;
-    }
-    for (size_t i = 0; i < wnames.size(); i++) {
-        std::vector<float> y = lin(wnames[i], x, seq, in, outs_dim[i]);
-        float * dst = i < y_outs.size() ? y_outs[i] : nullptr;
-        if (dst) {
-            int64_t stride = i < y_strides.size() && y_strides[i] > 0
-                                 ? y_strides[i] : outs_dim[i];
-            for (int64_t s2 = 0; s2 < seq; s2++)
-                std::memcpy(dst + (size_t) s2 * stride,
-                            &y[(size_t) s2 * outs_dim[i]],
-                            sizeof(float) * (size_t) outs_dim[i]);
-        } else {
-            outs[i] = std::move(y);
-        }
-    }
-}
-
-// Shared-quantize group into caller buffers with reused scratch:
-// no string/vector allocation on the hot path (lin_group's
-// initializer-list form allocates per call). Falls back to
-// per-tensor lin_into on the reference path.
 void Graph::lin_group_into(const std::string & pre,
                            const char * const * suffixes,
                            const int64_t * outs_dim, int n,
                            const std::vector<float> & x, int64_t seq,
                            int64_t in, float * const * y_outs,
                            const int64_t * y_strides) const {
+    if (n <= 0) fail("lin_group_into empty");
     bool groupable = fast_ && in % 128 == 0;
-    ws_.group_specs.resize((size_t) n);
+    ws_.group_tensors.resize((size_t) n);
     for (int i = 0; i < n; i++) {
         auto it = by_name_.find(tmp_name(pre, suffixes[i]));
         if (it == by_name_.end())
-            fail("missing tensor " + pre + suffixes[i]);
-        ws_.group_specs[(size_t) i].t = it->second;
-        ws_.group_specs[(size_t) i].out = outs_dim[i];
-        ws_.group_specs[(size_t) i].bias = nullptr;
-        ws_.group_specs[(size_t) i].y_out = y_outs[i];
-        ws_.group_specs[(size_t) i].y_stride = y_strides[i];
-        if (it->second->kind != Kind::N9
+            fail(std::string("missing tensor ") + pre + suffixes[i]);
+        ws_.group_tensors[(size_t) i] = it->second;
+        if ((it->second->kind != Kind::N9
                 && it->second->kind != Kind::I4
                 && it->second->kind != Kind::I8)
+                || it->second->dual_packed)
             groupable = false;
     }
     if (groupable) {
+        ws_.group_specs.resize((size_t) n);
+        for (int i = 0; i < n; i++) {
+            QuantGroupSpec & spec = ws_.group_specs[(size_t) i];
+            spec.t = ws_.group_tensors[(size_t) i];
+            spec.out = outs_dim[i];
+            spec.bias = nullptr;
+            spec.y_out = y_outs[i];
+            spec.y_stride = y_strides ? y_strides[i] : 0;
+        }
         quant_linear_group(ws_.group_specs, x, seq, in,
                            ws_.group_outs);
         return;
     }
     for (int i = 0; i < n; i++) {
-        std::vector<float> & y = ws_.group_tmp;
-        lin_into(tmp_name(pre, suffixes[i]), x, seq, in, outs_dim[i],
-                 nullptr, ActXform::None, nullptr, y);
-        int64_t stride = y_strides[i] > 0 ? y_strides[i] : outs_dim[i];
+        lin_into(tmp_name(pre, suffixes[i]), x, seq, in,
+                 outs_dim[i], nullptr, ActXform::None, nullptr,
+                 ws_.group_tmp);
+        int64_t stride = y_strides && y_strides[i] > 0
+                             ? y_strides[i] : outs_dim[i];
         for (int64_t s2 = 0; s2 < seq; s2++)
             std::memcpy(y_outs[i] + (size_t) s2 * stride,
-                        &y[(size_t) s2 * outs_dim[i]],
+                        &ws_.group_tmp[(size_t) s2 * outs_dim[i]],
                         sizeof(float) * (size_t) outs_dim[i]);
     }
+}
+
+void Graph::lin_batch(const std::string & pre,
+                      const char * const * suffixes,
+                      const int64_t * outs,
+                      std::vector<float> * const * ys, int n,
+                      const std::vector<float> & x, int64_t seq,
+                      int64_t in) const {
+    // Reused scratch: no heap allocation after warmup (the
+    // hot-path gate), and tensor names are looked up one at a
+    // time through tmp_name instead of copied strings.
+    thread_local std::vector<const Tensor *> tensors;
+    thread_local std::vector<QuantJob> jobs;
+    thread_local QuantInput qi;
+    tensors.clear();
+    for (int i = 0; i < n; i++) {
+        auto it = by_name_.find(tmp_name(pre, suffixes[i]));
+        if (it == by_name_.end())
+            fail("missing tensor " + pre + suffixes[i]);
+        tensors.push_back(it->second);
+    }
+    // lin_into falls back to dequantized linear_into for
+    // non-quantized kinds; keep that behaviour here.
+    for (auto * t : tensors)
+        if ((t->kind != Kind::N9 && t->kind != Kind::I4
+             && t->kind != Kind::I8) || t->resident_empty()
+                || t->dual_packed) {
+            for (int i = 0; i < n; i++)
+                lin_into(tmp_name(pre, suffixes[i]), x, seq, in,
+                         outs[i], nullptr, ActXform::None, nullptr,
+                         *ys[i]);
+            return;
+        }
+    bool need_sumx = false;
+    for (auto * t : tensors)
+        need_sumx = need_sumx || t->kind == Kind::N9;
+    quantize_input(qi, x, seq, in, need_sumx);
+    jobs.clear();
+    for (int i = 0; i < n; i++)
+        jobs.push_back({tensors[(size_t) i], outs[i], nullptr, ys[i]});
+    quant_linear_multi(jobs, qi);
 }
 
 Cache Graph::make_cache(int64_t loops) const {
@@ -4115,6 +4494,7 @@ uint64_t Graph::repack_execution_order(Model & model) {
     return total;
 }
 
+
 void Graph::set_profile_enabled(bool on) {
     if (on) calibrate_profile_clock();
     profile_.enabled = on;
@@ -4275,23 +4655,41 @@ void Graph::run_layer(int64_t layer,
     } else if (type == "full_attention") {
         int64_t qh = cfg_.attn_heads, kvh = cfg_.kv_heads, hd = cfg_.head_dim;
         // q/k/v share h: one activation quantization for three
-        // linears, written into reused workspace (no hot alloc).
+        // linears instead of three, writing into the reused
+        // workspace buffers (no hot-path allocation).
         ProfileScope qkv_scope(ProfileStage::AttentionQkv);
         std::vector<float> & q = ws_.q;
         std::vector<float> & k = ws_.k;
         std::vector<float> & v = ws_.v;
-        q.resize((size_t) seq * qh * hd);
-        k.resize((size_t) seq * kvh * hd);
-        v.resize((size_t) seq * kvh * hd);
-        {
-            const char * suffixes[3] = {"mixer.q_proj.weight",
-                                        "mixer.k_proj.weight",
-                                        "mixer.v_proj.weight"};
-            const int64_t dims[3] = {qh * hd, kvh * hd, kvh * hd};
+        if (seq >= 2 && prefill_tile() > 0 && fast_
+                && H % 128 == 0) {
+            // Prefill tile A/B path: grouped linears through the
+            // tile kernel, same workspace buffers.
+            q.resize((size_t) seq * qh * hd);
+            k.resize((size_t) seq * kvh * hd);
+            v.resize((size_t) seq * kvh * hd);
+            static const char * const suffixes[3] = {
+                "mixer.q_proj.weight", "mixer.k_proj.weight",
+                "mixer.v_proj.weight"};
+            const int64_t outs_dim[3] = {qh * hd, kvh * hd,
+                                         kvh * hd};
             float * y_outs[3] = {q.data(), k.data(), v.data()};
-            const int64_t strides[3] = {qh * hd, kvh * hd, kvh * hd};
-            lin_group_into(pre, suffixes, dims, 3, h, seq, H,
-                           y_outs, strides);
+            lin_group_into(pre, suffixes, outs_dim, 3, h, seq, H,
+                           y_outs, nullptr);
+        } else if (fast_ && H % 128 == 0) {
+            static const char * const suffixes[3] = {
+                "mixer.q_proj.weight", "mixer.k_proj.weight",
+                "mixer.v_proj.weight"};
+            const int64_t outs[3] = {qh * hd, kvh * hd, kvh * hd};
+            std::vector<float> * ys[3] = {&q, &k, &v};
+            lin_batch(pre, suffixes, outs, ys, 3, h, seq, H);
+        } else {
+            lin_into(tmp_name(pre, "mixer.q_proj.weight"), h, seq, H,
+                     qh * hd, nullptr, ActXform::None, nullptr, q);
+            lin_into(tmp_name(pre, "mixer.k_proj.weight"), h, seq, H,
+                     kvh * hd, nullptr, ActXform::None, nullptr, k);
+            lin_into(tmp_name(pre, "mixer.v_proj.weight"), h, seq, H,
+                     kvh * hd, nullptr, ActXform::None, nullptr, v);
         }
         qkv_scope.reset();
         auto & kv = cache.attn[std::make_pair(layer, loop_idx)];
@@ -4342,11 +4740,8 @@ void Graph::run_layer(int64_t layer,
         // npos = past + s + 1, GQA kv_head mapping and the
         // dequant-once K/V above are unchanged; only the
         // softmax accumulation order differs, at float
-        // rounding level. The worker index w is unused: the
-        // 64-wide score block is a stack array, so the hot path
-        // still allocates nothing.
-        auto attn_heads = [&](int w, int64_t h0, int64_t h1) {
-            (void) w;
+        // rounding level.
+        auto attn_heads = [&](int, int64_t h0, int64_t h1) {
             thread_local std::vector<float> kvec, vvec;
             kvec.resize((size_t) hd);
             vvec.resize((size_t) hd);
@@ -4544,35 +4939,64 @@ void Graph::run_layer(int64_t layer,
         int64_t conv_dim = cfg_.gdp_conv_dim(), keep = cfg_.conv_kernel - 1;
         // v/k/q/a/b/z all read h: one activation quantization
         // for six linears. v/k/q write straight into the mixed
-        // [seq][conv_dim] = [v | k | q] layout in reused
-        // workspace, so temporaries and copies are gone.
+        // [seq][conv_dim] = [v | k | q] layout, so the three
+        // temporaries and their copies into mixed are gone;
+        // a/b/z write into the reused workspace buffers.
         ProfileScope proj_scope(ProfileStage::GdpProj);
-        std::vector<float> & mixed = ws_.mixed;
-        mixed.resize((size_t) seq * conv_dim);
+        std::vector<float> & v_proj = ws_.v_proj;
+        std::vector<float> & k_proj = ws_.k_proj;
+        std::vector<float> & q_proj = ws_.q_proj;
         std::vector<float> & a_proj = ws_.a_proj;
         std::vector<float> & b_proj = ws_.b_proj;
         std::vector<float> & z = ws_.z;
-        a_proj.resize((size_t) seq * hv);
-        b_proj.resize((size_t) seq * m * hv);
-        z.resize((size_t) seq * vd);
-        {
-            const char * suffixes[6] = {"mixer.v_proj.weight",
-                                        "mixer.k_proj.weight",
-                                        "mixer.q_proj.weight",
-                                        "mixer.a_proj.weight",
-                                        "mixer.b_proj.weight",
-                                        "mixer.z_proj.weight"};
-            const int64_t dims[6] = {m * vd, m * kd, kd, hv,
+        if (seq >= 2 && prefill_tile() > 0 && fast_
+                && H % 128 == 0) {
+            // Prefill tile A/B path: grouped linears through the
+            // tile kernel into the same segment buffers the conv
+            // reads below.
+            v_proj.resize((size_t) seq * m * vd);
+            k_proj.resize((size_t) seq * m * kd);
+            q_proj.resize((size_t) seq * kd);
+            a_proj.resize((size_t) seq * hv);
+            b_proj.resize((size_t) seq * m * hv);
+            z.resize((size_t) seq * vd);
+            static const char * const suffixes[6] = {
+                "mixer.v_proj.weight", "mixer.k_proj.weight",
+                "mixer.q_proj.weight", "mixer.a_proj.weight",
+                "mixer.b_proj.weight", "mixer.z_proj.weight"};
+            const int64_t outs_dim[6] = {m * vd, m * kd, kd, hv,
+                                         m * hv, vd};
+            float * y_outs[6] = {v_proj.data(), k_proj.data(),
+                                 q_proj.data(), a_proj.data(),
+                                 b_proj.data(), z.data()};
+            lin_group_into(pre, suffixes, outs_dim, 6, h, seq, H,
+                           y_outs, nullptr);
+        } else if (fast_ && H % 128 == 0) {
+            // Six projections of same h: one quantization, one
+            // dispatch (was six of each per GDP visit). a/b/z
+            // computed early; same values, consumed later.
+            static const char * const suffixes[6] = {
+                "mixer.v_proj.weight", "mixer.k_proj.weight",
+                "mixer.q_proj.weight", "mixer.a_proj.weight",
+                "mixer.b_proj.weight", "mixer.z_proj.weight"};
+            const int64_t outs[6] = {m * vd, m * kd, kd, hv,
                                      m * hv, vd};
-            float * y_outs[6] = {mixed.data(),
-                                 mixed.data() + m * vd,
-                                 mixed.data() + m * vd + m * kd,
-                                 a_proj.data(), b_proj.data(),
-                                 z.data()};
-            const int64_t strides[6] = {conv_dim, conv_dim, conv_dim,
-                                        hv, m * hv, vd};
-            lin_group_into(pre, suffixes, dims, 6, h, seq, H,
-                           y_outs, strides);
+            std::vector<float> * ys[6] = {&v_proj, &k_proj, &q_proj,
+                                          &a_proj, &b_proj, &z};
+            lin_batch(pre, suffixes, outs, ys, 6, h, seq, H);
+        } else {
+            lin_into(tmp_name(pre, "mixer.v_proj.weight"), h, seq, H,
+                     m * vd, nullptr, ActXform::None, nullptr, v_proj);
+            lin_into(tmp_name(pre, "mixer.k_proj.weight"), h, seq, H,
+                     m * kd, nullptr, ActXform::None, nullptr, k_proj);
+            lin_into(tmp_name(pre, "mixer.q_proj.weight"), h, seq, H,
+                     kd, nullptr, ActXform::None, nullptr, q_proj);
+            lin_into(tmp_name(pre, "mixer.a_proj.weight"), h, seq, H,
+                     hv, nullptr, ActXform::None, nullptr, a_proj);
+            lin_into(tmp_name(pre, "mixer.b_proj.weight"), h, seq, H,
+                     m * hv, nullptr, ActXform::None, nullptr, b_proj);
+            lin_into(tmp_name(pre, "mixer.z_proj.weight"), h, seq, H,
+                     vd, nullptr, ActXform::None, nullptr, z);
         }
         proj_scope.reset();
         ProfileScope conv_scope(ProfileStage::GdpConv);
@@ -4595,9 +5019,16 @@ void Graph::run_layer(int64_t layer,
             cw_it = conv_wt_.emplace(pre, std::move(wt)).first;
         }
         const std::vector<float> & conv_wt = cw_it->second;
-        // Conv reads st.conv and mixed directly; the old
-        // conv_in materialization copied both (352 KiB per GDP
-        // visit at seq=1) before reading them back.
+        // Conv reads [v | k | q] segments straight from the
+        // projection outputs and conv state rows; the old form
+        // copied mixed + conv_in on the serial path of every
+        // GDP visit. Tap order and per-element arithmetic are
+        // unchanged.
+        struct Seg { const float * base; int64_t rows_out; int64_t off; };
+        const Seg segs[3] = {
+            {v_proj.data(), m * vd, 0},
+            {k_proj.data(), m * kd, m * vd},
+            {q_proj.data(), kd, m * vd + m * kd}};
         std::vector<float> & conv = ws_.conv;
         conv.assign((size_t) seq * conv_dim, 0.0f);
         parallel_ranges(seq, 4, [&](int64_t s0, int64_t s1) {
@@ -4605,31 +5036,49 @@ void Graph::run_layer(int64_t layer,
                 float * dst = &conv[(size_t) s * conv_dim];
                 for (int64_t j = 0; j < cfg_.conv_kernel; j++) {
                     const float * wrow = &conv_wt[(size_t) j * conv_dim];
-                    int64_t pos = s + j;
-                    const float * src = pos < keep
-                        ? &st.conv[(size_t) pos * conv_dim]
-                        : &mixed[(size_t) (pos - keep) * conv_dim];
-                    for (int64_t c = 0; c < conv_dim; c++)
-                        dst[c] += wrow[c] * src[c];
+                    int64_t row = s + j;
+                    if (row < keep) {
+                        const float * src =
+                            &st.conv[(size_t) row * conv_dim];
+                        for (int64_t c = 0; c < conv_dim; c++)
+                            dst[c] += wrow[c] * src[c];
+                    } else {
+                        int64_t ms = row - keep;
+                        for (auto & sg : segs) {
+                            const float * src =
+                                sg.base + (size_t) ms * sg.rows_out;
+                            const float * wseg = wrow + sg.off;
+                            float * dseg = dst + sg.off;
+                            for (int64_t c = 0; c < sg.rows_out; c++)
+                                dseg[c] += wseg[c] * src[c];
+                        }
+                    }
                 }
                 silu_inplace(dst, conv_dim);
             }
         });
-        if (seq >= keep) {
-            std::memcpy(st.conv.data(),
-                        mixed.data() + (size_t) (seq - keep) * conv_dim,
-                        sizeof(float) * (size_t) keep * conv_dim);
-        } else {
-            std::memmove(st.conv.data(),
-                         st.conv.data() + (size_t) seq * conv_dim,
-                         sizeof(float) * (size_t) (keep - seq) * conv_dim);
-            std::memcpy(st.conv.data()
-                            + (size_t) (keep - seq) * conv_dim,
-                        mixed.data(),
-                        sizeof(float) * (size_t) seq * conv_dim);
+        {
+            std::vector<float> & old_state = ws_.conv_in;
+            old_state.assign(st.conv.data(),
+                             st.conv.data() + st.conv.size());
+            for (int64_t rrow = 0; rrow < keep; rrow++) {
+                int64_t row = seq + rrow;
+                float * dst = &st.conv[(size_t) rrow * conv_dim];
+                if (row < keep) {
+                    std::memcpy(dst,
+                                &old_state[(size_t) row * conv_dim],
+                                sizeof(float) * conv_dim);
+                } else {
+                    int64_t ms = row - keep;
+                    for (auto & sg : segs)
+                        std::memcpy(dst + sg.off,
+                                    sg.base + (size_t) ms * sg.rows_out,
+                                    sizeof(float) * sg.rows_out);
+                }
+            }
         }
-
         conv_scope.reset();
+        ProfileScope proj2_scope(ProfileStage::GdpProj);
         sigmoid_inplace(b_proj.data(), (int64_t) b_proj.size());
         auto ea_it = exp_alog_.find(pre);
         if (ea_it == exp_alog_.end()) {
@@ -4642,6 +5091,7 @@ void Graph::run_layer(int64_t layer,
         }
         const std::vector<float> & exp_a_log = ea_it->second;
         const auto & dt_bias = w(tmp_name(pre, "mixer.dt_bias"));
+        proj2_scope.reset();
         ProfileScope state_scope(ProfileStage::GdpState);
         int64_t repeat = hv / hk;
         std::vector<float> & out = ws_.out;
@@ -4655,6 +5105,13 @@ void Graph::run_layer(int64_t layer,
             thread_local std::vector<float> kn, qn;
             kn.resize((size_t) m * hk * dk);
             qn.resize((size_t) hk * dk);
+            // Pinned pointers for the head lambda below: a
+            // lambda capturing the thread_local name by
+            // reference re-resolves it in the executing worker
+            // thread under GCC (empty there), an out-of-bounds
+            // read on every GDP visit with workers > 1.
+            const float * kn_p = kn.data();
+            const float * qn_p = qn.data();
             for (int64_t step = 0; step < m; step++)
                 for (int64_t head = 0; head < hk; head++) {
                     const float * src = k_flat + (step * hk + head) * dk;
@@ -4685,12 +5142,123 @@ void Graph::run_layer(int64_t layer,
                         * softplus(a_proj[(size_t) s * hv + head]
                                    + dt_bias[(size_t) head]));
                     float * state = &st.state[(size_t) head * dv * dk];
+                    int64_t kh = head / repeat;
+                    const float * qt = qn_p + (size_t) kh * dk;
+                    // dk == 64 (real config): each state row
+                    // lives in registers across decay, three
+                    // Householder writes and read, instead of
+                    // seven passes over the 786 KB state that
+                    // no longer fits L2 between tokens. Dot
+                    // accumulation order matches dot_f32.
+                    if (dk == 64) {
+                        for (int64_t i = 0; i < dv; i++) {
+                            float * row = state + i * dk;
+#ifdef TUCY_NEON_DOT
+                            float32x4_t rv[16];
+                            float32x4_t dec = vdupq_n_f32(decay);
+                            for (int j = 0; j < 16; j++)
+                                rv[j] = vmulq_f32(
+                                    vld1q_f32(row + j * 4), dec);
+                            auto row_dot = [&](const float * kt) {
+                                float32x4_t acc0 = vdupq_n_f32(0);
+                                float32x4_t acc1 = vdupq_n_f32(0);
+                                for (int j = 0; j < 16; j += 2) {
+                                    acc0 = vfmaq_f32(acc0, rv[j],
+                                        vld1q_f32(kt + j * 4));
+                                    acc1 = vfmaq_f32(acc1, rv[j + 1],
+                                        vld1q_f32(kt + j * 4 + 4));
+                                }
+                                return vaddvq_f32(
+                                    vaddq_f32(acc0, acc1));
+                            };
+                            for (int64_t step = 0; step < m; step++) {
+                                const float * kt = kn_p
+                                    + ((size_t) step * hk + kh) * dk;
+                                float pred = row_dot(kt);
+                                float delta = b_proj[((size_t) s * m
+                                    + step) * hv + head]
+                                    * (v_flat[(step * hv + head) * dv
+                                              + i] - pred);
+                                float32x4_t dvec = vdupq_n_f32(delta);
+                                for (int j = 0; j < 16; j++)
+                                    rv[j] = vfmaq_f32(rv[j], dvec,
+                                        vld1q_f32(kt + j * 4));
+                            }
+                            out[(size_t) s * vd + head * dv + i] =
+                                row_dot(qt);
+                            for (int j = 0; j < 16; j++)
+                                vst1q_f32(row + j * 4, rv[j]);
+#elif defined(__AVX2__) && defined(__FMA__)
+                            __m256 rv[8];
+                            __m256 dec = _mm256_set1_ps(decay);
+                            for (int j = 0; j < 8; j++)
+                                rv[j] = _mm256_mul_ps(
+                                    _mm256_loadu_ps(row + j * 8), dec);
+                            auto row_dot = [&](const float * kt) {
+                                __m256 acc0 = _mm256_setzero_ps();
+                                __m256 acc1 = _mm256_setzero_ps();
+                                for (int j = 0; j < 8; j += 2) {
+                                    acc0 = _mm256_add_ps(acc0,
+                                        _mm256_mul_ps(rv[j],
+                                            _mm256_loadu_ps(kt + j * 8)));
+                                    acc1 = _mm256_add_ps(acc1,
+                                        _mm256_mul_ps(rv[j + 1],
+                                            _mm256_loadu_ps(
+                                                kt + j * 8 + 8)));
+                                }
+                                __m128 s128 = _mm_add_ps(
+                                    _mm256_castps256_ps128(acc0),
+                                    _mm256_extractf128_ps(acc0, 1));
+                                s128 = _mm_add_ps(s128, _mm_add_ps(
+                                    _mm256_castps256_ps128(acc1),
+                                    _mm256_extractf128_ps(acc1, 1)));
+                                s128 = _mm_hadd_ps(s128, s128);
+                                s128 = _mm_hadd_ps(s128, s128);
+                                return _mm_cvtss_f32(s128);
+                            };
+                            for (int64_t step = 0; step < m; step++) {
+                                const float * kt = kn_p
+                                    + ((size_t) step * hk + kh) * dk;
+                                float pred = row_dot(kt);
+                                float delta = b_proj[((size_t) s * m
+                                    + step) * hv + head]
+                                    * (v_flat[(step * hv + head) * dv
+                                              + i] - pred);
+                                __m256 dvec = _mm256_set1_ps(delta);
+                                for (int j = 0; j < 8; j++)
+                                    rv[j] = _mm256_fmadd_ps(dvec,
+                                        _mm256_loadu_ps(kt + j * 8),
+                                        rv[j]);
+                            }
+                            out[(size_t) s * vd + head * dv + i] =
+                                row_dot(qt);
+                            for (int j = 0; j < 8; j++)
+                                _mm256_storeu_ps(row + j * 8, rv[j]);
+#else
+                            for (int64_t j = 0; j < dk; j++)
+                                row[j] *= decay;
+                            for (int64_t step = 0; step < m; step++) {
+                                const float * kt = kn_p
+                                    + ((size_t) step * hk + kh) * dk;
+                                float pred = dot_f32(row, kt, dk);
+                                float delta = b_proj[((size_t) s * m
+                                    + step) * hv + head]
+                                    * (v_flat[(step * hv + head) * dv
+                                              + i] - pred);
+                                for (int64_t j = 0; j < dk; j++)
+                                    row[j] += delta * kt[j];
+                            }
+                            out[(size_t) s * vd + head * dv + i] =
+                                dot_f32(row, qt, dk);
+#endif
+                        }
+                        continue;
+                    }
                     for (int64_t i = 0; i < dv * dk; i++)
                         state[i] *= decay;
-                    int64_t kh = head / repeat;
                     for (int64_t step = 0; step < m; step++) {
-                        const float * kt =
-                            &kn[((size_t) step * hk + kh) * dk];
+                        const float * kt = kn_p
+                            + ((size_t) step * hk + kh) * dk;
                         const float * vt =
                             v_flat + (step * hv + head) * dv;
                         float beta =
@@ -4702,7 +5270,6 @@ void Graph::run_layer(int64_t layer,
                                 state[i * dk + j] += delta * kt[j];
                         }
                     }
-                    const float * qt = &qn[(size_t) kh * dk];
                     for (int64_t i = 0; i < dv; i++)
                         out[(size_t) s * vd + head * dv + i] =
                             dot_f32(state + i * dk, qt, dk);
@@ -4715,22 +5282,21 @@ void Graph::run_layer(int64_t layer,
                         [&](int64_t i0, int64_t i1) {
             silu_inplace(z.data() + i0, i1 - i0);
         });
-        std::vector<float> & gated = ws_.gated;
-        gated.resize((size_t) seq * vd);
-        parallel_ranges((int64_t) gated.size(), 32768,
-                        [&](int64_t i0, int64_t i1) {
-            for (int64_t i = i0; i < i1; i++)
-                gated[(size_t) i] = out[(size_t) i] * z[(size_t) i];
-        });
-        // grouped RMS norm no affine (hk groups), then norm weight
+        // grouped RMS norm no affine (hk groups), then norm
+        // weight; gated product lands in normed buffer directly.
         const auto & norm_w2 = w(tmp_name(pre, "mixer.norm.weight"));
         std::vector<float> & normed = ws_.normed;
         normed.resize((size_t) seq * vd);
+        parallel_ranges((int64_t) normed.size(), 32768,
+                        [&](int64_t i0, int64_t i1) {
+            for (int64_t i = i0; i < i1; i++)
+                normed[(size_t) i] = out[(size_t) i] * z[(size_t) i];
+        });
         int64_t gsz = vd / hk;
         parallel_ranges(seq, 4, [&](int64_t s0, int64_t s1) {
             for (int64_t s = s0; s < s1; s++) {
                 for (int64_t g = 0; g < hk; g++)
-                    rms_norm(&gated[(size_t) s * vd + g * gsz], nullptr,
+                    rms_norm(&normed[(size_t) s * vd + g * gsz], nullptr,
                              &normed[(size_t) s * vd + g * gsz], gsz,
                              cfg_.rms_eps);
                 for (int64_t i = 0; i < vd; i++)
@@ -4750,16 +5316,13 @@ void Graph::run_layer(int64_t layer,
     }
 
     ProfileScope residual_scope(ProfileStage::Residual);
-    if (branch_gate)
-        parallel_ranges(seq, 4, [&](int64_t s0, int64_t s1) {
-            for (int64_t s = s0; s < s1; s++)
-                for (int64_t i = 0; i < H; i++)
-                    y[(size_t) s * H + i] *= (*branch_gate)[(size_t) i];
-        });
-    parallel_ranges((int64_t) y.size(), 32768,
-                    [&](int64_t i0, int64_t i1) {
-        for (int64_t i = i0; i < i1; i++)
-            y[(size_t) i] += x[(size_t) i];
+    parallel_ranges(seq, 4, [&](int64_t s0, int64_t s1) {
+        for (int64_t s = s0; s < s1; s++)
+            for (int64_t i = 0; i < H; i++) {
+                float v = y[(size_t) s * H + i];
+                if (branch_gate) v *= (*branch_gate)[(size_t) i];
+                y[(size_t) s * H + i] = v + x[(size_t) s * H + i];
+            }
     });
     stats_.layer_ns += now_ns() - t_layer;
 }
