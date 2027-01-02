@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -318,47 +319,91 @@ void unpack_trit_plane(const uint8_t * in, int64_t cols,
 // stream: u32 state, u32 byte len, renorm bytes forward. This is
 // the Tucy export format; it differs from the GGUF v4 entropy
 // section (4096 freq, single stream) and must not be conflated.
-void rans_decode(const uint8_t * in, size_t in_len,
-                 const std::vector<uint16_t> & freq, int alphabet,
-                 uint8_t * out, size_t n_symbols,
-                 const std::string & name) {
-    if ((int) freq.size() != alphabet) fail("freq size for " + name);
+//
+// Streaming form: symbols are produced group by group straight
+// into the caller's resident block, so a 402M-code vocab tensor
+// never materializes a codes buffer beside the resident arena.
+struct RansDecoder {
+    const uint8_t * in = nullptr;
+    size_t in_len = 0;
+    size_t pos = 0;        // next stream header offset in `in`
+    size_t symbol = 0;     // symbols produced so far
+    size_t n_symbols = 0;
+    int stream = -1;
+    size_t stream_end = 0; // symbol index where current stream ends
+    uint32_t x = 0;
+    const uint8_t * bytes = nullptr;
+    size_t len = 0, bp = 0;
+    uint32_t freq[256] = {0};
     uint32_t cum[257] = {0};
-    static thread_local uint8_t slot2sym[16384];
-    for (int i = 0; i < alphabet; ++i) {
-        cum[i+1] = cum[i] + freq[i];
-        if (cum[i+1] > 16384) fail("freq sum for " + name);
-        for (uint32_t j = cum[i]; j < cum[i+1]; ++j) slot2sym[j] = (uint8_t) i;
+    uint8_t slot2sym[16384];
+    std::string name;
+
+    RansDecoder(const uint8_t * in_, size_t in_len_,
+                const std::vector<uint16_t> & freq_, int alphabet,
+                size_t n_symbols_, const std::string & name_)
+        : in(in_), in_len(in_len_), n_symbols(n_symbols_),
+          name(name_) {
+        if ((int) freq_.size() != alphabet)
+            fail("freq size for " + name);
+        for (int i = 0; i < alphabet; ++i) {
+            freq[i] = freq_[i];
+            cum[i+1] = cum[i] + freq_[i];
+            if (cum[i+1] > 16384) fail("freq sum for " + name);
+            for (uint32_t j = cum[i]; j < cum[i+1]; ++j)
+                slot2sym[j] = (uint8_t) i;
+        }
+        if (cum[alphabet] != 16384) fail("freq sum for " + name);
     }
-    if (cum[alphabet] != 16384) fail("freq sum for " + name);
-    size_t pos = 0;
-    const uint32_t kL = 1u << 23;
-    for (int s = 0; s < 4; ++s) {
-        size_t a = n_symbols * (size_t) s / 4;
-        size_t b = n_symbols * (size_t) (s + 1) / 4;
+    void next_stream() {
+        stream++;
+        if (stream >= 4) fail("rans streams for " + name);
+        if (stream > 0 && bp != len)
+            fail("rans stream not fully consumed for " + name);
+        stream_end = n_symbols * (size_t) (stream + 1) / 4;
         if (pos + 8 > in_len) fail("rans stream header for " + name);
-        uint32_t x, len;
         std::memcpy(&x, in + pos, 4);
-        std::memcpy(&len, in + pos + 4, 4);
+        uint32_t len32;
+        std::memcpy(&len32, in + pos + 4, 4);
+        len = len32;
         pos += 8;
         if (pos + len > in_len) fail("rans stream bytes for " + name);
-        const uint8_t * bytes = in + pos;
-        size_t bp = 0;
+        bytes = in + pos;
+        bp = 0;
         pos += len;
-        for (size_t i = a; i < b; ++i) {
-            uint32_t slot = x & 16383;
-            uint8_t sym = slot2sym[slot];
-            out[i] = sym;
-            x = (uint32_t) freq[sym] * (x >> 14) + (slot - cum[sym]);
-            while (x < kL) {
-                if (bp >= len) fail("rans underrun for " + name);
-                x = (x << 8) | bytes[bp++];
+    }
+    // Produce up to `want` symbols into out; returns the count
+    // (0 only when all n_symbols are done).
+    size_t decode(uint8_t * out, size_t want) {
+        size_t done = 0;
+        const uint32_t kL = 1u << 23;
+        while (done < want && symbol < n_symbols) {
+            if (symbol >= stream_end) next_stream();
+            size_t take = std::min(want - done, stream_end - symbol);
+            for (size_t i = 0; i < take; ++i) {
+                uint32_t slot = x & 16383;
+                uint8_t sym = slot2sym[slot];
+                out[done++] = sym;
+                symbol++;
+                x = freq[sym] * (x >> 14) + (slot - cum[sym]);
+                while (x < kL) {
+                    if (bp >= len) fail("rans underrun for " + name);
+                    x = (x << 8) | bytes[bp++];
+                }
             }
         }
-        if (bp != len) fail("rans stream not fully consumed for " + name);
+        return done;
     }
-    if (pos != in_len) fail("rans trailing bytes for " + name);
-}
+    void finish() {
+        if (symbol != n_symbols) fail("rans short for " + name);
+        // Streams with zero symbols still have headers to consume
+        // and validate (tiny tensors: n_symbols < 4).
+        while (stream < 3) next_stream();
+        if (bp != len)
+            fail("rans stream not fully consumed for " + name);
+        if (pos != in_len) fail("rans trailing bytes for " + name);
+    }
+};
 
 struct File {
     const uint8_t * data = nullptr;  // mmap, not owned copy
@@ -372,6 +417,108 @@ struct File {
 };
 
 }  // namespace
+
+namespace {
+
+// Execution-order key for the resident arena layout. Lower runs
+// earlier in a loop2 decode token. Conditioning heads go last:
+// after precompute they are dropped, and their arena tail pages
+// are returned to the OS.
+int64_t layer_of(const std::string & name) {
+    const std::string pre = "model.layers.";
+    if (name.compare(0, pre.size(), pre) != 0) return -1;
+    size_t i = pre.size();
+    if (i >= name.size() || name[i] < '0' || name[i] > '9') return -1;
+    int64_t v = 0;
+    while (i < name.size() && name[i] >= '0' && name[i] <= '9') {
+        if (v > 100000) return -1;
+        v = v * 10 + (name[i++] - '0');
+    }
+    return i < name.size() && name[i] == '.' ? v : -1;
+}
+bool contains(const std::string & s, const char * sub) {
+    return s.find(sub) != std::string::npos;
+}
+int64_t execution_rank(const std::string & name) {
+    if (name == "model.embed_tokens.weight") return 0;
+    if (name == "lm_head.weight") return 800000;
+    if (name == "model.norm_f.weight") return 790000;
+    if (contains(name, "loop_conditioning.gamma_head") ||
+        contains(name, "loop_conditioning.beta_head") ||
+        contains(name, "loop_conditioning.gate_head") ||
+        contains(name, "loop_conditioning.adapter_gate"))
+        return 950000 + layer_of(name);
+    if (contains(name, "model.loop_conditioner")) return 900000;
+    int64_t layer = layer_of(name);
+    if (layer >= 0) {
+        // Within a layer, in run_layer order: norm, adapter,
+        // mixer projections, conv, a/b, z/out, down/o.
+        int sub = 50;
+        if (contains(name, ".norm.weight")) sub = 0;
+        else if (contains(name, "down_proj") &&
+                 contains(name, "loop_conditioning")) sub = 1;
+        else if (contains(name, "up_proj") &&
+                 contains(name, "loop_conditioning")) sub = 2;
+        else if (contains(name, "mixer.up_proj")) sub = 3;
+        else if (contains(name, "mixer.v_proj")) sub = 3;
+        else if (contains(name, "mixer.q_proj")) sub = 4;
+        else if (contains(name, "mixer.k_proj")) sub = 5;
+        else if (contains(name, "mixer.conv1d")) sub = 6;
+        else if (contains(name, "mixer.a_proj")) sub = 7;
+        else if (contains(name, "mixer.b_proj")) sub = 8;
+        else if (contains(name, "mixer.A_log")) sub = 9;
+        else if (contains(name, "mixer.dt_bias")) sub = 10;
+        else if (contains(name, "mixer.z_proj")) sub = 11;
+        else if (contains(name, "mixer.norm")) sub = 12;
+        else if (contains(name, "mixer.out_proj")) sub = 13;
+        else if (contains(name, "mixer.down_proj")) sub = 13;
+        else if (contains(name, "mixer.o_proj")) sub = 13;
+        return 1000 + layer * 100 + sub;
+    }
+    if (contains(name, "model.loop_seam") ||
+        contains(name, "model.state_update"))
+        return 700000;
+    return 500000;
+}
+
+size_t page_size() {
+    long ps = ::sysconf(_SC_PAGESIZE);
+    return ps > 0 ? (size_t) ps : 4096;
+}
+// Drop the interior full pages of [p, p+n) from the working set.
+// Edge pages are kept: they may hold a neighbour's bytes. For the
+// read-only file mapping this only forces a refault from disk if
+// a later segment shares the page; for the anonymous arena it
+// returns the pages to the OS.
+void drop_interior_pages(const void * p, size_t n) {
+#if defined(__linux__) || defined(__APPLE__)
+    size_t ps = page_size();
+    uintptr_t begin = (uintptr_t) p;
+    uintptr_t end = begin + n;
+    uintptr_t a = (begin + ps - 1) & ~(uintptr_t) (ps - 1);
+    uintptr_t b = end & ~(uintptr_t) (ps - 1);
+    if (b > a) ::madvise((void *) a, (size_t) (b - a), MADV_DONTNEED);
+#else
+    (void) p; (void) n;
+#endif
+}
+
+struct Plan {
+    const Json * entry = nullptr;
+    Tensor tensor;
+    uint64_t resident_size = 0;
+    size_t manifest_index = 0;
+};
+
+}  // namespace
+
+void Model::release_resident(Tensor & t) {
+    if (arena && t.arena_offset != UINT64_MAX &&
+        t.resident.view == arena + t.arena_offset)
+        drop_interior_pages(t.resident.view, t.resident.view_size);
+    t.resident.clear();
+    t.arena_offset = UINT64_MAX;
+}
 
 Model load(const std::string & path, bool keep,
            bool dual_packed) {
@@ -415,8 +562,15 @@ Model load(const std::string & path, bool keep,
     if (!entries || entries->type != Json::Arr ||
         !rest || rest->type != Json::Arr) fail("manifest entries/rest missing");
 
-    auto process = [&](const Json & e) {
-        Tensor t;
+    // Metadata pre-pass: kind and resident size per tensor, so
+    // the arena is allocated once at its final size and every
+    // tensor transcodes straight into its execution-order slot.
+    std::vector<Plan> plans;
+    auto plan_entry = [&](const Json & e) {
+        Plan plan;
+        plan.entry = &e;
+        plan.manifest_index = plans.size();
+        Tensor & t = plan.tensor;
         t.name = j_str(e, "name", "<entry>");
         t.scheme = j_str(e, "scheme", t.name);
         const Json * shape = e.find("shape");
@@ -424,27 +578,116 @@ Model load(const std::string & path, bool keep,
             fail("bad shape for " + t.name);
         uint64_t n = 1;
         for (auto & d : shape->arr) {
-            if (d.type != Json::Num || d.num <= 0) fail("bad shape for " + t.name);
+            if (d.type != Json::Num || d.num <= 0)
+                fail("bad shape for " + t.name);
             t.shape.push_back((int64_t) d.num);
             n = mul64(n, (uint64_t) d.num, "shape");
         }
         t.n_codes = n;
+        uint64_t groups = (n + 127) / 128;
+        if (t.scheme == "raw") {
+            if (j_str(e, "dtype", t.name) != "torch.bfloat16")
+                fail("raw dtype for " + t.name);
+            uint64_t len = (uint64_t) j_int(e, "len", t.name);
+            if (len != mul64(n, 2, "raw len"))
+                fail("raw len for " + t.name);
+            t.kind = Kind::RawBf16;
+            plan.resident_size = len;
+        } else if (t.scheme == "dual_gptq") {
+            int alpha = (int) j_int(e, "alpha", t.name);
+            if (alpha != 9 || t.shape.size() != 2 || t.shape[1] % 128 != 0)
+                fail("dual shape/alpha for " + t.name);
+            uint64_t beta_len = (uint64_t) j_int(e, "beta_len", t.name);
+            if (beta_len != (uint64_t) t.shape[0] * 2)
+                fail("beta_len for " + t.name);
+            t.kind = Kind::N9;
+            t.dual_packed = dual_packed;
+            plan.resident_size = dual_packed
+                ? dual_packed_resident_bytes(t.shape[0], t.shape[1])
+                : mul64(groups, 68, "n9 resident") + beta_len;
+        } else if (t.scheme == "int4_gptq" ||
+                   t.scheme == "int4_vocab" ||
+                   t.scheme == "rest_int4") {
+            int alpha = (int) j_int(e, "alpha", t.name);
+            if (alpha != 16 || n % 128 != 0)
+                fail("int4 shape/alpha for " + t.name);
+            t.kind = Kind::I4;
+            plan.resident_size = mul64(groups, 68, "i4 resident");
+        } else if (t.scheme == "rest_int8") {
+            int alpha = (int) j_int(e, "alpha", t.name);
+            if (alpha != 256) fail("rest_int8 alpha for " + t.name);
+            if (t.shape.size() >= 2 && n % 128 == 0) {
+                t.kind = Kind::I8;
+                plan.resident_size = mul64(groups, 132, "i8 resident");
+            } else {
+                t.kind = Kind::F32;
+                plan.resident_size = mul64(n, 4, "f32 resident");
+            }
+        } else {
+            fail("unknown scheme " + t.scheme + " for " + t.name);
+        }
+        t.resident_bytes = plan.resident_size;
+        model.resident_bytes += plan.resident_size;
+        plans.push_back(std::move(plan));
+    };
+    for (auto & e : entries->arr) plan_entry(e);
+    for (auto & e : rest->arr) plan_entry(e);
+
+    std::stable_sort(plans.begin(), plans.end(),
+                     [](const Plan & a, const Plan & b) {
+        int64_t ra = execution_rank(a.tensor.name);
+        int64_t rb = execution_rank(b.tensor.name);
+        if (ra != rb) return ra < rb;
+        return a.manifest_index < b.manifest_index;
+    });
+
+    if (keep) {
+        uint64_t offset = 0;
+        for (auto & plan : plans) {
+            offset = (offset + 127) & ~uint64_t(127);
+            plan.tensor.arena_offset = offset;
+            if (plan.resident_size > UINT64_MAX - offset)
+                fail("resident arena overflow");
+            offset += plan.resident_size;
+        }
+        // A resident arena larger than the file by orders of
+        // magnitude is a corrupt manifest, not a model: fail
+        // before mmap. Real ratio is ~1.14.
+        if (offset > file.size * 4 + (64ull << 20))
+            fail("resident arena implausible for file size");
+        model.arena_bytes = offset;
+        size_t ps = page_size();
+        size_t map_size = (size_t) ((offset + ps - 1) & ~(uint64_t) (ps - 1));
+        if (map_size == 0) map_size = ps;
+        void * arena = ::mmap(nullptr, map_size, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (arena == MAP_FAILED) fail("weight arena mmap failed");
+#if defined(MADV_HUGEPAGE)
+        // Best effort only; absence of huge pages is not an error.
+        ::madvise(arena, map_size, MADV_HUGEPAGE);
+#endif
+        model.arena = (uint8_t *) arena;
+        model.arena_owner = std::shared_ptr<void>(
+            arena, [map_size](void * p) { ::munmap(p, map_size); });
+    }
+
+    for (auto & plan : plans) {
+        const Json & e = *plan.entry;
+        Tensor & t = plan.tensor;
+        uint8_t * dest = keep ? model.arena + t.arena_offset : nullptr;
+        if (keep) t.resident.set_view(dest, (size_t) plan.resident_size);
 
         if (t.scheme == "raw") {
-            std::string dtype = j_str(e, "dtype", t.name);
-            if (dtype != "torch.bfloat16") fail("raw dtype for " + t.name);
             uint64_t off = (uint64_t) j_int(e, "offset", t.name);
-            uint64_t len = (uint64_t) j_int(e, "len", t.name);
-            if (len != mul64(n, 2, "raw len")) fail("raw len for " + t.name);
-            const uint8_t * raw = file.slice(off, len, t.name);
-            if (sha256_hex(raw, (size_t) len) != j_str(e, "sha256", t.name))
+            const uint8_t * raw =
+                file.slice(off, plan.resident_size, t.name);
+            if (sha256_hex(raw, (size_t) plan.resident_size) !=
+                    j_str(e, "sha256", t.name))
                 fail("raw sha256 mismatch for " + t.name);
-            t.kind = Kind::RawBf16;
-            t.resident_bytes = len;
-            if (keep) t.resident.assign(raw, raw + len);
-            model.resident_bytes += t.resident_bytes;
+            if (dest) std::memcpy(dest, raw, (size_t) plan.resident_size);
+            drop_interior_pages(raw, (size_t) plan.resident_size);
             model.tensors.push_back(std::move(t));
-            return;
+            continue;
         }
 
         int alpha = (int) j_int(e, "alpha", t.name);
@@ -462,14 +705,7 @@ Model load(const std::string & path, bool keep,
         uint64_t gp_len = (uint64_t) j_int(e, "gp_len", t.name);
         const uint8_t * rans = file.slice(rans_off, rans_len, t.name);
         const uint8_t * gp = file.slice(gp_off, gp_len, t.name);
-
-        std::vector<uint8_t> codes((size_t) n);
-        rans_decode(rans, (size_t) rans_len, freq, alpha,
-                    codes.data(), (size_t) n, t.name);
-        if (sha256_hex(codes.data(), codes.size()) !=
-                j_str(e, "codes_sha256", t.name))
-            fail("codes_sha256 mismatch for " + t.name);
-
+        uint64_t n = t.n_codes;
         uint64_t groups = (n + 127) / 128;
         if (gp_len != mul64(groups, 4, "gp len"))
             fail("gp_len for " + t.name);
@@ -478,122 +714,132 @@ Model load(const std::string & path, bool keep,
             std::memcpy(&v, gp + g * 4 + which * 2, 2);
             return v;
         };
-
-        std::vector<uint8_t> resident;
-        if (t.scheme == "dual_gptq") {
-            if (alpha != 9 || t.shape.size() != 2 || t.shape[1] % 128 != 0)
-                fail("dual shape/alpha for " + t.name);
-            for (uint8_t c : codes) if (c > 8) fail("dual code range for " + t.name);
-            uint64_t rows = (uint64_t) t.shape[0];
+        const uint8_t * beta = nullptr;
+        uint64_t beta_len = 0;
+        if (t.kind == Kind::N9) {
             uint64_t beta_off = (uint64_t) j_int(e, "beta_offset", t.name);
-            uint64_t beta_len = (uint64_t) j_int(e, "beta_len", t.name);
-            if (beta_len != rows * 2) fail("beta_len for " + t.name);
-            const uint8_t * beta = file.slice(beta_off, beta_len, t.name);
-            t.kind = Kind::N9;
-            for (uint64_t g = 0; g < groups; ++g) {
+            beta_len = (uint64_t) j_int(e, "beta_len", t.name);
+            beta = file.slice(beta_off, beta_len, t.name);
+        }
+
+        // One pass: decode a 128-code group, hash it, pack it
+        // into the final arena block. No codes buffer, no second
+        // resident copy.
+        RansDecoder decoder(rans, (size_t) rans_len, freq, alpha,
+                            (size_t) n, t.name);
+        Sha256 hash;
+        uint8_t codes[128];
+        // Dual-packed: one row of codes buffered to pack the
+        // two trit planes (5 trits/byte crosses group edges).
+        std::vector<uint8_t> rowbuf, d1, d2;
+        if (dest && t.dual_packed) {
+            rowbuf.resize((size_t) t.shape[1]);
+            d1.resize((size_t) t.shape[1]);
+            d2.resize((size_t) t.shape[1]);
+        }
+        for (uint64_t g = 0; g < groups; ++g) {
+            size_t want = (size_t) std::min<uint64_t>(128, n - g * 128);
+            size_t got = decoder.decode(codes, want);
+            if (got != want) fail("rans short group for " + t.name);
+            hash.update(codes, want);
+            if (t.kind == Kind::N9) {
+                for (size_t j = 0; j < want; ++j)
+                    if (codes[j] > 8) fail("dual code range for " + t.name);
                 uint16_t a1 = gp16(g, 0), a2 = gp16(g, 1);
                 if (!std::isfinite(fp16_to_fp32(a1)) ||
                     !std::isfinite(fp16_to_fp32(a2)))
                     fail("dual gp not finite for " + t.name);
-            }
-            if (dual_packed) {
-                t.dual_packed = true;
-                int64_t cols = t.shape[1];
-                uint64_t rb = dual_plane_row_bytes(cols);
-                resident.resize((size_t) dual_packed_resident_bytes(
-                    (int64_t) rows, cols));
-                uint8_t * plane1 = resident.data();
-                uint8_t * plane2 = plane1 + rows * rb;
-                uint8_t * gpd = plane2 + rows * rb;
-                std::vector<uint8_t> d1((size_t) cols), d2((size_t) cols);
-                for (uint64_t row = 0; row < rows; row++) {
-                    const uint8_t * rc = codes.data() + row * cols;
-                    for (int64_t j = 0; j < cols; j++) {
-                        d1[(size_t) j] = (uint8_t) (rc[j] / 3);
-                        d2[(size_t) j] = (uint8_t) (rc[j] % 3);
-                    }
-                    pack_trit_plane(d1.data(), cols, plane1 + row * rb);
-                    pack_trit_plane(d2.data(), cols, plane2 + row * rb);
-                }
-                for (uint64_t g = 0; g < groups; ++g) {
-                    uint16_t a1 = gp16(g, 0), a2 = gp16(g, 1);
+                if (dest && t.dual_packed) {
+                    int64_t cols = t.shape[1];
+                    uint64_t rb = dual_plane_row_bytes(cols);
+                    uint64_t gpr = (uint64_t) cols / 128;
+                    uint8_t * gpd = dest + 2 * (uint64_t) t.shape[0] * rb;
                     std::memcpy(gpd + g * 4, &a1, 2);
                     std::memcpy(gpd + g * 4 + 2, &a2, 2);
-                }
-                std::memcpy(gpd + groups * 4, beta, (size_t) beta_len);
-            } else {
-                resident.resize((size_t) (groups * 68 + beta_len));
-                for (uint64_t g = 0; g < groups; ++g) {
-                    uint8_t * blk = resident.data() + g * 68;
-                    pack_nibble_canon(codes.data() + g * 128, blk);
-                    uint16_t a1 = gp16(g, 0), a2 = gp16(g, 1);
+                    std::memcpy(rowbuf.data() + (g % gpr) * 128,
+                                codes, want);
+                    if ((g + 1) % gpr == 0) {
+                        uint64_t row = g / gpr;
+                        for (int64_t j = 0; j < cols; j++) {
+                            d1[(size_t) j] =
+                                (uint8_t) (rowbuf[(size_t) j] / 3);
+                            d2[(size_t) j] =
+                                (uint8_t) (rowbuf[(size_t) j] % 3);
+                        }
+                        pack_trit_plane(d1.data(), cols,
+                                        dest + row * rb);
+                        pack_trit_plane(d2.data(), cols,
+                                        dest + (uint64_t) t.shape[0] * rb
+                                            + row * rb);
+                    }
+                } else if (dest) {
+                    uint8_t * blk = dest + g * 68;
+                    pack_nibble_canon(codes, blk);
                     std::memcpy(blk + 64, &a1, 2);
                     std::memcpy(blk + 66, &a2, 2);
                 }
-                std::memcpy(resident.data() + groups * 68, beta,
-                            (size_t) beta_len);
-            }
-        } else if (t.scheme == "int4_gptq" || t.scheme == "int4_vocab" ||
-                   t.scheme == "rest_int4") {
-            if (alpha != 16 || n % 128 != 0)
-                fail("int4 shape/alpha for " + t.name);
-            for (uint8_t c : codes) if (c > 15) fail("int4 code range for " + t.name);
-            t.kind = Kind::I4;
-            resident.resize((size_t) (groups * 68));
-            for (uint64_t g = 0; g < groups; ++g) {
-                uint8_t * blk = resident.data() + g * 68;
-                pack_nibble_canon(codes.data() + g * 128, blk);
+            } else if (t.kind == Kind::I4) {
+                for (size_t j = 0; j < want; ++j)
+                    if (codes[j] > 15)
+                        fail("int4 code range for " + t.name);
                 float mn = fp16_to_fp32(gp16(g, 0));
                 float scale = fp16_to_fp32(gp16(g, 1));
-                if (!std::isfinite(mn) || !std::isfinite(scale) || scale < 0)
+                if (!std::isfinite(mn) || !std::isfinite(scale) ||
+                    scale < 0)
                     fail("int4 gp for " + t.name);
-                uint16_t sc = gp16(g, 1);
-                uint16_t mn_shift = fp32_to_fp16(mn + 8.0f * scale);
-                std::memcpy(blk + 64, &sc, 2);
-                std::memcpy(blk + 66, &mn_shift, 2);
-            }
-        } else if (t.scheme == "rest_int8") {
-            if (alpha != 256) fail("rest_int8 alpha for " + t.name);
-            if (t.shape.size() >= 2 && n % 128 == 0) {
-                t.kind = Kind::I8;
-                resident.resize((size_t) (groups * 132));
-                for (uint64_t g = 0; g < groups; ++g) {
-                    uint8_t * blk = resident.data() + g * 132;
-                    for (int j = 0; j < 128; ++j)
-                        blk[j] = (uint8_t) ((int) codes[g * 128 + j] - 128);
-                    float mn = fp16_to_fp32(gp16(g, 0));
-                    float scale = fp16_to_fp32(gp16(g, 1));
-                    if (!std::isfinite(mn) || !std::isfinite(scale) || scale < 0)
-                        fail("rest_int8 gp for " + t.name);
+                if (dest) {
+                    uint8_t * blk = dest + g * 68;
+                    pack_nibble_canon(codes, blk);
                     uint16_t sc = gp16(g, 1);
-                    uint16_t mn_shift = fp32_to_fp16(mn + 128.0f * scale);
+                    uint16_t mn_shift = fp32_to_fp16(mn + 8.0f * scale);
+                    std::memcpy(blk + 64, &sc, 2);
+                    std::memcpy(blk + 66, &mn_shift, 2);
+                }
+            } else if (t.kind == Kind::I8) {
+                float mn = fp16_to_fp32(gp16(g, 0));
+                float scale = fp16_to_fp32(gp16(g, 1));
+                if (!std::isfinite(mn) || !std::isfinite(scale) ||
+                    scale < 0)
+                    fail("rest_int8 gp for " + t.name);
+                if (dest) {
+                    uint8_t * blk = dest + g * 132;
+                    for (int j = 0; j < 128; ++j)
+                        blk[j] = (uint8_t) ((int) codes[j] - 128);
+                    uint16_t sc = gp16(g, 1);
+                    uint16_t mn_shift =
+                        fp32_to_fp16(mn + 128.0f * scale);
                     std::memcpy(blk + 128, &sc, 2);
                     std::memcpy(blk + 130, &mn_shift, 2);
                 }
-            } else {
-                // Small vector: dequantize once to fp32 resident.
-                t.kind = Kind::F32;
-                resident.resize((size_t) (n * 4));
-                for (uint64_t i = 0; i < n; ++i) {
-                    uint64_t g = i / 128;
-                    float mn = fp16_to_fp32(gp16(g, 0));
-                    float scale = fp16_to_fp32(gp16(g, 1));
-                    float v = mn + (float) codes[i] * scale;
-                    std::memcpy(resident.data() + i * 4, &v, 4);
+            } else {  // F32 small vector
+                float mn = fp16_to_fp32(gp16(g, 0));
+                float scale = fp16_to_fp32(gp16(g, 1));
+                if (dest) {
+                    for (size_t j = 0; j < want; ++j) {
+                        float v = mn + (float) codes[j] * scale;
+                        std::memcpy(dest + (g * 128 + j) * 4, &v, 4);
+                    }
                 }
             }
-        } else {
-            fail("unknown scheme " + t.scheme + " for " + t.name);
         }
-
-        t.resident_bytes = resident.size();
-        if (keep) t.resident = std::move(resident);
-        model.resident_bytes += t.resident_bytes;
+        decoder.finish();
+        if (hash.hex() != j_str(e, "codes_sha256", t.name))
+            fail("codes_sha256 mismatch for " + t.name);
+        if (dest && beta) {
+            uint8_t * beta_dest = t.dual_packed
+                ? dest + 2 * (uint64_t) t.shape[0]
+                             * dual_plane_row_bytes(t.shape[1])
+                      + groups * 4
+                : dest + groups * 68;
+            std::memcpy(beta_dest, beta, (size_t) beta_len);
+        }
+        // The compressed segments are dead now: return their
+        // interior pages so load peak stays near the arena.
+        drop_interior_pages(rans, (size_t) rans_len);
+        drop_interior_pages(gp, (size_t) gp_len);
+        if (beta) drop_interior_pages(beta, (size_t) beta_len);
         model.tensors.push_back(std::move(t));
-    };
-
-    for (auto & e : entries->arr) process(e);
-    for (auto & e : rest->arr) process(e);
+    }
     return model;
 }
 
@@ -635,8 +881,7 @@ Tensor repack_dual_packed(const Tensor & t) {
     const uint8_t * src = t.data();
     Tensor out = t;
     out.dual_packed = true;
-    out.arena.reset();
-    out.arena_off = 0;
+    out.arena_offset = UINT64_MAX;
     out.dropped = false;
     out.resident.assign(
         (size_t) dual_packed_resident_bytes(rows, cols), 0);

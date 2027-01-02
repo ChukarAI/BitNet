@@ -101,6 +101,26 @@ int main(int argc, char ** argv) {
             CHECK(max_err < 1e-6, "%s roundtrip max_err %g", t.name.c_str(), max_err);
         }
         CHECK(sum == m.resident_bytes, "resident sum");
+        // Slice 3 arena: one allocation, 128B-aligned slots in
+        // execution order, views inside the arena.
+        CHECK(m.arena != nullptr, "arena present");
+        CHECK(m.arena_bytes >= m.resident_bytes, "arena bytes");
+        {
+            uint64_t prev = 0;
+            for (auto & t : m.tensors) {
+                CHECK(t.arena_offset % 128 == 0, "%s arena align",
+                      t.name.c_str());
+                CHECK(t.arena_offset >= prev, "%s arena order",
+                      t.name.c_str());
+                CHECK(t.resident.data() == m.arena + t.arena_offset,
+                      "%s arena view", t.name.c_str());
+                prev = t.arena_offset;
+            }
+            std::printf("arena_bytes=%llu resident=%llu tensors=%zu\n",
+                        (unsigned long long) m.arena_bytes,
+                        (unsigned long long) m.resident_bytes,
+                        m.tensors.size());
+        }
         // byte-count contract per scheme on the fixture shapes
         for (auto & t : m.tensors) {
             uint64_t groups = (t.n_codes + 127) / 128;

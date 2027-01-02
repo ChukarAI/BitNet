@@ -1306,7 +1306,7 @@ void tile_kernel(const TileCtx & ctx, int64_t o, int64_t s0) {
         for (int r = 0; r < ROWS; r++) {
             blk[r] = ctx.r + ((uint64_t) (o + r) * ctx.groups_per_row
                               + (uint64_t) g) * (uint64_t) stride;
-            __builtin_prefetch(blk[r] + stride * 8, 0, 0);
+            __builtin_prefetch(blk[r] + stride * 24, 0, 0);
         }
         for (int c = 0; c < 4; c++) {
             int64_t chunk = g * 4 + c;
@@ -1536,6 +1536,50 @@ struct QuantScratch {
     std::vector<int16_t> q;
 };
 
+struct ArgmaxSink {
+    const ArgmaxOptions * opt = nullptr;
+    // One cache line per worker slot: adjacent slots written
+    // per row false-share and cost more than the scan saved.
+    struct alignas(64) Slot {
+        int64_t id = -1;
+        float val = -std::numeric_limits<float>::infinity();
+        char pad[64 - 16];
+    };
+    Slot slots[16];
+    explicit ArgmaxSink(const ArgmaxOptions * o) : opt(o) {}
+    void consider(int worker, int64_t id, float v) {
+        if (std::isnan(v))
+            v = -std::numeric_limits<float>::infinity();
+        if (id < opt->ban_below && id != opt->allow_a &&
+            id != opt->allow_b)
+            v = -1e30f;
+        if (opt->rep_counts && opt->rep_penalty != 1.0 &&
+            opt->rep_counts[id] > 0)
+            v = v > 0 ? v / (float) opt->rep_penalty
+                      : v * (float) opt->rep_penalty;
+        Slot & slot = slots[worker & 15];
+        if (slot.id < 0 || v > slot.val ||
+            (v == slot.val && id < slot.id)) {
+            slot.id = id;
+            slot.val = v;
+        }
+    }
+    int64_t merge(float * best_value) const {
+        int64_t id = -1;
+        float val = -std::numeric_limits<float>::infinity();
+        for (int i = 0; i < 16; i++) {
+            if (slots[i].id < 0) continue;
+            if (id < 0 || slots[i].val > val ||
+                (slots[i].val == val && slots[i].id < id)) {
+                id = slots[i].id;
+                val = slots[i].val;
+            }
+        }
+        if (best_value) *best_value = val;
+        return id;
+    }
+};
+
 template <ActXform XF>
 static void quantize_scratch(const std::vector<float> & x, int64_t seq,
                              int64_t in, const float * col_mul,
@@ -1748,7 +1792,8 @@ static std::vector<float> quant_linear_xform(
                                 const float * col_mul,
                                 const QuantScratch * pre = nullptr,
                                 float * y_out = nullptr,
-                                int64_t y_stride = 0) {
+                                int64_t y_stride = 0,
+                                ArgmaxSink * sink = nullptr) {
     uint64_t qs_t0 = now_ns();
     // Profile stage by scheme/name: body int4/dual, rest I8
     // (adapter included), rest I4 (a/b proj), lm_head separate.
@@ -1798,9 +1843,10 @@ static std::vector<float> quant_linear_xform(
     if (bias && (int64_t) bias->size() != out) fail("quant_linear bias size");
     if (y_stride < 0 || (y_out && y_stride > 0 && y_stride < out))
         fail("quant_linear y_stride");
+    if (sink && seq != 1) fail("quant_linear argmax needs seq=1");
     std::vector<float> y_storage;
     float * yptr = y_out;
-    if (!yptr) {
+    if (!yptr && !sink) {
         y_storage.resize((size_t) seq * out);
         yptr = y_storage.data();
     }
@@ -1821,7 +1867,8 @@ static std::vector<float> quant_linear_xform(
                     }
                     acc += (double) weight_at(t, base + (uint64_t) i) * xv;
                 }
-                yptr[(size_t) s * ystride + o] = (float) acc;
+                if (sink) sink->consider(0, o, (float) acc);
+                else yptr[(size_t) s * ystride + o] = (float) acc;
             }
         qs_record(t, seq, out, qs_t0);
         return y_storage;
@@ -1884,7 +1931,7 @@ static std::vector<float> quant_linear_xform(
     // independent, partitioned over the worker pool; each worker
     // writes only its own output columns and accumulates a row in
     // registers, writing y once per row.
-    auto run_rows = [&](int64_t o_begin, int64_t o_end) {
+    auto run_rows = [&](int64_t o_begin, int64_t o_end, int worker) {
     thread_local std::vector<double> acc;
     acc.assign((size_t) seq, 0.0);
     // Per-token vector accumulators persist across groups (one
@@ -1933,7 +1980,7 @@ static std::vector<float> quant_linear_xform(
             int8x16_t ca[8], cb[8];
             if (t.kind == Kind::N9) {
                 const uint8_t * blk = r + flat_g * 68;
-                __builtin_prefetch(blk + 68 * 8, 0, 0);
+                __builtin_prefetch(blk + 68 * 24, 0, 0);
                 for (int k = 0; k < 4; k++) {
                     uint8x16_t b = vld1q_u8(blk + k * 16);
                     uint8x16_t lo = vandq_u8(b, vmask);
@@ -1946,7 +1993,7 @@ static std::vector<float> quant_linear_xform(
                 gp2(blk, 64, p0, p1);
             } else if (t.kind == Kind::I4) {
                 const uint8_t * blk = r + flat_g * 68;
-                __builtin_prefetch(blk + 68 * 8, 0, 0);
+                __builtin_prefetch(blk + 68 * 24, 0, 0);
                 for (int k = 0; k < 4; k++) {
                     uint8x16_t b = vld1q_u8(blk + k * 16);
                     ca[k*2]   = vsubq_s8(
@@ -1957,7 +2004,7 @@ static std::vector<float> quant_linear_xform(
                 gp2(blk, 64, p0, p1);
             } else {  // I8: codes already signed in resident
                 const uint8_t * blk = r + flat_g * 132;
-                __builtin_prefetch(blk + 132 * 8, 0, 0);
+                __builtin_prefetch(blk + 132 * 24, 0, 0);
                 for (int k = 0; k < 8; k++)
                     ca[k] = vld1q_s8((const int8_t *) blk + k * 16);
                 gp2(blk, 128, p0, p1);
@@ -2010,7 +2057,7 @@ static std::vector<float> quant_linear_xform(
             __m256i ca[4], cb[4];
             if (t.kind == Kind::N9) {
                 const uint8_t * blk = r + flat_g * 68;
-                __builtin_prefetch(blk + 68 * 8, 0, 0);
+                __builtin_prefetch(blk + 68 * 24, 0, 0);
                 alignas(16) static const int8_t t1_tab[16] =
                     {-1,-1,-1,0,0,0,1,1,1,0,0,0,0,0,0,0};
                 alignas(16) static const int8_t t2_tab[16] =
@@ -2031,7 +2078,7 @@ static std::vector<float> quant_linear_xform(
                 gp2(blk, 64, p0, p1);
             } else if (t.kind == Kind::I4) {
                 const uint8_t * blk = r + flat_g * 68;
-                __builtin_prefetch(blk + 68 * 8, 0, 0);
+                __builtin_prefetch(blk + 68 * 24, 0, 0);
                 __m128i vmask = _mm_set1_epi8(0xF);
                 __m128i veight = _mm_set1_epi8(8);
                 for (int k = 0; k < 4; k++) {
@@ -2045,7 +2092,7 @@ static std::vector<float> quant_linear_xform(
                 gp2(blk, 64, p0, p1);
             } else {
                 const uint8_t * blk = r + flat_g * 132;
-                __builtin_prefetch(blk + 132 * 8, 0, 0);
+                __builtin_prefetch(blk + 132 * 24, 0, 0);
                 for (int k = 0; k < 4; k++)
                     ca[k] = _mm256_loadu_si256(
                         (const __m256i *) (blk + k * 32));
@@ -2169,7 +2216,8 @@ static std::vector<float> quant_linear_xform(
         }
 #endif
         for (int64_t s = 0; s < seq; s++)
-            yptr[(size_t) s * ystride + o] = (float) acc[(size_t) s];
+            if (sink) sink->consider(worker, o, (float) acc[(size_t) s]);
+            else yptr[(size_t) s * ystride + o] = (float) acc[(size_t) s];
     }
     };
     // Decode (seq == 1) four rows at a time, chunk by chunk: the
@@ -2179,7 +2227,7 @@ static std::vector<float> quant_linear_xform(
     // Per-row accumulation order is unchanged, so x86 results are
     // bit-identical to the single-row path.
 #if defined(TUCY_NEON_DOT) || defined(__AVX2__)
-    auto run_decode1 = [&](int64_t o_begin, int64_t o_end) {
+    auto run_decode1 = [&](int64_t o_begin, int64_t o_end, int worker) {
         const int64_t stride = t.kind == Kind::I8 ? 132 : 68;
         const int64_t poff = t.kind == Kind::I8 ? 128 : 64;
 #ifdef __AVX2__
@@ -2227,7 +2275,7 @@ static std::vector<float> quant_linear_xform(
                 for (int row = 0; row < ROWS; row++) {
                     blk[row] = r + ((uint64_t) (o + row) * groups_per_row
                                     + g) * stride;
-                    __builtin_prefetch(blk[row] + stride * 8, 0, 0);
+                    __builtin_prefetch(blk[row] + stride * 24, 0, 0);
                     gp2(blk[row], (int) poff, p0[row], p1[row]);
                 }
 #ifdef TUCY_NEON_DOT
@@ -2366,8 +2414,12 @@ static std::vector<float> quant_linear_xform(
                 accr[row] += (double) _mm_cvtss_f32(s128) + corr[row];
             }
 #endif
-            for (int row = 0; row < ROWS; row++)
-                yptr[(size_t) (o + row)] = (float) accr[row];
+            for (int row = 0; row < ROWS; row++) {
+                if (sink)
+                    sink->consider(worker, o + row, (float) accr[row]);
+                else
+                    yptr[(size_t) (o + row)] = (float) accr[row];
+            }
         };
         int64_t o = o_begin;
         // Auto: four rows on NEON (sdot/tbl, 32 registers; the
@@ -2719,7 +2771,7 @@ static std::vector<float> quant_linear_xform(
     // within float accumulation rounding. Whether unpack cost
     // eats the byte saving (113,372,160 B/token loop2 on the
     // final file) is a phone A/B question; default stays off.
-    auto run_dual_packed = [&](int64_t o_begin, int64_t o_end) {
+    auto run_dual_packed = [&](int64_t o_begin, int64_t o_end, int worker) {
         const uint64_t rb = (uint64_t) ((in + 4) / 5);
         const uint64_t groups = t.n_codes / 128;
         const uint8_t * gpd = r + 2 * (uint64_t) out * rb;
@@ -2832,23 +2884,24 @@ static std::vector<float> quant_linear_xform(
 #endif
                 }
             }
-            for (int64_t s = 0; s < seq; s++)
-                yptr[(size_t) s * ystride + o] =
-                    (float) acc[(size_t) s];
+            for (int64_t s = 0; s < seq; s++) {
+                if (sink)
+                    sink->consider(worker, o, (float) acc[(size_t) s]);
+                else
+                    yptr[(size_t) s * ystride + o] =
+                        (float) acc[(size_t) s];
+            }
         }
     };
-    auto run_range = [&](int64_t o_begin, int64_t o_end) {
+    auto run_range = [&](int64_t o_begin, int64_t o_end, int worker) {
         if (t.dual_packed) {
-            run_dual_packed(o_begin, o_end);
+            run_dual_packed(o_begin, o_end, worker);
             return;
         }
         if (tile_cap > 0) { run_tile_range(o_begin, o_end); return; }
 #if defined(TUCY_NEON_DOT) || defined(__AVX2__)
-        if (seq == 1) { run_decode1(o_begin, o_end); return; }
+        if (seq == 1) { run_decode1(o_begin, o_end, worker); return; }
 #ifdef TUCY_NEON_DOT
-        // NEON tile only: on AVX2 the 2x4 tile measured slower
-        // than run_rows at seq=8 (register pressure, 8 facc
-        // vectors), so x86 keeps the row-outer form.
         if (seq <= 8) { run_small(o_begin, o_end); return; }
 #endif
 #endif
@@ -2860,7 +2913,7 @@ static std::vector<float> quant_linear_xform(
         // bottleneck is the serial graph stages around the
         // matmul, parallelized in run_layer/forward, plus the
         // activation quantization above.
-        run_rows(o_begin, o_end);
+        run_rows(o_begin, o_end, worker);
     };
     WorkPhase phase = seq == 1 ? WorkPhase::Decode
                                : WorkPhase::Prefill;
@@ -2872,7 +2925,7 @@ static std::vector<float> quant_linear_xform(
     if (workers <= 1 || out < 64) {
         if (g_active_profile)
             g_active_profile->worker_rows[0] += (uint64_t) out;
-        run_range(0, out);
+        run_range(0, out, 0);
     } else {
         // Deterministic weighted split first (big core larger
         // share, little core never equal), then limited work
@@ -2931,7 +2984,7 @@ static std::vector<float> quant_linear_xform(
                                 begin, begin + block,
                                 std::memory_order_relaxed))
                             continue;
-                        run_range(begin, begin + block);
+                        run_range(begin, begin + block, w);
                         rows_done += block;
                         continue;
                     }
@@ -2995,7 +3048,7 @@ static std::vector<float> quant_linear_xform(
                         std::memory_order_relaxed);
                     // Process the stolen tail directly; it is
                     // exclusively ours by the end CAS.
-                    run_range(new_end, vend);
+                    run_range(new_end, vend, w);
                     rows_done += steal;
                     owner = w;
                 }
@@ -3077,6 +3130,19 @@ void quant_linear_into(const Tensor & t,
                                             nullptr, y);
 }
 
+int64_t quant_linear_argmax(const Tensor & t,
+                            const std::vector<float> & x,
+                            int64_t in, int64_t out,
+                            const std::vector<float> * bias,
+                            const ArgmaxOptions & opt,
+                            float * best_value) {
+    ArgmaxSink sink(&opt);
+    quant_linear_xform<ActXform::None>(t, x, 1, in, out, bias,
+                                       nullptr, nullptr, nullptr, 0,
+                                       &sink);
+    return sink.merge(best_value);
+}
+
 std::vector<float> quant_linear(const Tensor & t,
                                 const std::vector<float> & x, int64_t seq,
                                 int64_t in, int64_t out,
@@ -3125,168 +3191,122 @@ Config Config::real() {
 
 // ---- HKV16 -------------------------------------------------------
 
+namespace {
+// Archive one hot position (absolute pos, ring slot pos % hot)
+// into its cold block. Codes/scales are exactly the previous
+// form's: scale = fp16(max(max_abs/127, 1e-12)) clamped up to
+// fp16(6e-8), code = clamp(round_nearest_even(bf16/scale)).
+void hkv_archive_position(HkvCache & kv, int64_t pos) {
+    int64_t block = pos / HkvCache::kBlock;
+    int64_t slot = pos % HkvCache::kBlock;
+    while ((int64_t) kv.cold_blocks.size() <= block) {
+        HkvCache::ColdBlock b;
+        size_t codes = (size_t) kv.kv_heads * HkvCache::kBlock
+                     * (size_t) kv.head_dim;
+        size_t scales = (size_t) kv.kv_heads * HkvCache::kBlock;
+        b.storage.reset(new uint8_t[codes * 2 + scales * 4]);
+        b.k = (int8_t *) b.storage.get();
+        b.v = b.k + codes;
+        b.k_scale = (uint16_t *) (b.v + codes);
+        b.v_scale = b.k_scale + scales;
+        kv.cold_blocks.push_back(std::move(b));
+    }
+    HkvCache::ColdBlock & b = kv.cold_blocks[(size_t) block];
+    int64_t ring = pos % kv.hot;
+    for (int side = 0; side < 2; side++) {
+        const std::vector<uint16_t> & hot = side ? kv.hot_v : kv.hot_k;
+        int8_t * codes = side ? b.v : b.k;
+        uint16_t * scales = side ? b.v_scale : b.k_scale;
+        for (int64_t h = 0; h < kv.kv_heads; h++) {
+            const uint16_t * vec = &hot[((size_t) h * kv.hot + ring)
+                                        * kv.head_dim];
+            float mx = 0;
+            for (int64_t d = 0; d < kv.head_dim; d++)
+                mx = std::max(mx, std::fabs(bf16_to_f32(vec[d])));
+            float scale32 = std::max(mx / 127.0f, 1e-12f);
+            uint16_t s16 = f32_to_fp16(scale32);
+            if (fp16_to_f32(s16) < 6e-8f) s16 = f32_to_fp16(6e-8f);
+            float scale = fp16_to_f32(s16);
+            scales[(size_t) h * HkvCache::kBlock + slot] = s16;
+            int8_t * dst = &codes[((size_t) h * HkvCache::kBlock + slot)
+                                  * kv.head_dim];
+            int64_t d = 0;
+#ifdef TUCY_NEON_DOT
+            for (; d + 8 <= kv.head_dim; d += 8) {
+                uint16x8_t bb = vld1q_u16(vec + d);
+                float32x4_t v0 = vreinterpretq_f32_u32(
+                    vshll_n_u16(vget_low_u16(bb), 16));
+                float32x4_t v1 = vreinterpretq_f32_u32(
+                    vshll_n_u16(vget_high_u16(bb), 16));
+                float32x4_t c0 = vrndnq_f32(
+                    vdivq_f32(v0, vdupq_n_f32(scale)));
+                float32x4_t c1 = vrndnq_f32(
+                    vdivq_f32(v1, vdupq_n_f32(scale)));
+                c0 = vmaxq_f32(vminq_f32(c0, vdupq_n_f32(127.0f)),
+                               vdupq_n_f32(-127.0f));
+                c1 = vmaxq_f32(vminq_f32(c1, vdupq_n_f32(127.0f)),
+                               vdupq_n_f32(-127.0f));
+                int16x8_t c16 = vcombine_s16(
+                    vmovn_s32(vcvtq_s32_f32(c0)),
+                    vmovn_s32(vcvtq_s32_f32(c1)));
+                vst1_s8(dst + d, vmovn_s16(c16));
+            }
+#elif defined(__AVX2__)
+            for (; d + 8 <= kv.head_dim; d += 8) {
+                __m256i u = _mm256_slli_epi32(
+                    _mm256_cvtepu16_epi32(
+                        _mm_loadu_si128((const __m128i *) (vec + d))), 16);
+                __m256 c = _mm256_round_ps(
+                    _mm256_div_ps(_mm256_castsi256_ps(u),
+                                  _mm256_set1_ps(scale)),
+                    _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                c = _mm256_max_ps(
+                    _mm256_min_ps(c, _mm256_set1_ps(127.0f)),
+                    _mm256_set1_ps(-127.0f));
+                alignas(32) int32_t tmp[8];
+                _mm256_store_si256((__m256i *) tmp,
+                                   _mm256_cvtps_epi32(c));
+                for (int j = 0; j < 8; j++) dst[d + j] = (int8_t) tmp[j];
+            }
+#endif
+            for (; d < kv.head_dim; d++) {
+                float c = std::nearbyint(bf16_to_f32(vec[d]) / scale);
+                c = std::max(-127.0f, std::min(127.0f, c));
+                dst[d] = (int8_t) c;
+            }
+        }
+    }
+}
+}  // namespace
+
 void HkvCache::append(const float * k, const float * v, int64_t n) {
     if (n <= 0) return;
-    int64_t hd = kv_heads * head_dim;
-    size_t base = hot_k.size();
-    size_t need_hot = base + (size_t) n * hd;
-    if (hot_k.capacity() < need_hot)
-        hot_k.reserve(std::max(need_hot, hot_k.capacity() * 2));
-    if (hot_v.capacity() < need_hot)
-        hot_v.reserve(std::max(need_hot, hot_v.capacity() * 2));
-    hot_k.resize(need_hot);
-    hot_v.resize(need_hot);
-    // Vector bf16 pack with exactly f32_to_bf16 rounding
-    // (round-to-nearest-even on the dropped bits, NaN quieted).
-    auto pack_bf16 = [](const float * src, uint16_t * dst, int64_t cnt) {
-        int64_t i = 0;
-#ifdef TUCY_NEON_DOT
-        for (; i + 8 <= cnt; i += 8) {
-            uint16x8_t out;
-            for (int h = 0; h < 2; h++) {
-                uint32x4_t u = vreinterpretq_u32_f32(
-                    vld1q_f32(src + i + h * 4));
-                uint32x4_t add = vaddq_u32(
-                    vdupq_n_u32(0x7FFF),
-                    vandq_u32(vshrq_n_u32(u, 16), vdupq_n_u32(1)));
-                uint32x4_t r = vshrq_n_u32(vaddq_u32(u, add), 16);
-                uint32x4_t nan = vandq_u32(
-                    vceqq_u32(vandq_u32(vshrq_n_u32(u, 23),
-                                        vdupq_n_u32(0xFF)),
-                              vdupq_n_u32(0xFF)),
-                    vtstq_u32(u, vdupq_n_u32(0x7FFFFF)));
-                uint32x4_t nanr = vorrq_u32(vshrq_n_u32(u, 16),
-                                            vdupq_n_u32(0x40));
-                r = vbslq_u32(nan, nanr, r);
-                if (h == 0) out = vcombine_u16(vmovn_u32(r),
-                                               vmovn_u32(r));
-                else out = vcombine_u16(vget_low_u16(out),
-                                        vmovn_u32(r));
-            }
-            vst1q_u16(dst + i, out);
+    if (kv_heads <= 0 || head_dim <= 0 || hot <= 0)
+        fail("hkv append on uninitialized cache");
+    if (hot_k.empty()) {
+        size_t ring = (size_t) kv_heads * hot * head_dim;
+        hot_k.assign(ring, 0);
+        hot_v.assign(ring, 0);
+    }
+    for (int64_t i = 0; i < n; i++) {
+        if (hot_count >= hot) {
+            hkv_archive_position(*this, cold_count);
+            cold_count++;
+            hot_count--;
         }
-#elif defined(__AVX2__)
-        for (; i + 4 <= cnt; i += 4) {
-            __m128i u = _mm_castps_si128(_mm_loadu_ps(src + i));
-            __m128i add = _mm_add_epi32(
-                _mm_set1_epi32(0x7FFF),
-                _mm_and_si128(_mm_srli_epi32(u, 16),
-                              _mm_set1_epi32(1)));
-            __m128i r = _mm_srli_epi32(_mm_add_epi32(u, add), 16);
-            __m128i nan = _mm_and_si128(
-                _mm_cmpeq_epi32(
-                    _mm_and_si128(_mm_srli_epi32(u, 23),
-                                  _mm_set1_epi32(0xFF)),
-                    _mm_set1_epi32(0xFF)),
-                _mm_cmpgt_epi32(
-                    _mm_and_si128(u, _mm_set1_epi32(0x7FFFFF)),
-                    _mm_setzero_si128()));
-            __m128i nanr = _mm_or_si128(_mm_srli_epi32(u, 16),
-                                        _mm_set1_epi32(0x40));
-            r = _mm_or_si128(_mm_and_si128(nan, nanr),
-                             _mm_andnot_si128(nan, r));
-            _mm_storel_epi64((__m128i *) (dst + i),
-                             _mm_packus_epi32(r, r));
-        }
-#endif
-        for (; i < cnt; i++) dst[i] = f32_to_bf16(src[i]);
-    };
-    pack_bf16(k, hot_k.data() + base, n * hd);
-    pack_bf16(v, hot_v.data() + base, n * hd);
-    int64_t excess = hot_len() - hot;
-    if (excess <= 0) return;
-    // Archive oldest excess positions from bf16 hot values.
-    auto archive = [&](const std::vector<uint16_t> & src,
-                       std::vector<int8_t> & codes,
-                       std::vector<uint16_t> & scales) {
-        // Pre-sized output and vector code computation. Division
-        // stays IEEE-exact (vdivq/div_ps) and rounding stays
-        // nearest-even, so archived codes are identical to the
-        // scalar form; only push_back-per-element and scalar
-        // division per element are gone. This runs once per
-        // token per attention cache in decode.
-        size_t code_base = codes.size();
-        size_t scale_base = scales.size();
-        size_t need_codes = code_base + (size_t) excess * kv_heads * head_dim;
-        size_t need_scales = scale_base + (size_t) excess * kv_heads;
-        if (codes.capacity() < need_codes)
-            codes.reserve(std::max(need_codes, codes.capacity() * 2));
-        if (scales.capacity() < need_scales)
-            scales.reserve(std::max(need_scales, scales.capacity() * 2));
-        codes.resize(need_codes);
-        scales.resize(need_scales);
-        for (int64_t p = 0; p < excess; p++)
-            for (int64_t h = 0; h < kv_heads; h++) {
-                const uint16_t * vec = &src[(size_t) hot_offset
-                    + ((size_t) p * kv_heads + h) * head_dim];
-                float mx = 0;
-                for (int64_t d = 0; d < head_dim; d++)
-                    mx = std::max(mx, std::fabs(bf16_to_f32(vec[d])));
-                float scale32 = std::max(mx / 127.0f, 1e-12f);
-                uint16_t s16 = f32_to_fp16(scale32);
-                if (fp16_to_f32(s16) < 6e-8f) s16 = f32_to_fp16(6e-8f);
-                float scale = fp16_to_f32(s16);
-                scales[scale_base + (size_t) p * kv_heads + h] = s16;
-                int8_t * dst = &codes[code_base
-                    + ((size_t) p * kv_heads + h) * head_dim];
-                int64_t d = 0;
-#ifdef TUCY_NEON_DOT
-                for (; d + 8 <= head_dim; d += 8) {
-                    uint16x8_t b = vld1q_u16(vec + d);
-                    float32x4_t v0 = vreinterpretq_f32_u32(
-                        vshll_n_u16(vget_low_u16(b), 16));
-                    float32x4_t v1 = vreinterpretq_f32_u32(
-                        vshll_n_u16(vget_high_u16(b), 16));
-                    float32x4_t c0 = vrndnq_f32(
-                        vdivq_f32(v0, vdupq_n_f32(scale)));
-                    float32x4_t c1 = vrndnq_f32(
-                        vdivq_f32(v1, vdupq_n_f32(scale)));
-                    c0 = vmaxq_f32(vminq_f32(c0, vdupq_n_f32(127.0f)),
-                                   vdupq_n_f32(-127.0f));
-                    c1 = vmaxq_f32(vminq_f32(c1, vdupq_n_f32(127.0f)),
-                                   vdupq_n_f32(-127.0f));
-                    int16x8_t c16 = vcombine_s16(
-                        vmovn_s32(vcvtq_s32_f32(c0)),
-                        vmovn_s32(vcvtq_s32_f32(c1)));
-                    vst1_s8(dst + d, vmovn_s16(c16));
-                }
-#elif defined(__AVX2__)
-                for (; d + 8 <= head_dim; d += 8) {
-                    __m256i u = _mm256_slli_epi32(
-                        _mm256_cvtepu16_epi32(
-                            _mm_loadu_si128((const __m128i *) (vec + d))),
-                        16);
-                    __m256 c = _mm256_round_ps(
-                        _mm256_div_ps(_mm256_castsi256_ps(u),
-                                      _mm256_set1_ps(scale)),
-                        _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-                    c = _mm256_max_ps(
-                        _mm256_min_ps(c, _mm256_set1_ps(127.0f)),
-                        _mm256_set1_ps(-127.0f));
-                    alignas(32) int32_t tmp[8];
-                    _mm256_store_si256((__m256i *) tmp,
-                                       _mm256_cvtps_epi32(c));
-                    for (int j = 0; j < 8; j++) dst[d + j] = (int8_t) tmp[j];
-                }
-#endif
-                for (; d < head_dim; d++) {
-                    float c = std::nearbyint(bf16_to_f32(vec[d]) / scale);
-                    c = std::max(-127.0f, std::min(127.0f, c));
-                    dst[d] = (int8_t) c;
-                }
+        int64_t pos = cold_count + hot_count;
+        int64_t ring = pos % hot;
+        for (int64_t h = 0; h < kv_heads; h++) {
+            const float * ks = k + ((size_t) i * kv_heads + h) * head_dim;
+            const float * vs = v + ((size_t) i * kv_heads + h) * head_dim;
+            uint16_t * kd = &hot_k[((size_t) h * hot + ring) * head_dim];
+            uint16_t * vd = &hot_v[((size_t) h * hot + ring) * head_dim];
+            for (int64_t d = 0; d < head_dim; d++) {
+                kd[d] = f32_to_bf16(ks[d]);
+                vd[d] = f32_to_bf16(vs[d]);
             }
-    };
-    archive(hot_k, cold_k, cold_k_scale);
-    archive(hot_v, cold_v, cold_v_scale);
-    // Ring offset instead of front-erase: erasing shifted the
-    // whole 16-position hot window (32 KiB per cache) on every
-    // decode token. Compaction is amortized: it runs only when
-    // the dead prefix exceeds the live window.
-    hot_offset += excess * hd;
-    if (hot_offset > (int64_t) hot_k.size() - hot_offset) {
-        hot_k.erase(hot_k.begin(), hot_k.begin() + (size_t) hot_offset);
-        hot_v.erase(hot_v.begin(), hot_v.begin() + (size_t) hot_offset);
-        hot_offset = 0;
+        }
+        hot_count++;
     }
 }
 
@@ -3295,11 +3315,14 @@ namespace {
 void hkv_read(const HkvCache & kv, bool is_k, int64_t pos, int64_t h,
               float * out) {
     int64_t hd = kv.head_dim;
-    if (pos < kv.cold_len()) {
-        const int8_t * c = &(is_k ? kv.cold_k : kv.cold_v)
-            [((size_t) pos * kv.kv_heads + h) * hd];
-        float s = fp16_to_f32((is_k ? kv.cold_k_scale : kv.cold_v_scale)
-                                  [(size_t) pos * kv.kv_heads + h]);
+    if (pos < kv.cold_count) {
+        const HkvCache::ColdBlock & b =
+            kv.cold_blocks[(size_t) (pos / HkvCache::kBlock)];
+        int64_t slot = pos % HkvCache::kBlock;
+        const int8_t * c = &(is_k ? b.k : b.v)
+            [((size_t) h * HkvCache::kBlock + slot) * hd];
+        float s = fp16_to_f32((is_k ? b.k_scale : b.v_scale)
+                                  [(size_t) h * HkvCache::kBlock + slot]);
         int64_t d = 0;
 #ifdef TUCY_NEON_DOT
         for (; d + 8 <= hd; d += 8) {
@@ -3322,9 +3345,9 @@ void hkv_read(const HkvCache & kv, bool is_k, int64_t pos, int64_t h,
 #endif
         for (; d < hd; d++) out[d] = c[d] * s;
     } else {
+        int64_t ring = pos % kv.hot;
         const uint16_t * b = &(is_k ? kv.hot_k : kv.hot_v)
-            [(size_t) kv.hot_offset
-             + ((size_t) (pos - kv.cold_len()) * kv.kv_heads + h) * hd];
+            [((size_t) h * kv.hot + ring) * hd];
         int64_t d = 0;
 #ifdef TUCY_NEON_DOT
         for (; d + 8 <= hd; d += 8) {
@@ -3353,14 +3376,30 @@ void HkvCache::read_k(int64_t pos, int64_t h, float * out) const {
 void HkvCache::read_v(int64_t pos, int64_t h, float * out) const {
     hkv_read(*this, false, pos, h, out);
 }
-
-// ---- Graph -------------------------------------------------------
+void HkvCache::prefetch(int64_t pos, int64_t h) const {
+    if (pos < 0 || pos >= length() || h < 0 || h >= kv_heads) return;
+    if (pos < cold_count) {
+        const ColdBlock & b = cold_blocks[(size_t) (pos / kBlock)];
+        int64_t slot = pos % kBlock;
+        size_t at = ((size_t) h * kBlock + slot) * head_dim;
+        __builtin_prefetch(&b.k[at], 0, 0);
+        __builtin_prefetch(&b.v[at], 0, 0);
+    } else {
+        size_t at = ((size_t) h * hot + pos % hot) * head_dim;
+        __builtin_prefetch(&hot_k[at], 0, 0);
+        __builtin_prefetch(&hot_v[at], 0, 0);
+    }
+}
 
 Graph::Graph(const Model & model, Config cfg) : model_(model), cfg_(cfg) {
     if ((int64_t) cfg_.layer_types.size() != cfg_.n_layers())
         fail("layer_types size != n_layers");
     by_name_.reserve(model_.tensors.size() * 2);
-    for (auto & t : model_.tensors) by_name_[t.name] = &t;
+    index_.reserve(model_.tensors.size() * 2);
+    for (size_t i = 0; i < model_.tensors.size(); i++) {
+        by_name_[model_.tensors[i].name] = &model_.tensors[i];
+        index_[model_.tensors[i].name] = i;
+    }
     tile_baseline_ = prefill_tiles_snapshot();
 }
 
@@ -3414,6 +3453,33 @@ void Graph::lin_into(const std::string & wname,
             ws_.bias_copy = b;
             bp = &ws_.bias_copy;
         } else bp = &b;
+    }
+    // Next-matrix prefetch: tensors sit in execution order in
+    // the weight arena. While a small matrix runs, warm the
+    // first lines of the next large one; a large current matrix
+    // already streams sequentially and prefetching past it
+    // would only evict its own rows. lm_head is excluded here:
+    // it is prefetched only near the end of forward, never
+    // during the body.
+    if (fast_ && t.resident_bytes < (4u << 20)) {
+        auto iit = index_.find(wname);
+        if (iit != index_.end()) {
+            for (size_t j = iit->second + 1;
+                 j < model_.tensors.size() && j <= iit->second + 4;
+                 j++) {
+                const Tensor & nxt = model_.tensors[j];
+                if (nxt.name == "lm_head.weight") break;
+                if (nxt.resident_bytes >= (256u << 10) &&
+                    !nxt.resident.empty()) {
+                    const uint8_t * base = nxt.resident.data();
+                    size_t warm = std::min<size_t>(
+                        nxt.resident.size(), 16u << 10);
+                    for (size_t at = 0; at < warm; at += 64)
+                        __builtin_prefetch(base + at, 0, 0);
+                    break;
+                }
+            }
+        }
     }
     if (fast_ && (t.kind == Kind::N9 || t.kind == Kind::I4
                   || t.kind == Kind::I8)) {
@@ -3561,18 +3627,95 @@ Cache Graph::make_cache(int64_t loops) const {
     if (loops < 1 || loops > cfg_.max_loops) fail("loops out of range");
     Cache c;
     c.loops = loops;
+    // GDP arena: every (layer, loop) conv+state slice in one
+    // allocation, zeroed once here instead of per-entry assigns
+    // on first use. Entry order is execution order.
+    struct Entry { int64_t layer, loop; };
+    std::vector<Entry> entries;
+    for (int64_t layer = 0; layer < cfg_.n_layers(); layer++) {
+        if (cfg_.layer_types[(size_t) layer] != "linear_attention")
+            continue;
+        int64_t loop_begin = 0, loop_end = 1;
+        if (layer >= cfg_.n_input &&
+            layer < cfg_.n_input + cfg_.n_recurrent) {
+            loop_begin = 0;
+            loop_end = loops;
+        } else if (layer >= cfg_.n_input + cfg_.n_recurrent) {
+            loop_begin = loops - 1;
+            loop_end = loops;
+        }
+        for (int64_t loop = loop_begin; loop < loop_end; loop++)
+            entries.push_back({layer, loop});
+    }
+    size_t conv_n = (size_t) (cfg_.conv_kernel - 1)
+                  * (size_t) cfg_.gdp_conv_dim();
+    size_t state_n = (size_t) cfg_.gdp_value_heads
+                   * (size_t) cfg_.gdp_value_dim
+                   * (size_t) cfg_.gdp_key_dim;
+    c.gdp_arena.assign(entries.size() * (conv_n + state_n), 0.0f);
+    float * at = c.gdp_arena.data();
+    for (auto & e : entries) {
+        auto & st = c.gdp[std::make_pair(e.layer, e.loop)];
+        st.conv.set_view(at, conv_n);
+        at += conv_n;
+        st.state.set_view(at, state_n);
+        at += state_n;
+    }
     return c;
 }
 
 void HkvCache::reserve(int64_t positions) {
     if (kv_heads <= 0 || head_dim <= 0 || positions <= 0) return;
-    int64_t hd = kv_heads * head_dim;
-    hot_k.reserve((size_t) (hot + 1024) * hd);
-    hot_v.reserve((size_t) (hot + 1024) * hd);
-    cold_k.reserve((size_t) positions * hd);
-    cold_v.reserve((size_t) positions * hd);
-    cold_k_scale.reserve((size_t) positions * kv_heads);
-    cold_v_scale.reserve((size_t) positions * kv_heads);
+    if (hot_k.empty()) {
+        size_t ring = (size_t) kv_heads * hot * head_dim;
+        hot_k.assign(ring, 0);
+        hot_v.assign(ring, 0);
+    }
+    int64_t blocks = (positions + kBlock - 1) / kBlock;
+    while ((int64_t) cold_blocks.size() < blocks) {
+        ColdBlock b;
+        size_t codes = (size_t) kv_heads * kBlock * head_dim;
+        size_t scales = (size_t) kv_heads * kBlock;
+        b.storage.reset(new uint8_t[codes * 2 + scales * 4]);
+        b.k = (int8_t *) b.storage.get();
+        b.v = b.k + codes;
+        b.k_scale = (uint16_t *) (b.v + codes);
+        b.v_scale = b.k_scale + scales;
+        cold_blocks.push_back(std::move(b));
+    }
+}
+
+void Graph::reserve_workspace(int64_t seq) const {
+    if (seq <= 0) return;
+    auto cap = [](std::vector<float> & v, size_t n) {
+        if (v.capacity() < n) v.reserve(n);
+    };
+    size_t s = (size_t) seq;
+    size_t h = s * (size_t) cfg_.hidden;
+    cap(ws_.h, h); cap(ws_.low, s * cfg_.adapter_rank);
+    cap(ws_.adapt, h); cap(ws_.mid, s * cfg_.intermediate);
+    cap(ws_.q, s * cfg_.attn_heads * cfg_.head_dim);
+    cap(ws_.k, s * cfg_.kv_heads * cfg_.head_dim);
+    cap(ws_.v, s * cfg_.kv_heads * cfg_.head_dim);
+    cap(ws_.att, s * cfg_.attn_heads * cfg_.head_dim);
+    cap(ws_.v_proj, s * cfg_.gdp_householder * cfg_.gdp_vd());
+    cap(ws_.k_proj, s * cfg_.gdp_householder * cfg_.gdp_kd());
+    cap(ws_.q_proj, s * cfg_.gdp_kd());
+    cap(ws_.mixed, s * cfg_.gdp_conv_dim());
+    cap(ws_.conv_in, (s + cfg_.conv_kernel) * cfg_.gdp_conv_dim());
+    cap(ws_.conv, s * cfg_.gdp_conv_dim());
+    cap(ws_.a_proj, s * cfg_.gdp_householder * cfg_.gdp_value_heads);
+    cap(ws_.b_proj, s * cfg_.gdp_householder * cfg_.gdp_value_heads);
+    cap(ws_.out, s * cfg_.gdp_vd()); cap(ws_.z, s * cfg_.gdp_vd());
+    cap(ws_.gated, s * cfg_.gdp_vd());
+    cap(ws_.normed, s * cfg_.gdp_vd());
+    cap(ws_.fwd_a, h); cap(ws_.fwd_b, h); cap(ws_.input_h, h);
+    cap(ws_.state, h); cap(ws_.loop_input, h);
+    cap(ws_.x_a, h); cap(ws_.x_b, h); cap(ws_.proj, h);
+    cap(ws_.hidden, h); cap(ws_.embed_row, cfg_.hidden);
+    cap(ws_.xt, s * std::max(cfg_.hidden, cfg_.intermediate));
+    if (ws_.conds.capacity() < (size_t) cfg_.max_loops)
+        ws_.conds.reserve((size_t) cfg_.max_loops);
 }
 
 void Graph::reserve_cache(Cache & cache, int64_t positions) const {
@@ -3603,8 +3746,6 @@ void Graph::reserve_cache(Cache & cache, int64_t positions) const {
                                   * cfg_.head_dim);
                 ws_.v_all.reserve((size_t) past_cap * cfg_.kv_heads
                                   * cfg_.head_dim);
-                for (auto & sc : ws_.attn_scores)
-                    sc.reserve((size_t) positions + 1024);
             } else if (type == "linear_attention") {
                 auto & st = cache.gdp[std::make_pair(layer, loop)];
                 int64_t keep = cfg_.conv_kernel - 1;
@@ -3830,8 +3971,7 @@ uint64_t Graph::drop_conditioning_heads(Model & model) {
     for (Tensor * t : targets) {
         if (t->dropped) continue;
         freed += t->resident_bytes;
-        std::vector<uint8_t>().swap(t->resident);
-        t->arena.reset();
+        model.release_resident(*t);
         t->dropped = true;
         t->resident_bytes = 0;
     }
@@ -3851,19 +3991,22 @@ CacheSnapshot Graph::snapshot_cache(const Cache & cache) const {
     CacheSnapshot snap;
     snap.loops = cache.loops;
     snap.positions = cache.positions;
-    snap.gdp = cache.gdp;
+    for (auto & [key, st] : cache.gdp) {
+        auto & dst = snap.gdp[key];
+        dst.conv.owned.assign(st.conv.data(),
+                              st.conv.data() + st.conv.size());
+        dst.state.owned.assign(st.state.data(),
+                               st.state.data() + st.state.size());
+    }
     for (auto & [key, kv] : cache.attn) {
         CacheSnapshot::HkvSnap h;
         h.hot = kv.hot;
         h.kv_heads = kv.kv_heads;
         h.head_dim = kv.head_dim;
-        h.cold_k = kv.cold_k.size();
-        h.cold_v = kv.cold_v.size();
-        h.cold_k_scale = kv.cold_k_scale.size();
-        h.cold_v_scale = kv.cold_v_scale.size();
+        h.cold_count = kv.cold_count;
+        h.hot_count = kv.hot_count;
         h.hot_k = kv.hot_k;
         h.hot_v = kv.hot_v;
-        h.hot_offset = kv.hot_offset;
         snap.attn[key] = std::move(h);
     }
     return snap;
@@ -3877,14 +4020,26 @@ void Graph::restore_cache(Cache & cache,
         auto it = cache.attn.find(key);
         if (it == cache.attn.end()) continue;
         const auto & kv = it->second;
-        if (kv.cold_k.size() < h.cold_k || kv.cold_v.size() < h.cold_v
-                || kv.cold_k_scale.size() < h.cold_k_scale
-                || kv.cold_v_scale.size() < h.cold_v_scale)
+        if (kv.cold_count < h.cold_count)
             fail("restore_cache cold archive shrank");
     }
     cache.loops = snap.loops;
     cache.positions = snap.positions;
-    cache.gdp = snap.gdp;
+    for (auto & [key, st] : snap.gdp) {
+        auto & dst = cache.gdp[key];
+        if (dst.conv.size() == st.conv.size() && dst.conv.data())
+            std::memcpy(dst.conv.data(), st.conv.data(),
+                        st.conv.size() * sizeof(float));
+        else
+            dst.conv.owned.assign(st.conv.data(),
+                                  st.conv.data() + st.conv.size());
+        if (dst.state.size() == st.state.size() && dst.state.data())
+            std::memcpy(dst.state.data(), st.state.data(),
+                        st.state.size() * sizeof(float));
+        else
+            dst.state.owned.assign(st.state.data(),
+                                   st.state.data() + st.state.size());
+    }
     // Caches created inside a rejected speculative chunk go away.
     for (auto it = cache.attn.begin(); it != cache.attn.end();) {
         if (!snap.attn.count(it->first)) it = cache.attn.erase(it);
@@ -3897,13 +4052,12 @@ void Graph::restore_cache(Cache & cache,
         kv.head_dim = h.head_dim;
         // Cold archive is append-only, so truncation restores
         // it exactly (sizes validated above, before mutation).
-        kv.cold_k.resize(h.cold_k);
-        kv.cold_v.resize(h.cold_v);
-        kv.cold_k_scale.resize(h.cold_k_scale);
-        kv.cold_v_scale.resize(h.cold_v_scale);
+        // Blocked cold archive: truncation is just the count;
+        // blocks stay allocated and re-archiving overwrites.
+        kv.cold_count = h.cold_count;
+        kv.hot_count = h.hot_count;
         kv.hot_k = h.hot_k;
         kv.hot_v = h.hot_v;
-        kv.hot_offset = h.hot_offset;
     }
 }
 
@@ -3937,46 +4091,27 @@ uint64_t Graph::repack_execution_order(Model & model) {
 
     uint64_t total = 0;
     for (Tensor * t : order) {
-        total = (total + 63) & ~63ULL;
+        total = (total + 127) & ~127ULL;
         total += t->resident_size();
     }
-    // Already repacked in this exact order: no second arena
-    // allocation (peak memory would double on a 2 GB model).
-    if (!order.empty() && order[0]->arena) {
-        uint64_t off = 0;
-        bool same = true;
-        for (Tensor * t : order) {
-            off = (off + 63) & ~63ULL;
-            if (t->arena != order[0]->arena || t->arena_off != off)
-                same = false;
-            off += t->resident_size();
-        }
-        if (same) return total;
-    }
-    struct Pending { Tensor * t; uint64_t off; uint64_t size; };
-    std::vector<Pending> pending;
-    pending.reserve(order.size());
-    auto arena = std::make_shared<std::vector<uint8_t>>((size_t) total);
-#if defined(__linux__) && defined(MADV_HUGEPAGE)
-    // Best effort only: transparent huge pages cut TLB misses on
-    // a multi-GB sequential stream; failure changes nothing.
-    madvise(arena->data(), arena->size(), MADV_HUGEPAGE);
-#endif
+    // Slice 3 loader already transcoded straight into the
+    // execution-order arena: repacking would only copy 2 GB.
+    if (model.arena) return model.arena_bytes;
+    // Synthetic/owned tensors: one arena allocation, views set.
+    auto * buf = new uint8_t[(size_t) total];
+    model.arena = buf;
+    model.arena_bytes = total;
+    model.arena_owner = std::shared_ptr<void>(
+        buf, [](void * q) { delete[] (uint8_t *) q; });
     uint64_t off = 0;
     for (Tensor * t : order) {
-        off = (off + 63) & ~63ULL;
+        off = (off + 127) & ~127ULL;
         uint64_t size = t->resident_size();
-        std::memcpy(arena->data() + off, t->data(), (size_t) size);
-        pending.push_back({t, off, size});
+        std::memcpy(buf + off, t->data(), (size_t) size);
+        t->arena_offset = off;
+        t->resident.set_view(buf + off, (size_t) size);
         off += size;
     }
-    for (auto & pd : pending) {
-        std::vector<uint8_t>().swap(pd.t->resident);
-        pd.t->arena = arena;
-        pd.t->arena_off = pd.off;
-        pd.t->resident_bytes = pd.size;
-    }
-    model.resident_bytes = total;
     return total;
 }
 
@@ -4176,7 +4311,7 @@ void Graph::run_layer(int64_t layer,
         // Dequant-once scratch is past*kvh*hd floats x2, retained
         // thread_local; above 8192 past positions (64 MB) fall
         // back to per-head reads with O(head_dim) memory.
-        const bool dequant_once = past <= 8192;
+        const bool dequant_once = past <= 8192 && seq > 1;
         if (dequant_once) {
             k_all.resize((size_t) past * kvh * hd);
             v_all.resize((size_t) past * kvh * hd);
@@ -4298,7 +4433,97 @@ void Graph::run_layer(int64_t layer,
                 for (int64_t d = 0; d < hd; d++) out[d] *= inv_sum;
               }
         };
-        if (seq * qh >= 48)
+        // Decode (seq==1): split by KV head and compute its
+        // whole query-head group together. Each blocked KV
+        // vector is dequantized once and reused across the
+        // group (3 query heads on the real config) instead of
+        // once into k_all/v_all plus one read per query head.
+        // Online softmax per query head over 16-position blocks
+        // (the KV block size); no score row is materialized.
+        const int64_t group = kvh ? qh / kvh : 0;
+        if (seq == 1 && group >= 1 && group <= 4 && qh % kvh == 0) {
+            auto attn_kv_heads = [&](int, int64_t h0, int64_t h1) {
+                thread_local std::vector<float> kvec, vvec;
+                kvec.resize((size_t) hd);
+                vvec.resize((size_t) hd);
+                for (int64_t kv_head = h0; kv_head < h1; kv_head++) {
+                    float mx[4], sum[4];
+                    float * out[4];
+                    const float * qv[4];
+                    for (int64_t g = 0; g < group; g++) {
+                        int64_t head = kv_head * group + g;
+                        qv[g] = &q[(size_t) head * hd];
+                        out[g] = &att[(size_t) head * hd];
+                        mx[g] = -std::numeric_limits<float>::infinity();
+                        sum[g] = 0;
+                    }
+                    int64_t npos = past + 1;
+                    for (int64_t b = 0; b < npos; b += 16) {
+                        int64_t bend = std::min(b + 16, npos);
+                        if (bend < npos) kv.prefetch(bend, kv_head);
+                        float scores[4][16];
+                        float bmax[4];
+                        for (int64_t g = 0; g < group; g++)
+                            bmax[g] =
+                                -std::numeric_limits<float>::infinity();
+                        for (int64_t pos = b; pos < bend; pos++) {
+                            const float * kp;
+                            if (pos < past) {
+                                kv.read_k(pos, kv_head, kvec.data());
+                                kp = kvec.data();
+                            } else {
+                                kp = &k[(size_t) kv_head * hd];
+                            }
+                            for (int64_t g = 0; g < group; g++) {
+                                float sc = dot_f32(qv[g], kp, hd)
+                                         * scale;
+                                scores[g][pos - b] = sc;
+                                bmax[g] = std::max(bmax[g], sc);
+                            }
+                        }
+                        for (int64_t g = 0; g < group; g++) {
+                            if (bmax[g] > mx[g]) {
+                                if (sum[g] > 0) {
+                                    float rescale =
+                                        std::exp(mx[g] - bmax[g]);
+                                    sum[g] *= rescale;
+                                    for (int64_t d = 0; d < hd; d++)
+                                        out[g][d] *= rescale;
+                                }
+                                mx[g] = bmax[g];
+                            }
+                            for (int64_t pos = b; pos < bend; pos++)
+                                scores[g][pos - b] -= mx[g];
+                            exp_inplace(scores[g], bend - b);
+                        }
+                        for (int64_t pos = b; pos < bend; pos++) {
+                            const float * vp;
+                            if (pos < past) {
+                                kv.read_v(pos, kv_head, vvec.data());
+                                vp = vvec.data();
+                            } else {
+                                vp = &v[(size_t) kv_head * hd];
+                            }
+                            for (int64_t g = 0; g < group; g++) {
+                                float wt = scores[g][pos - b];
+                                sum[g] += wt;
+                                for (int64_t d = 0; d < hd; d++)
+                                    out[g][d] += wt * vp[d];
+                            }
+                        }
+                    }
+                    for (int64_t g = 0; g < group; g++) {
+                        float inv_sum = 1.0f / sum[g];
+                        for (int64_t d = 0; d < hd; d++)
+                            out[g][d] *= inv_sum;
+                    }
+                }
+            };
+            if (kvh >= 4 && past >= 64)
+                parallel_ranges_w(kvh, 1, attn_kv_heads);
+            else
+                attn_kv_heads(0, 0, kvh);
+        } else if (seq * qh >= 48)
             parallel_ranges_w(qh, 3, attn_heads);
         else
             attn_heads(0, 0, qh);
@@ -4542,6 +4767,26 @@ void Graph::run_layer(int64_t layer,
 void Graph::forward_into(const std::vector<int64_t> & tokens,
                          Cache & cache, int logits,
                          std::vector<float> & out) const {
+    forward_impl(tokens, cache, logits, out, nullptr, nullptr,
+                 nullptr);
+}
+
+int64_t Graph::forward_greedy(const std::vector<int64_t> & tokens,
+                              Cache & cache,
+                              const GreedyOptions & opt,
+                              float * best_value) const {
+    std::vector<float> unused;
+    int64_t token = -1;
+    forward_impl(tokens, cache, 3, unused, &opt, &token, best_value);
+    return token;
+}
+
+void Graph::forward_impl(const std::vector<int64_t> & tokens,
+                         Cache & cache, int logits,
+                         std::vector<float> & out,
+                         const GreedyOptions * greedy,
+                         int64_t * greedy_token,
+                         float * greedy_value) const {
     ProfileActivation activation(profile_);
     ProfileScope other_scope(ProfileStage::Other);
     const int64_t H = cfg_.hidden;
@@ -4724,9 +4969,72 @@ void Graph::forward_into(const std::vector<int64_t> & tokens,
     }
     cache.positions += seq;
     if (logits == 2) { out.clear(); return; }
+    // lm_head (213,909,504 B on the real file) is prefetched
+    // only here, at the end of the body: warming it during the
+    // layers would steal bandwidth and cache from them. Only
+    // the first lines; the row kernel streams the rest.
+    {
+        auto lit = by_name_.find(tmp_name("lm_head.weight"));
+        if (lit != by_name_.end() && !lit->second->resident.empty()) {
+            const uint8_t * base = lit->second->resident.data();
+            size_t warm = std::min<size_t>(lit->second->resident.size(),
+                                           32u << 10);
+            for (size_t at = 0; at < warm; at += 64)
+                __builtin_prefetch(base + at, 0, 0);
+        }
+    }
     ProfileScope lm_scope(ProfileStage::LmHead);
     const auto & norm_f = w(tmp_name("model.norm_f.weight"));
     std::vector<float> & hidden = ws_.hidden;
+    if (logits == 3) {
+        stats_.lm_head_rows += 1;
+        hidden.resize((size_t) H);
+        rms_norm(&(*hcur)[(size_t) (seq - 1) * H], norm_f.data(),
+                 hidden.data(), H, cfg_.rms_eps);
+        auto lit = by_name_.find(tmp_name("lm_head.weight"));
+        if (lit == by_name_.end()) fail("missing tensor lm_head.weight");
+        ArgmaxOptions ao;
+        ao.rep_counts = greedy->rep_counts;
+        ao.rep_penalty = greedy->rep_penalty;
+        ao.ban_below = greedy->ban_below;
+        ao.allow_a = greedy->allow_a;
+        ao.allow_b = greedy->allow_b;
+        if (fast_ && (lit->second->kind == Kind::N9 ||
+                      lit->second->kind == Kind::I4 ||
+                      lit->second->kind == Kind::I8)) {
+            stats_.lm_head_passes++;
+            *greedy_token = quant_linear_argmax(
+                *lit->second, hidden, H, cfg_.vocab, nullptr, ao,
+                greedy_value);
+        } else {
+            // Reference path: materialize then apply the same
+            // adjustment/tie rule.
+            lin_into(tmp_name("lm_head.weight"), hidden, 1, H,
+                     cfg_.vocab, nullptr, ActXform::None, nullptr,
+                     out);
+            int64_t best = -1;
+            float best_val = -std::numeric_limits<float>::infinity();
+            for (int64_t id = 0; id < cfg_.vocab; id++) {
+                float v = out[(size_t) id];
+                if (std::isnan(v))
+                    v = -std::numeric_limits<float>::infinity();
+                if (id < ao.ban_below && id != ao.allow_a &&
+                    id != ao.allow_b)
+                    v = -1e30f;
+                if (ao.rep_counts && ao.rep_penalty != 1.0 &&
+                    ao.rep_counts[id] > 0)
+                    v = v > 0 ? v / (float) ao.rep_penalty
+                              : v * (float) ao.rep_penalty;
+                if (best < 0 || v > best_val) {
+                    best = id;
+                    best_val = v;
+                }
+            }
+            *greedy_token = best;
+            if (greedy_value) *greedy_value = best_val;
+        }
+        return;
+    }
     if (logits == 1) {
         stats_.lm_head_rows += 1;
         hidden.resize((size_t) H);
@@ -4783,15 +5091,17 @@ bool cache_structure_valid(const Cache & cache) {
         if (kv.kv_heads <= 0 || kv.head_dim <= 0 || kv.hot <= 0)
             return false;
         int64_t hd = kv.kv_heads * kv.head_dim;
-        if ((int64_t) kv.cold_k.size() % hd != 0
-                || kv.cold_k.size() != kv.cold_v.size()
-                || kv.hot_k.size() != kv.hot_v.size()
-                || (int64_t) kv.hot_k.size() % hd != 0)
+        if (kv.hot_k.size() != kv.hot_v.size()
+                || (int64_t) kv.hot_k.size() != kv.hot * hd
+                || kv.cold_count < 0 || kv.hot_count < 0
+                || (int64_t) kv.cold_blocks.size()
+                       < (kv.cold_count + HkvCache::kBlock - 1)
+                             / HkvCache::kBlock)
             return false;
-        if ((int64_t) kv.cold_k_scale.size()
-                != kv.cold_len() * kv.kv_heads
-                || kv.cold_k_scale.size() != kv.cold_v_scale.size())
-            return false;
+        for (auto & b : kv.cold_blocks)
+            if (!b.storage || !b.k || !b.v || !b.k_scale
+                    || !b.v_scale)
+                return false;
         if (kv.length() != cache.positions
                 || kv.hot_len() > kv.hot)
             return false;

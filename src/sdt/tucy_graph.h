@@ -36,7 +36,9 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <map>
+#include <memory>
 #include <unordered_map>
 #include <tuple>
 #include <string>
@@ -79,62 +81,178 @@ struct Config {
 };
 
 // One full-attention HKV16 cache (per physical layer, per loop).
+//
+// Blocked exact layout (values identical to the previous
+// position-major form; only placement changes):
+//   cold archive: segmented blocks of 16 positions, each block
+//     [kv_heads][16][head_dim] int8 codes + [kv_heads][16] fp16
+//     scales, separately for K and V. Blocks are allocated once
+//     and never copied on growth, so append has no realloc copy
+//     of the whole cache at long context.
+//   hot window: one ring block [kv_heads][hot][head_dim] bf16,
+//     slot = absolute position % hot. Archiving the oldest
+//     position needs no erase/shift of the window.
+// A KV head's 16 positions are contiguous, so decode attention
+// reads each KV head once and reuses it across its query heads.
 struct HkvCache {
+    static constexpr int64_t kBlock = 16;
     int64_t hot = 16;
     int64_t kv_heads = 0;
     int64_t head_dim = 0;
-    // Cold archive: [cold_len][kv_heads][head_dim] int8 + fp16 scales.
-    std::vector<int8_t> cold_k, cold_v;
-    std::vector<uint16_t> cold_k_scale, cold_v_scale;  // fp16 bits
-    // Hot window: [hot_len][kv_heads][head_dim] bf16 bits.
-    std::vector<uint16_t> hot_k, hot_v;
-    // Ring offset into hot_k/hot_v (elements): archiving advances
-    // the offset instead of erasing the front (a 32KiB memmove
-    // per attention visit per decode token). Compaction is
-    // amortized when the dead prefix exceeds the live window.
-    int64_t hot_offset = 0;
+    struct ColdBlock {
+        // Uninitialized storage: reserve() for a long context
+        // must not touch (zero) hundreds of MB per cache; every
+        // slot is written by archiving before it can be read.
+        std::unique_ptr<uint8_t[]> storage;  // one allocation
+        int8_t * k = nullptr;   // [kv_heads][16][head_dim]
+        int8_t * v = nullptr;
+        uint16_t * k_scale = nullptr;  // [kv_heads][16]
+        uint16_t * v_scale = nullptr;
+        ColdBlock() = default;
+        ColdBlock(const ColdBlock & o) { *this = o; }
+        ColdBlock & operator=(const ColdBlock & o) {
+            if (this == &o) return *this;
+            if (!o.storage) {
+                storage.reset(); k = v = nullptr;
+                k_scale = v_scale = nullptr;
+                return *this;
+            }
+            size_t codes = (size_t) (o.v - o.k);
+            size_t scales = (size_t) (o.v_scale - o.k_scale);
+            size_t bytes = codes * 2 + scales * 4;
+            storage.reset(new uint8_t[bytes]);
+            std::memcpy(storage.get(), o.storage.get(), bytes);
+            k = (int8_t *) storage.get();
+            v = k + codes;
+            k_scale = (uint16_t *) (v + codes);
+            v_scale = k_scale + scales;
+            return *this;
+        }
+        ColdBlock(ColdBlock &&) = default;
+        ColdBlock & operator=(ColdBlock &&) = default;
+    };
+    std::vector<ColdBlock> cold_blocks;
+    std::vector<uint16_t> hot_k, hot_v;  // [kv_heads][hot][head_dim]
+    int64_t cold_count = 0;
+    int64_t hot_count = 0;
 
-    int64_t cold_len() const {
-        return kv_heads && head_dim
-            ? (int64_t) cold_k.size() / (kv_heads * head_dim) : 0;
-    }
-    int64_t hot_len() const {
-        return kv_heads && head_dim
-            ? ((int64_t) hot_k.size() - hot_offset)
-                  / (kv_heads * head_dim) : 0;
-    }
-    int64_t length() const { return cold_len() + hot_len(); }
+    int64_t cold_len() const { return cold_count; }
+    int64_t hot_len() const { return hot_count; }
+    int64_t length() const { return cold_count + hot_count; }
     uint64_t stored_bytes() const {
-        return cold_k.size() + cold_v.size()
-            + 2 * (cold_k_scale.size() + cold_v_scale.size())
-            + 2 * (hot_k.size() + hot_v.size()
-                   - 2 * (size_t) hot_offset);
+        uint64_t hd = (uint64_t) kv_heads * (uint64_t) head_dim;
+        return (uint64_t) cold_count * hd * 2
+             + (uint64_t) cold_count * (uint64_t) kv_heads * 4
+             + (uint64_t) hot_count * hd * 4;
     }
-    // Append positions [n][kv_heads][head_dim] fp32, then archive
-    // overflow beyond the hot window. Call after attention for
-    // those positions has been computed.
+    // Append positions [n][kv_heads][head_dim] fp32, archiving
+    // overflow beyond the hot window from the bf16 hot values.
+    // Call after attention for those positions has been computed.
     void append(const float * k, const float * v, int64_t n);
-    // Reserve capacity for `positions` total positions so decode
-    // appends do not allocate after warmup.
+    // Pre-allocate cold blocks for `positions` total positions so
+    // decode appends do not allocate after warmup.
     void reserve(int64_t positions);
     // Dequantized K or V at absolute position pos, head h:
     // writes head_dim fp32 values to out.
     void read_k(int64_t pos, int64_t h, float * out) const;
     void read_v(int64_t pos, int64_t h, float * out) const;
+    // Prefetch the K/V storage of (pos, h) (next attention block).
+    void prefetch(int64_t pos, int64_t h) const;
+};
+
+// Float storage view: either a slice of the Cache GDP arena or an
+// owned buffer (lazy path before reserve_cache).
+struct FloatView {
+    std::vector<float> owned;
+    float * view = nullptr;
+    size_t view_size = 0;
+    FloatView() = default;
+    // Deep copy into owned storage (prompt-cache snapshots);
+    // Cache copy rebases arena views instead of using this.
+    FloatView(const FloatView & o) { *this = o; }
+    FloatView & operator=(const FloatView & o) {
+        if (this != &o) {
+            view = nullptr; view_size = 0;
+            owned.assign(o.data(), o.data() + o.size());
+        }
+        return *this;
+    }
+    FloatView(FloatView && o) noexcept
+        : owned(std::move(o.owned)), view(o.view),
+          view_size(o.view_size) { o.view = nullptr; o.view_size = 0; }
+    FloatView & operator=(FloatView && o) noexcept {
+        if (this != &o) {
+            owned = std::move(o.owned);
+            view = o.view; view_size = o.view_size;
+            o.view = nullptr; o.view_size = 0;
+        }
+        return *this;
+    }
+    void set_view(float * p, size_t n) {
+        owned.clear(); owned.shrink_to_fit();
+        view = p; view_size = n;
+    }
+    float * data() { return view ? view : owned.data(); }
+    const float * data() const { return view ? view : owned.data(); }
+    size_t size() const { return view ? view_size : owned.size(); }
+    bool empty() const { return size() == 0; }
+    float & operator[](size_t i) { return data()[i]; }
+    const float & operator[](size_t i) const { return data()[i]; }
+    void assign(size_t n, float v) {
+        if (view && view_size == n) {
+            for (size_t i = 0; i < n; i++) view[i] = v;
+            return;
+        }
+        view = nullptr; view_size = 0;
+        owned.assign(n, v);
+    }
 };
 
 struct GdpState {
-    std::vector<float> conv;   // [conv_kernel-1][conv_dim]
-    std::vector<float> state;  // [value_heads][value_dim][key_dim]
+    FloatView conv;   // [conv_kernel-1][conv_dim]
+    FloatView state;  // [value_heads][value_dim][key_dim]
 };
 
 // Per-sequence cache. Identity is (loops) fixed at creation, KV is
 // per_loop: recurrent attention/GDP state is separate per loop.
+// GDP conv+state for every entry live in one arena allocation
+// (gdp_arena), separate from the weight arena, KV blocks and the
+// graph workspace, so the hot state is not interleaved with
+// weight reads. Moving a Cache moves the arena buffer without
+// moving its bytes, so the FloatViews stay valid.
 struct Cache {
     int64_t loops = 0;
     std::map<std::pair<int64_t, int64_t>, HkvCache> attn;  // (layer, loop)
     std::map<std::pair<int64_t, int64_t>, GdpState> gdp;   // (layer, loop)
+    std::vector<float> gdp_arena;
     int64_t positions = 0;
+    Cache() = default;
+    Cache(const Cache & o)
+        : loops(o.loops), attn(o.attn), gdp_arena(o.gdp_arena),
+          positions(o.positions) {
+        for (auto & [key, st] : o.gdp) {
+            auto & dst = gdp[key];
+            auto rebase = [&](FloatView & d, const FloatView & src) {
+                if (src.view && !o.gdp_arena.empty() &&
+                    src.view >= o.gdp_arena.data() &&
+                    src.view + src.view_size <=
+                        o.gdp_arena.data() + o.gdp_arena.size())
+                    d.set_view(gdp_arena.data()
+                                   + (src.view - o.gdp_arena.data()),
+                               src.view_size);
+                else
+                    d = src;
+            };
+            rebase(dst.conv, st.conv);
+            rebase(dst.state, st.state);
+        }
+    }
+    Cache & operator=(const Cache & o) {
+        if (this != &o) *this = Cache(o);
+        return *this;
+    }
+    Cache(Cache &&) = default;
+    Cache & operator=(Cache &&) = default;
 };
 
 // Full prompt-cache identity. Every field is load-bearing: one
@@ -204,10 +322,8 @@ struct CacheSnapshot {
     std::map<std::pair<int64_t, int64_t>, GdpState> gdp;
     struct HkvSnap {
         int64_t hot = 16, kv_heads = 0, head_dim = 0;
-        size_t cold_k = 0, cold_v = 0;
-        size_t cold_k_scale = 0, cold_v_scale = 0;
+        int64_t cold_count = 0, hot_count = 0;
         std::vector<uint16_t> hot_k, hot_v;
-        int64_t hot_offset = 0;
     };
     std::map<std::pair<int64_t, int64_t>, HkvSnap> attn;
 };
@@ -410,6 +526,23 @@ std::vector<float> quant_linear(const Tensor & t,
                                 const std::vector<float> * bias);
 // Same, writing into a caller-owned buffer whose capacity is
 // reused (hot-path allocation gate). x and y must not alias.
+// Streaming argmax over one input row: scores vocab rows in
+// blocks in the quant epilogue without materializing logits.
+// Adjustment (ban/allow/repetition penalty) matches
+// Graph::GreedyOptions; ties keep the lowest id.
+struct ArgmaxOptions {
+    const int32_t * rep_counts = nullptr;
+    double rep_penalty = 1.0;
+    int64_t ban_below = 0;
+    int64_t allow_a = -1;
+    int64_t allow_b = -1;
+};
+int64_t quant_linear_argmax(const Tensor & t,
+                            const std::vector<float> & x,
+                            int64_t in, int64_t out,
+                            const std::vector<float> * bias,
+                            const ArgmaxOptions & opt,
+                            float * best_value = nullptr);
 void quant_linear_into(const Tensor & t,
                        const std::vector<float> & x, int64_t seq,
                        int64_t in, int64_t out,
@@ -593,6 +726,32 @@ class Graph {
                       Cache & cache, int logits,
                       std::vector<float> & out) const;
 
+    // Streaming greedy lm_head: the vocab rows are scored in
+    // blocks and compared in the quant epilogue, so the full
+    // [vocab] logits vector is never materialized. Exact same
+    // row values as forward_into(logits=1); ties keep the lowest
+    // id, matching std::max_element. Ids below ban_below are
+    // suppressed except allow_a/allow_b (package control tokens
+    // vs stop ids). Repetition penalty applies once to ids with
+    // rep_counts[id] > 0, with the sampler's exact formula
+    // (positive logit / penalty, otherwise * penalty).
+    struct GreedyOptions {
+        const int32_t * rep_counts = nullptr;  // [vocab] or null
+        double rep_penalty = 1.0;
+        int64_t ban_below = 0;
+        int64_t allow_a = -1;
+        int64_t allow_b = -1;
+    };
+    int64_t forward_greedy(const std::vector<int64_t> & tokens,
+                           Cache & cache,
+                           const GreedyOptions & opt,
+                           float * best_value = nullptr) const;
+
+    // Pre-size every reused workspace buffer for chunks up to
+    // `seq` tokens (separate workspace arena; after this and
+    // reserve_cache, forward performs no heap allocation).
+    void reserve_workspace(int64_t seq) const;
+
     // Counters (see GraphStats). stats_ is mutable because
     // forward()/lin()/cond_vectors() are const; the tile counts
     // come from process-wide atomics minus this graph's
@@ -631,6 +790,7 @@ class Graph {
     bool fast_ = true;
     mutable Profile profile_;
     std::unordered_map<std::string, const Tensor *> by_name_;
+    std::unordered_map<std::string, size_t> index_;  // execution order
     // (layer, loops, loop index) -> fp16 [scale, shift, adapter_gate,
     // branch_gate] concatenated: hidden*3 + adapter_rank values.
     std::map<std::tuple<int64_t, int64_t, int64_t>, std::vector<uint16_t>>
@@ -734,6 +894,14 @@ class Graph {
                       const std::vector<float> *& shift,
                       const std::vector<float> *& adapter_gate,
                       const std::vector<float> *& branch_gate) const;
+    // logits: 0/1/2 as forward_into; 3 = streaming greedy
+    // (greedy_token set, out untouched).
+    void forward_impl(const std::vector<int64_t> & tokens,
+                      Cache & cache, int logits,
+                      std::vector<float> & out,
+                      const GreedyOptions * greedy,
+                      int64_t * greedy_token,
+                      float * greedy_value) const;
     void run_layer(int64_t layer, const std::vector<float> & x,
                    int64_t seq, int64_t loops, int64_t loop_idx,
                    const std::vector<float> * cond,

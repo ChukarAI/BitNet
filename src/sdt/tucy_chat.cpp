@@ -396,7 +396,26 @@ struct Sampler {
     std::vector<float> work;
     std::vector<int64_t> idx;
     std::vector<double> probs;
-    std::vector<char> seen;
+    // Repetition counts over the vocab (int32, 524,288 B at
+    // vocab 131072): incremented per generated token, cleared
+    // per turn. pick()/greedy never rescan the history.
+    std::vector<int32_t> rep_counts;
+    std::vector<int64_t> counted;  // distinct ids with count > 0
+    void ensure_vocab(int64_t vocab) {
+        if ((int64_t) rep_counts.size() < vocab)
+            rep_counts.assign((size_t) vocab, 0);
+    }
+    void note_generated(int64_t id) {
+        if (id < 0 || id >= (int64_t) rep_counts.size()) return;
+        if (rep_counts[(size_t) id] == 0) counted.push_back(id);
+        rep_counts[(size_t) id]++;
+    }
+    void clear_counts() {
+        for (int64_t id : counted)
+            if (id >= 0 && id < (int64_t) rep_counts.size())
+                rep_counts[(size_t) id] = 0;
+        counted.clear();
+    }
     explicit Sampler(const Options & o)
         : opt(o), rng(o.seed ? o.seed : std::random_device{}()) {}
 
@@ -437,19 +456,13 @@ struct Sampler {
              id++)
             if (id != 11 && id != 13) logits[(size_t) id] = -1e30f;
         if (opt.rep_penalty != 1.0) {
-            if (seen.size() < logits.size())
-                seen.assign(logits.size(), 0);
-            for (int64_t id : generated) {
+            ensure_vocab((int64_t) logits.size());
+            for (int64_t id : counted) {
                 if (id < 0 || id >= (int64_t) logits.size()) continue;
-                if (seen[(size_t) id]) continue;
-                seen[(size_t) id] = 1;
                 float & v = logits[(size_t) id];
                 v = v > 0 ? v / (float) opt.rep_penalty
                           : v * (float) opt.rep_penalty;
             }
-            for (int64_t id : generated)
-                if (id >= 0 && id < (int64_t) logits.size())
-                    seen[(size_t) id] = 0;
         }
         if (opt.temperature <= 0.0) {
             return (int64_t) (std::max_element(logits.begin(), logits.end()) -
@@ -520,6 +533,7 @@ struct Chat {
 
     void reset(int64_t loops) {
         cache = graph.make_cache(loops);
+        sampler.clear_counts();
         first_turn = true;
         history.clear();
         ngram_rounds = ngram_drafted = ngram_accepted = 0;
@@ -573,6 +587,20 @@ struct Chat {
         history.insert(history.end(), ids.begin(), ids.end());
         graph.reserve_cache(cache, cache.positions + prompt_tokens
                                        + opt.max_new + 1);
+        graph.reserve_workspace(64);
+        sampler.ensure_vocab(tokenizer.vocab_size());
+        sampler.clear_counts();
+        const bool greedy = opt.temperature <= 0.0;
+        auto greedy_opt = [&]() {
+            tucy::Graph::GreedyOptions go;
+            go.rep_counts = sampler.rep_counts.data();
+            go.rep_penalty = opt.rep_penalty;
+            go.ban_below = 1000;
+            go.allow_a = 11;
+            go.allow_b = 13;
+            return go;
+        };
+        int64_t pending_next = -1;
         // Prefill in chunks: forward returns logits for every
         // position, and only the last row is needed, so a long
         // prompt must not allocate [seq][vocab] floats at once.
@@ -588,8 +616,14 @@ struct Chat {
             // chunks skip the lm_head read entirely (logits=2),
             // the last chunk computes one row (logits=1).
             bool final_chunk = at + n >= ids.size();
-            graph.forward_into(part_ids, cache, final_chunk ? 1 : 2,
-                               final_chunk ? last : scratch_logits);
+            if (final_chunk && greedy) {
+                pending_next = graph.forward_greedy(
+                    part_ids, cache, greedy_opt());
+            } else {
+                graph.forward_into(part_ids, cache,
+                                   final_chunk ? 1 : 2,
+                                   final_chunk ? last : scratch_logits);
+            }
             at += n;
         }
         }  // decode profile applies again from here (seq==1)
@@ -610,9 +644,10 @@ struct Chat {
         // no rejected token ever stays in GDP/HKV state.
         struct Queued { int64_t id; bool in_cache; };
         std::deque<Queued> queue;
-        int64_t pending_token =
-            sampler.pick_row(last.data(), (int64_t) last.size(),
-                             generated);
+        int64_t pending_token = greedy
+            ? pending_next
+            : sampler.pick_row(last.data(), (int64_t) last.size(),
+                               generated);
         bool pending_in_cache = false;
         while ((int) generated.size() < opt.max_new) {
             int64_t next;
@@ -632,6 +667,7 @@ struct Chat {
             }
             generated.push_back(next);
             history.push_back(next);
+            sampler.note_generated(next);
             pending += tokenizer.decode_one(next);
             std::string emit = take_emittable(pending, false);
             if (!emit.empty()) on_text(emit);
@@ -652,9 +688,14 @@ struct Chat {
             }
             if (draft.empty()) {
                 one_id[0] = next;
-                graph.forward_into(one_id, cache, 1, last);
-                pending_token = sampler.pick_row(
-                    last.data(), (int64_t) last.size(), generated);
+                if (greedy) {
+                    pending_token = graph.forward_greedy(
+                        one_id, cache, greedy_opt());
+                } else {
+                    graph.forward_into(one_id, cache, 1, last);
+                    pending_token = sampler.pick_row(
+                        last.data(), (int64_t) last.size(), generated);
+                }
                 pending_in_cache = false;
                 continue;
             }
@@ -663,7 +704,7 @@ struct Chat {
             chunk.push_back(next);
             chunk.insert(chunk.end(), draft.begin(), draft.end());
             std::vector<float> all = graph.forward(chunk, cache, 0);
-            int64_t vocab = (int64_t) last.size();
+            int64_t vocab = tokenizer.vocab_size();
             int64_t accept = 0;
             int64_t bonus = -1;
             for (int64_t i = 0; i <= (int64_t) draft.size(); i++) {
@@ -725,6 +766,7 @@ struct Chat {
         std::string emit = take_emittable(pending, true);
         if (!emit.empty()) on_text(emit);
         auto d1 = Clock::now();
+        sampler.clear_counts();
         generated_tokens = (int64_t) generated.size();
         prefill_secs = secs(p0, p1);
         decode_secs = secs(d0, d1);
@@ -886,6 +928,8 @@ int main(int argc, char ** argv) {
         return 2;
     }
 
+    tucy::set_quant_threads(opt.threads);
+    tucy::set_prefill_tile(opt.prefill_tile);
     bool pinned = false;
     double decode_scheme_little[4] = {0, 0, 0, 0};
     double prefill_scheme_little[4] = {0, 0, 0, 0};
